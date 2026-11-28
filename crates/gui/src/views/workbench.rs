@@ -650,8 +650,12 @@ impl Workbench {
     }
 
     fn frame_buttons(&mut self, ui: &mut Ui, duration: u64) {
-        for (label, delta) in [("Previous Frame", -1), ("Next Frame", 1)] {
-            let button = ui.add_enabled(duration > 0, egui::Button::new(if delta < 0 { "‹│" } else { "│›" }));
+        self.frame_buttons_with_labels(ui, duration, false);
+    }
+
+    fn frame_buttons_with_labels(&mut self, ui: &mut Ui, duration: u64, show_labels: bool) {
+        for (label, symbol, delta) in [("Previous Frame", "‹│", -1), ("Next Frame", "│›", 1)] {
+            let button = ui.add_enabled(duration > 0, egui::Button::new(if show_labels { label } else { symbol }));
             button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, duration > 0, label));
             if button.on_hover_text(label).clicked() {
                 self.step(delta, ui.ctx());
@@ -855,11 +859,19 @@ impl Workbench {
     }
 
     fn preview_transport(&mut self, ui: &mut Ui, duration: u64) {
-        ui.horizontal_wrapped(|ui| {
+        let show_labels = ui.available_width() >= 490.0;
+        let transport = |ui: &mut Ui| {
             self.play_button(ui, duration);
-            self.frame_buttons(ui, duration);
+            if show_labels { ui.spacing_mut().button_padding.x = 8.0; }
+            self.frame_buttons_with_labels(ui, duration, show_labels);
             self.transport_time(ui, false);
-        });
+        };
+        if show_labels {
+            // Let the clock choose a shorter form before it would wrap below the preview.
+            ui.horizontal(transport);
+        } else {
+            ui.horizontal_wrapped(transport);
+        }
     }
 
     fn preview_picture(&mut self, ui: &mut Ui, accent: Color32, height: f32) {
@@ -2101,7 +2113,8 @@ mod workbench_tests {
                 egui::Shape::Text(text) if shape.clip_rect.contains_rect(text.visual_bounding_rect()) => Some(text.galley.text()),
                 _ => None,
             }).collect();
-            for expected in ["Preparing…", "‹│", "│›"] { assert!(texts.contains(&expected), "{texts:?}"); }
+            let (previous, next) = if expanded { ("Previous Frame", "Next Frame") } else { ("‹│", "│›") };
+            for expected in ["Preparing…", previous, next] { assert!(texts.contains(&expected), "{texts:?}"); }
             assert!(!texts.iter().any(|text| text.starts_with("Loading frame") || text.starts_with("Preparing playback")));
         }
         editor.pause();

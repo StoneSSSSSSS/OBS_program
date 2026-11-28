@@ -140,7 +140,9 @@ impl Workbench {
         let sound_selected = matches!(state.properties, Some(Properties::Sound { .. }));
         let compact_sound = sound_selected && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
         let compact_project = self.selected.is_none() && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
-        let compact_header = compact_sound || compact_project;
+        let compact_shot_timing = matches!(state.properties, Some(Properties::Shot { .. }))
+            && state.shot_tab == ShotTab::Timing && ui.available_height() < 200.0;
+        let compact_header = compact_sound || compact_project || compact_shot_timing;
         if compact_header {
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().button_padding.y = 3.0;
@@ -363,16 +365,19 @@ impl Workbench {
                         };
                         match state.shot_tab {
                             ShotTab::Timing => {
-                                ui.horizontal(|ui| {
-                                    trim_units(ui, &mut state.frame_units, fps);
-                                    asset_name(ui);
+                                ui.scope(|ui| {
+                                    shot_timing_spacing(ui);
+                                    ui.horizontal(|ui| {
+                                        trim_units(ui, &mut state.frame_units, fps);
+                                        asset_name(ui);
+                                    });
+                                    let unit = state.frame_units.then_some(fps);
+                                    if asset.info.kind == AssetKind::Video {
+                                        trim_fields(ui, input, output, seconds(asset.info.duration), unit);
+                                    } else {
+                                        duration_field(ui, *input, output, still_limit, unit);
+                                    }
                                 });
-                                let unit = state.frame_units.then_some(fps);
-                                if asset.info.kind == AssetKind::Video {
-                                    trim_fields(ui, input, output, seconds(asset.info.duration), unit);
-                                } else {
-                                    duration_field(ui, *input, output, still_limit, unit);
-                                }
                             }
                             ShotTab::Framing => {
                                 visual_transform_fields(ui, visual_transform);
@@ -402,9 +407,23 @@ impl Workbench {
                         duration_field(ui, *input, output, still_limit, state.frame_units.then_some(fps));
                     }
                 }
+                let timing = state.shot_tab == ShotTab::Timing;
+                if timing {
+                    ui.horizontal_wrapped(|ui| {
+                        shot_timing_spacing(ui);
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().button_padding.x = 5.0;
+                        ui.label("At playhead");
+                        let set_in = ui.button("Set In").on_hover_text("Set In at Playhead");
+                        let set_out = ui.button("Set Out").on_hover_text("Set Out at Playhead");
+                        if set_in.clicked() { self.mark_trim(selection, true, ui.ctx()); }
+                        if set_out.clicked() { self.mark_trim(selection, false, ui.ctx()); }
+                    });
+                }
                 if let Some(index) = self.selected_shot_index() {
                     ui.label(RichText::new(format!("Video {} · Timeline start {}", index + 1, clock(at))).small().color(theme::TEXT_DIM));
                 }
+                if timing { return; }
             }
             Properties::Sound { role, at, input, output, gain, fade } => {
                 let Selection::Sound(id) = selection else { return; };
@@ -582,6 +601,13 @@ fn duration_field(ui: &mut Ui, input: f64, output: &mut f64, limit: f64, fps: Op
     let mut duration = *output - input;
     if unit_time_field(ui, "Duration", &mut duration, limit - input, fps).changed() {
         *output = input + duration;
+    }
+}
+
+fn shot_timing_spacing(ui: &mut Ui) {
+    if ui.clip_rect().height() < 125.0 {
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.spacing_mut().button_padding.y = 3.0;
     }
 }
 
@@ -955,8 +981,8 @@ mod tests {
 
             let timing = fixture.frame(Vec::new());
             assert_eq!(timing.offset, 0.0);
-            for label in ["Timing", "Framing", "Camera audio", "Source In", "Source Out"] {
-                assert!(timing.shows(label), "{label} is clipped at {width} by {height}");
+            for label in ["Timing", "Framing", "Camera audio", "Source In", "Source Out", "At playhead", "Set In", "Set Out"] {
+                assert!(timing.shows(label), "{label} is clipped at {width} by {height}: {:?}", timing.visible_text);
             }
             let framing = fixture.click("Framing");
             assert!(framing.shows("Fit"));
