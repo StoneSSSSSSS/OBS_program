@@ -1,0 +1,105 @@
+use super::{filename, safe_name, PROJECT_EXTENSION};
+use crate::{qa_driver, theme};
+use anyhow::Result;
+use cv_core::editor::Project;
+use eframe::egui::{self, Ui};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+enum Status {
+    Running(Receiver<Result<PathBuf>>),
+    Saved(PathBuf),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub(super) struct Collection {
+    status: Option<Status>,
+}
+
+impl Collection {
+    pub(super) fn running(&self) -> bool {
+        matches!(self.status, Some(Status::Running(_)))
+    }
+
+    pub(super) fn pick(
+        &mut self,
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+        current: Option<&Path>,
+        project: &Project,
+    ) {
+        let directory = cv_core::paths::data_dir();
+        let parent = current.and_then(Path::parent).unwrap_or(&directory);
+        let project_file = current.and_then(Path::file_name).map(OsString::from)
+            .unwrap_or_else(|| format!("ClipVault - {}.{PROJECT_EXTENSION}", safe_name(&project.name)).into());
+        let Some(destination) = qa_driver::save_file(|| {
+            rfd::FileDialog::new()
+                .set_parent(frame)
+                .set_title("Collect Portable Project — Name a New Folder")
+                .set_directory(parent)
+                .set_file_name(format!("Portable - {}", safe_name(&project.name)))
+                .save_file()
+        }) else {
+            return;
+        };
+
+        let (send, receive) = mpsc::channel();
+        let wake = ctx.clone();
+        let snapshot = project.clone();
+        let task = std::thread::Builder::new().name("clipvault-editor-collect".into()).spawn(move || {
+            let _ = send.send(snapshot.collect_portable(&destination, &project_file));
+            wake.request_repaint();
+        });
+        self.status = Some(match task {
+            Ok(_) => Status::Running(receive),
+            Err(error) => Status::Failed(format!("Could not start collection: {error}")),
+        });
+    }
+
+    pub(super) fn poll(&mut self) {
+        let Some(Status::Running(receive)) = &self.status else { return; };
+        self.status = Some(match receive.try_recv() {
+            Ok(Ok(path)) => Status::Saved(path),
+            Ok(Err(error)) => Status::Failed(format!("Could not collect portable project: {error:#}")),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Status::Failed("Portable project worker stopped. Try again.".into()),
+        });
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, error_details: &mut Option<String>) -> bool {
+        let Some(status) = &self.status else { return false; };
+        let mut dismiss = false;
+        ui.horizontal(|ui| match status {
+            Status::Running(_) => {
+                ui.spinner();
+                ui.label("Collecting portable project…");
+            }
+            Status::Saved(path) => {
+                dismiss = ui.small_button("Dismiss").on_hover_text("Hide the collection result").clicked();
+                if let Some(folder) = path.parent() {
+                    if ui.small_button("Open Handoff Folder").on_hover_text(folder.display().to_string()).clicked() {
+                        if let Err(error) = std::process::Command::new("explorer.exe").arg(folder).spawn() {
+                            *error_details = Some(format!("Open {}: {error}", folder.display()));
+                        }
+                    }
+                }
+                let label = format!("Collected {}. Original project and media untouched.", filename(path));
+                ui.add(egui::Label::new(label).truncate()).on_hover_text(path.display().to_string());
+            }
+            Status::Failed(error) => {
+                dismiss = ui.small_button("Dismiss").on_hover_text("Hide the collection error").clicked();
+                if ui.small_button("Details").clicked() {
+                    *error_details = Some(error.clone());
+                }
+                let label = egui::Label::new(egui::RichText::new(error).color(theme::DANGER)).truncate();
+                ui.add(label).on_hover_text(error);
+            }
+        });
+        if dismiss {
+            self.status = None;
+        }
+        true
+    }
+}

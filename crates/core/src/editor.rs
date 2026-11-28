@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 mod captions;
 mod cues;
+#[cfg(windows)]
+mod portable;
 mod storage;
 pub use captions::{Caption, CaptionPosition, CaptionRun, OverlayStyle, TitlePosition, TitleSize};
 #[cfg(test)]

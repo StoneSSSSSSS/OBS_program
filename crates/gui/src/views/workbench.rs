@@ -1,7 +1,9 @@
 //! The independent Editor page. Recording and Clips keep their shared player.
 mod availability;
+mod bin_lanes;
 mod captions;
 mod inspector;
+mod portable;
 mod preview;
 mod timeline;
 mod title_monitor;
@@ -147,12 +149,13 @@ pub struct Workbench {
     error_details: Option<String>,
     selected_asset: Option<Id>,
     selected: Option<Selection>,
-    audio_role: SoundRole,
+    bin_lanes: bin_lanes::BinLanes,
     timeline: timeline::Timeline,
     inspector: inspector::Inspector,
     playhead: u64,
     preview: preview::Preview,
     export: preview::Export,
+    collection: portable::Collection,
     last_export: Option<PathBuf>,
     imports: Option<Receiver<Probed>>,
     availability: availability::Availability,
@@ -185,12 +188,13 @@ impl Default for Workbench {
             error_details: None,
             selected_asset: None,
             selected: None,
-            audio_role: SoundRole::Music,
+            bin_lanes: bin_lanes::BinLanes::default(),
             timeline: timeline::Timeline::default(),
             inspector: inspector::Inspector::default(),
             playhead: 0,
             preview: preview::Preview::default(),
             export: preview::Export::default(),
+            collection: portable::Collection::default(),
             last_export: None,
             imports: None,
             availability: availability::Availability::default(),
@@ -262,6 +266,7 @@ impl Workbench {
         self.finish_relink(ui.ctx());
         self.availability.poll(ui.ctx());
         self.export.poll();
+        self.collection.poll();
         if self.tab == Tab::Workbench {
             self.preview.poll(ui.ctx(), &self.history.project, self.revision, &mut self.playhead, &mut self.availability);
         }
@@ -360,6 +365,16 @@ impl Workbench {
                     ui.close();
                     self.save(true, frame);
                 }
+                ui.separator();
+                let can_collect = !self.collection.running() && self.imports.is_none() && self.relink_task.is_none();
+                if ui.add_enabled(can_collect, egui::Button::new("Collect Portable Project…"))
+                    .on_hover_text("Name a new handoff folder. Example: Screening\\Festival.cvproj, with the media in Screening\\Media.")
+                    .clicked()
+                {
+                    ui.close();
+                    self.pause();
+                    self.collection.pick(frame, ui.ctx(), self.file.as_deref(), &self.history.project);
+                }
             });
             if ui.add_enabled(self.imports.is_none(), egui::Button::new("Import Media…"))
                 .on_hover_text("Ctrl+I · or drop files into the Editor").clicked()
@@ -393,7 +408,7 @@ impl Workbench {
     }
 
     fn output_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        let mut row = false;
+        let mut row = self.collection.show(ui, &mut self.error_details);
         let mut choose_export = false;
         if let Some(status) = self.export.status() {
             row = true;
@@ -783,14 +798,18 @@ impl Workbench {
         // A sidebar bin can be narrower than the compact editor even on a tall monitor.
         let compact = ui.available_width() < 345.0
             || (ui.ctx().viewport_rect().height() < 590.0 && ui.available_width() < 600.0);
+        let audio_asset = selected.filter(|asset| asset.info.kind == AssetKind::Audio);
+        let mut lane_picker = |ui: &mut Ui| {
+            if let Some(asset) = audio_asset {
+                let role = self.bin_lanes.role(&self.history.project, asset.id);
+                if let Some(chosen) = bin_lanes::picker(ui, asset.id, role, compact) {
+                    self.bin_lanes.choose(asset.id, chosen);
+                }
+            }
+        };
         ui.horizontal_wrapped(|ui| {
-            if let Some(asset) = selected.filter(|asset| asset.info.kind == AssetKind::Audio && compact) {
-                egui::ComboBox::from_id_salt(("editor-bin-role-compact", asset.id)).width(65.0)
-                    .selected_text(role_name(self.audio_role)).show_ui(ui, |ui| {
-                        for role in [SoundRole::Voice, SoundRole::Music, SoundRole::Effect] {
-                            ui.selectable_value(&mut self.audio_role, role, role_name(role));
-                        }
-                    }).response.on_hover_text("Audio lane for the next sound");
+            if compact {
+                lane_picker(ui);
             }
             let eligible = selected.is_some_and(|asset| !self.availability.missing(asset.id));
             let audio = selected.is_some_and(|asset| asset.info.kind == AssetKind::Audio);
@@ -814,8 +833,8 @@ impl Workbench {
                 relink = self.selected_asset;
             }
         });
-        if selected.is_some_and(|asset| asset.info.kind == AssetKind::Audio) && !compact {
-            role_picker(ui, "editor-bin-role", &mut self.audio_role);
+        if !compact {
+            lane_picker(ui);
         }
         ui.separator();
         let assets = &self.history.project.assets;
@@ -971,10 +990,11 @@ impl Workbench {
         let Some(kind) = self.history.project.asset(id).map(|asset| asset.info.kind) else { return; };
         match (kind, drop_role) {
             (AssetKind::Audio, _) => {
-                let role = drop_role.unwrap_or(self.audio_role);
+                let role = drop_role.unwrap_or_else(|| self.bin_lanes.role(&self.history.project, id));
                 let at = at.unwrap_or(self.playhead);
-                if let Some(id) = self.change(ctx, |project| project.add_sound(id, role, at)) {
-                    self.selected = Some(Selection::Sound(id));
+                if let Some(sound_id) = self.change(ctx, |project| project.add_sound(id, role, at)) {
+                    self.bin_lanes.choose(id, role);
+                    self.selected = Some(Selection::Sound(sound_id));
                 }
             }
             (_, Some(_)) => self.notice = Some(Notice::Error("Drop video and images on the Video lane".into())),
@@ -1059,6 +1079,7 @@ impl Workbench {
             Selection::Sound(id) => project.sounds.iter().any(|sound| sound.id == *id),
         });
         self.selected_asset = self.selected_asset.filter(|&id| project.asset(id).is_some());
+        self.bin_lanes.retain(project);
         self.availability.sync(&project.assets);
         self.preview.invalidate(ctx);
     }
@@ -1110,6 +1131,7 @@ impl Workbench {
         self.file = path;
         self.selected = None;
         self.selected_asset = None;
+        self.bin_lanes = bin_lanes::BinLanes::default();
         self.playhead = 0;
         self.imports = None;
         self.relink_task = None;
@@ -1831,12 +1853,4 @@ mod workbench_tests {
         editor.redo(&ctx);
         assert!(editor.dirty());
     }
-}
-
-fn role_picker(ui: &mut Ui, id: &'static str, role: &mut SoundRole) {
-    ui.push_id(id, |ui| ui.horizontal_wrapped(|ui| {
-        for r in [SoundRole::Music, SoundRole::Voice, SoundRole::Effect] {
-            ui.selectable_value(role, r, role_name(r));
-        }
-    }));
 }

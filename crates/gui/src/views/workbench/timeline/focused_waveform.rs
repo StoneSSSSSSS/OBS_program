@@ -289,13 +289,15 @@ mod tests {
     ) -> egui::FullOutput {
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(810.0, 480.0));
         let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-        ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             if focus {
                 editor.waveform_view(ui, Color32::WHITE);
             } else {
                 editor.board(ui, editor.history.project.duration(), Color32::WHITE);
             }
-        })
+        });
+        output.textures_delta.clear();
+        output
     }
 
     fn click(ctx: &egui::Context, editor: &mut Workbench, point: Pos2, focus: bool) -> egui::FullOutput {

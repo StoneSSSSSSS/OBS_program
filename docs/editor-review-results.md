@@ -10,16 +10,18 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | Media handoff and relink | 98/100 | The recipient reopened both relocated cameras and exported all 175 frames. Both camera files were byte-identical to their originals. The operator had to copy them outside ClipVault and relink each source individually. |
 | Client revision | 97/100 | A first-time editor verified 343 pictures, the 1.20-second opening copy and 2.00-second original at the end. The reviewer wanted direct placement, a way to preview the selected shot and the full name of short shots. |
 | Location sound | 99/100 | Three cue starts matched within a sample, the middle cue measured 50.03%, and the closing two seconds were digital silence. The selected file moved below the Media Bin controls. |
-| Portrait montage | 96/100 | All 222 frames of a 9.25-second portrait trailer matched. Focus controls needed a taller Inspector, and the Wiki search for an exact still duration ranked another guide first. |
+| Portrait montage | 97/100 | All 216 pictures in the nine-second full-HD trailer matched, including the right-hand scoreboard and complete still borders. The 24 fps track began its third shot 1/24,000 s early. The reviewer also wanted the tracks visible on a shorter window and quicker Play. |
 | Long assembly | 97/100 | A 6,395-frame master preserved all other shots and closing audio. The compact thumbnail lacked an expansion label, and the Wiki missed “broadcast master”. |
 | Accessible screening | 98/100 | All 279 pictures matched, including 54 frames with captions over black. The standard preview made accents hard to read, and expanding it hid the caption lane. |
-| Narrated tutorial | 95/100 | The 12-second mixes had identical picture and a 7.96 dB bed difference in both preview and MP4. The reviewer deducted for missing listening evidence, delay before playback, an offscreen fade control and help search. |
+| Narrated tutorial | 96/100 | Both 12-second versions had 360 identical pictures. The second bed measured 8.9 dB lower beneath speech. The reviewer requested independent lane selections, easier source trimming and help for a bed that extends the movie. Their first-20-ms observation was resolved by comparing the same decoder. |
 | Sports highlight | 97/100 | Two 110-frame exports matched on decoded video, audio, timing and color. The reviewer wanted an explanation of source counters, project frame numbering and output color. |
 | Edge cases | 100/100 | Stacked notices, Unicode paths, rejected edits, source preservation and retry passed in the focused round. |
 
 The first square-teaser ideas review scored 84/100 on its own usability scale. A second operator scored 90/100 and verified an 8.5-second square MP4 with a picture cut on the 4-second music accent. They requested audio waveforms, simpler title overlays and visible fade controls. A third first-time operator scored 84/100. Their 270-frame arts announcement cut on the accent at 4.500 seconds, with a 1.50-second fade. They wanted to enlarge the waveform and see title wrapping before committing the edit.
 
 An earlier handoff scored 97/100. That operator requested a relink receipt and guidance for redirecting a source that was still online.
+
+The preceding portrait review scored 96/100 on a 222-frame trailer and asked for easier framing and more precise still-duration help. The preceding narration review scored 95/100, with a 7.96 dB difference between its two music beds.
 
 The preceding client revision scored 98/100. Both camera shots and all 353 rendered pictures matched. That operator requested clearer units and a better search result for “exact frame”.
 
@@ -115,6 +117,8 @@ On the two-angle edit, retaining the last four paused frames cut a repeated work
 On a 26-second edit with a continuous synthetic soundtrack, process-only audio capture previously showed 620 ms and 610 ms of silence at preview render boundaries. With one segment prepared ahead, the same edit played continuously for 26.00 seconds. At the three joins, the captured audio matched the full export with zero measured sample lag and an RMS level difference below 0.001 dB. The test observed at most two completed preview files. A slow computer can still pause at a boundary if the next segment takes longer to render than the current segment takes to play.
 
 A 16-second stereo WAV produced 26,416 bytes of waveform data in 112 ms in an unoptimized build. Synthetic accents appeared at the expected times for WAV, MP3, M4A/AAC, FLAC, WMA and standalone AAC on this machine. One background worker handles visible sound assets. Leaving the Editor cancels analysis.
+
+On a 12-second narrated edit, a Windows Media Foundation decode of each exported MP4 matched the captured ClipVault playback on all 576,000 stereo sample frames, including startup. The short initial difference observed when comparing FFmpeg output also occurred between the two decoders on those same AAC packets. Subjective listening was unavailable in the review interface.
 
 A live title draft matched the applied native thumbnail pixel for pixel at 640 × 384. In the Windows GUI, a large two-line headline over the top of a camera image hid part of the scoreboard. Changing its size and position revealed the scoreboard before committing any edit. A separate 30 fps export contained the two-second title on zero-based frames 15 and 59. Frames 60 and 150 matched the original edit, and the exported subtitle file retained only its original bilingual cue.
 

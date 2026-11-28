@@ -19,6 +19,13 @@ enum ShotTab {
     CameraAudio,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SoundTab {
+    #[default]
+    Mix,
+    Timing,
+}
+
 #[derive(Default)]
 pub(super) struct Inspector {
     selection: Option<Selection>,
@@ -27,6 +34,7 @@ pub(super) struct Inspector {
     original: Option<Properties>,
     validation_error: Option<String>,
     shot_tab: ShotTab,
+    sound_tab: SoundTab,
     frame_units: bool,
     name: String,
     canvas: Option<Canvas>,
@@ -47,6 +55,7 @@ impl Workbench {
         }
         if selection_changed {
             state.shot_tab = ShotTab::Timing;
+            state.sound_tab = SoundTab::Mix;
             state.scroll_offset = 0.0;
         }
         if selection_changed || revision_changed {
@@ -58,13 +67,24 @@ impl Workbench {
 
         if state.properties == state.original { state.validation_error = None; }
         let wheel = inspector_wheel(ui, &mut state.owns_wheel_scroll);
+        let sound_selected = matches!(state.properties, Some(Properties::Sound { .. }));
+        let compact_sound = sound_selected && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
+        if compact_sound {
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.spacing_mut().button_padding.y = 3.0;
+        }
         let apply = ui.horizontal_wrapped(|ui| {
+            if compact_sound {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 5.0;
+            }
             ui.strong("Inspector");
             let label = if self.selected.is_some() { "Apply Changes" } else { "Apply Project Settings" };
             let pending = if self.selected.is_some() { state.properties != state.original } else {
                 state.name != self.history.project.name || state.canvas != Some(self.history.project.canvas)
             };
-            let mut button = egui::Button::new(label);
+            let text = if compact_sound { RichText::new(label).small() } else { RichText::new(label) };
+            let mut button = egui::Button::new(text);
             if pending {
                 button = button.stroke(egui::Stroke::new(1.0, theme::TEXT));
             }
@@ -90,6 +110,18 @@ impl Workbench {
                 }
             });
             if state.shot_tab != previous {
+                state.scroll_offset = 0.0;
+            }
+        }
+        if sound_selected {
+            let previous = state.sound_tab;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut state.sound_tab, SoundTab::Mix, "Mix")
+                    .on_hover_text("Lane, placement, gain and fades");
+                ui.selectable_value(&mut state.sound_tab, SoundTab::Timing, "Timing")
+                    .on_hover_text("Source In, Source Out and exact playhead trims");
+            });
+            if state.sound_tab != previous {
                 state.scroll_offset = 0.0;
             }
         }
@@ -257,19 +289,36 @@ impl Workbench {
                 let Selection::Sound(id) = selection else { return; };
                 let sound = project.sounds.iter().find(|sound| sound.id == id).unwrap();
                 let asset = project.asset(sound.asset).unwrap();
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("editor-sound-role").width(83.0)
-                        .selected_text(format!("{} lane", super::role_name(*role))).show_ui(ui, |ui| {
-                            for lane in [SoundRole::Voice, SoundRole::Music, SoundRole::Effect] {
-                                ui.selectable_value(role, lane, super::role_name(lane));
-                            }
-                        }).response.on_hover_text("Choose the audio lane");
-                    ui.add(egui::Label::new(filename(&asset.path)).truncate()).on_hover_text(asset.path.display().to_string());
-                });
-                time_field(ui, "Start on Timeline", at, seconds(i64::MAX as u64));
-                gain_field(ui, gain);
-                fade_fields(ui, fade, *output - *input);
-                trim_fields(ui, input, output, seconds(asset.info.duration), None);
+                match state.sound_tab {
+                    SoundTab::Mix => {
+                        time_field(ui, "Start on Timeline", at, seconds(i64::MAX as u64));
+                        gain_field(ui, gain);
+                        let duration = *output - *input;
+                        if ui.available_width() < 235.0 {
+                            let [fade_in, fade_out] = fade;
+                            let in_limit = duration.max(*fade_in);
+                            let out_limit = duration.max(*fade_out);
+                            paired_time_fields(ui, [("Fade in", fade_in, in_limit), ("Fade out", fade_out, out_limit)], None);
+                        } else {
+                            fade_fields(ui, fade, duration);
+                        }
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("editor-sound-role").width(83.0)
+                                .selected_text(format!("{} lane", super::role_name(*role)))
+                                .show_ui(ui, |ui| {
+                                    for lane in [SoundRole::Voice, SoundRole::Music, SoundRole::Effect] {
+                                        ui.selectable_value(role, lane, super::role_name(lane));
+                                    }
+                                }).response.on_hover_text("Choose the audio lane for this occurrence");
+                            ui.add(egui::Label::new(filename(&asset.path)).truncate())
+                                .on_hover_text(asset.path.display().to_string());
+                        });
+                        return;
+                    }
+                    SoundTab::Timing => {
+                        trim_fields(ui, input, output, seconds(asset.info.duration), None);
+                    }
+                }
             }
         }
         ui.horizontal_wrapped(|ui| {
@@ -416,13 +465,17 @@ fn duration_field(ui: &mut Ui, input: f64, output: &mut f64, limit: f64, fps: Op
 }
 
 fn trim_fields(ui: &mut Ui, input: &mut f64, output: &mut f64, limit: f64, fps: Option<u32>) {
+    paired_time_fields(ui, [("Source In", input, limit), ("Source Out", output, limit)], fps);
+}
+
+fn paired_time_fields(ui: &mut Ui, fields: [(&str, &mut f64, f64); 2], fps: Option<u32>) {
     let inline = ui.available_width() >= 310.0;
     ui.columns(2, |columns| {
-        for ((column, label), value) in columns.iter_mut().zip(["Source In", "Source Out"]).zip([input, output]) {
+        for (column, (label, value, limit)) in columns.iter_mut().zip(fields) {
             let field = |ui: &mut Ui| {
                 let name = ui.label(label);
                 let field = time_value(ui, value, limit, fps).labelled_by(name.id);
-                if label == "Source Out" { field.on_hover_text("Exclusive end. The frame at this position is left out."); }
+                if label == "Source Out" { field.on_hover_text("Exclusive end. Playback stops before this source position."); }
             };
             if inline { column.horizontal(field); } else { column.vertical(field); }
         }
@@ -805,6 +858,93 @@ mod tests {
                 assert!(framing.shows(label), "{label} missing from still Framing");
             }
         }
+    }
+
+    fn sound_occurrence(fixture: &mut Fixture, name: &str, duration: u64) -> Selection {
+        let project = &mut fixture.editor.history.project;
+        let asset = project.import(PathBuf::from(name), AssetInfo {
+            kind: AssetKind::Audio, fps_milli: None, duration, width: 0, height: 0,
+        }).unwrap();
+        Selection::Sound(project.add_sound(asset, SoundRole::Music, 0).unwrap())
+    }
+
+    #[test]
+    fn sound_timing_is_one_click_away_in_compact_inspectors() {
+        for (width, height, scale) in [(200.0, 176.0, 1.0), (226.0, 194.0, 1.25), (259.0, 230.0, 1.5)] {
+            let mut fixture = Fixture::new();
+            fixture.width = width;
+            fixture.height = height;
+            fixture.native_scale = scale;
+            fixture.editor.selected = Some(sound_occurrence(&mut fixture, "Music bed.wav", 4 * TICKS_PER_SECOND));
+
+            let mix = fixture.frame(Vec::new());
+            assert_eq!(mix.offset, 0.0);
+            for label in ["Mix", "Timing", "Start on Timeline", "Gain", "Fade in", "Fade out"] {
+                assert!(mix.shows(label), "{label} is clipped in Mix at {width} by {height}: {:?}", mix.visible_text);
+            }
+            let timing = fixture.click("Timing");
+            assert_eq!(timing.offset, 0.0);
+            for label in ["Source In", "Source Out", "Set Out at Playhead"] {
+                assert!(timing.shows(label), "{label} is clipped in Timing at {width} by {height}: {:?}", timing.visible_text);
+            }
+            assert!(fixture.click("Mix").shows("Gain"));
+        }
+    }
+
+    #[test]
+    fn trim_sound_at_picture_end_respects_the_existing_start_and_source_in() {
+        let mut fixture = Fixture::new();
+        fixture.height = 260.0;
+        let selection = sound_occurrence(&mut fixture, "Long music bed.wav", 16 * TICKS_PER_SECOND);
+        let project = &mut fixture.editor.history.project;
+        project.title("Picture until 12 seconds".into(), 12 * TICKS_PER_SECOND - project.visual_duration()).unwrap();
+        let sound = &mut project.sounds[0];
+        sound.at = 2 * TICKS_PER_SECOND;
+        sound.range.start = TICKS_PER_SECOND;
+        assert_eq!(project.visual_duration(), 12 * TICKS_PER_SECOND);
+        assert_eq!(project.duration(), 17 * TICKS_PER_SECOND);
+        fixture.editor.selected = Some(selection);
+        fixture.editor.playhead = 12 * TICKS_PER_SECOND;
+
+        fixture.click("Timing");
+        fixture.click("Set Out at Playhead");
+        let edited = &fixture.editor.history.project;
+        assert_eq!(edited.duration(), edited.visual_duration());
+        assert_eq!(edited.sounds[0].at, 2 * TICKS_PER_SECOND);
+        assert_eq!(edited.sounds[0].range, Span { start: TICKS_PER_SECOND, end: 11 * TICKS_PER_SECOND });
+    }
+
+    #[test]
+    fn sound_tabs_keep_pending_changes_and_reset_for_another_occurrence() {
+        let mut fixture = Fixture::new();
+        fixture.height = 250.0;
+        let first = sound_occurrence(&mut fixture, "Music bed.wav", 4 * TICKS_PER_SECOND);
+        let second = sound_occurrence(&mut fixture, "Voiceover.wav", TICKS_PER_SECOND);
+        fixture.editor.selected = Some(first);
+        fixture.frame(Vec::new());
+        let Some(Properties::Sound { gain, fade, .. }) = &mut fixture.editor.inspector.properties else {
+            panic!("expected sound mix");
+        };
+        *gain = 0.2;
+        fade[1] = 0.5;
+        fixture.click("Timing");
+        let Some(Properties::Sound { output, .. }) = &mut fixture.editor.inspector.properties else {
+            panic!("expected sound timing");
+        };
+        *output = 2.0;
+        fixture.click("Apply Changes");
+        let edited = &fixture.editor.history.project.sounds[0];
+        assert_eq!(edited.gain, 0.2);
+        assert_eq!(edited.range.end, 2 * TICKS_PER_SECOND);
+        assert_eq!(edited.audio_fade.unwrap().fade_out, TICKS_PER_SECOND / 2);
+
+        fixture.editor.selected = Some(second);
+        let mix = fixture.frame(Vec::new());
+        assert!(mix.shows("Gain"));
+        assert!(!mix.shows("Source Out"));
+        let timing = fixture.click("Timing");
+        assert!(timing.shows("Source Out"));
+        assert!(matches!(fixture.editor.inspector.properties, Some(Properties::Sound { output: 1.0, gain: 1.0, .. })));
     }
 
     #[test]
