@@ -25,6 +25,7 @@ const PAGES: &[(&str, &str)] = &[
     ("workbench_preview", "Workbench"),
     ("workbench_wiki", "Editor Wiki"),
     ("workbench_short_timeline", "Video"),
+    ("workbench_short_preview", "Preview"),
     ("workbench_short_inspector", "Apply Changes"),
     ("workbench_short_bin", "Add at "),
     ("workbench_short_bin_saved", "Add at "),
@@ -93,7 +94,7 @@ fn collect_lines(shape: &Shape, clip: Rect, lines: &mut Vec<Line>, opaque: &mut 
         Shape::Text(text) => {
             for row in &text.galley.rows {
                 let label = row.text();
-                if !label.chars().any(char::is_alphanumeric) {
+                if !label.chars().any(char::is_alphanumeric) && !matches!(label.trim(), "‹│" | "│›") {
                     continue;
                 }
                 let bounds = row
@@ -211,6 +212,7 @@ fn inspect(
             "editor_export" => &["Export to size limit", "Export full quality"],
             "workbench" | "workbench_preview" => &["Project", "Import Media…", "Export MP4…"],
             "workbench_wiki" => &["All topics", "Clear"],
+            "workbench_short_preview" => &["Play", "‹│", "│›"],
             "workbench_short_timeline" => &["Edit", "View", "Selected Item"],
             "workbench_short_inspector" => &["Inspector", "Apply Changes"],
             "workbench_short_bin" | "workbench_short_bin_saved" | "workbench_short_bin_stack" => &["Add at ", "Relink Media…", "Synthetic cue.wav"],

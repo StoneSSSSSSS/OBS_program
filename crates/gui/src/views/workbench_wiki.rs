@@ -58,9 +58,9 @@ const GUIDES: &[Guide] = &[
         "Select the closing chapter card, title or shot and choose Move Earlier until it reaches the front. Move Later sends a shot toward the end. Duplicate inserts a second occurrence immediately after the selection.",
         "Drag the duplicate’s right trim handle left to try a shorter version. For an exact change, enter Duration for a title, color or still, or Source Out for a video. Press Enter to apply the typed value immediately, or click Apply Changes after leaving the field. Undo restores the previous length.",
         "Save the revision and reopen it to check the order before exporting."] },
-    Guide { section: "Timeline", title: "Navigate a long sequence", terms: "zoom pan scroll horizontal scrub fit overview navigate playhead long timeline seek",
+    Guide { section: "Timeline", title: "Navigate a long sequence", terms: "broadcast conform conforming assembly online offline conform duration picture duration shot length penultimate zoom pan scroll horizontal scrub fit overview navigate playhead long timeline seek",
         intro: "The playhead is a position in the assembled video. A source start refers to time inside an imported file.",
-        steps: &["Choose Fit to see the entire sequence. Open Select Item and choose the picture or sound to jump to its start. For the penultimate shot choose the second-to-last Video entry. Zoom in to inspect the cut.",
+        steps: &["Choose Fit to see the entire sequence. Open Select Item and choose the picture or sound to jump to its start. For the penultimate shot choose the second-to-last Video entry. Zoom in to inspect the cut. To conform a video to a requested picture duration, select the occurrence and adjust Source Out in Inspector. For a 4.40-second shot beginning at Source In 2.00 s, enter 6.40 s for Source Out. Press Enter to apply.",
         "Choose Pan → Pan Left or Pan Right to move the visible time window. Click or drag on the ruler to seek within it.",
         "Use the frame controls to check a cut. Fit returns to the full sequence. On a narrow screen choose Timeline. Use View for Fit, Zoom or Pan when space is tight. Drag the divider beneath the preview to change its height when available."] },
     Guide { section: "Sound", title: "Keep or mute the original camera audio", terms: "audio embedded source footage camera microphone original recorded sound mute clip split reorder duplicate",
@@ -119,7 +119,7 @@ const GUIDES: &[Guide] = &[
         intro: "Use these shortcuts when editing in the Workbench.",
         steps: &["Choose Go to on the timeline, View → Go to time… in a small window, or click the playback clock. Type seconds or minutes:seconds and press Enter. Last frame jumps to the start of the final picture. End (exclusive) jumps to the instant after the movie while holding that same picture. Project frame numbers in the playback clock start at 1. Space plays or pauses. Comma steps back one frame and period steps forward. S splits the selected item and Delete removes it.",
         "Ctrl+Z undoes and Ctrl+Y redoes. Ctrl+I imports media. Ctrl+O opens a project, Ctrl+S saves, and Ctrl+Shift+S saves a new version.",
-        "Choose Expand Preview above the picture for a larger monitor. Use the scrub bar beneath it to seek. Choose Restore Preview for the editing layout."] },
+        "Choose Expand Preview above the picture for a larger monitor. The small thumbnail also expands when clicked. On a short window the expanded monitor keeps frame controls and the scrub bar visible together. Choose Restore Preview for the editing layout."] },
     Guide { section: "Pictures", title: "Add a title card or solid color", terms: "slate title text credit opening chapter intertitle black blank color matte",
         intro: "Title cards and color frames occupy time in the picture sequence.",
         steps: &["Choose + Title, enter the text and duration, then choose Beginning for an opener or End for credits. Add to Timeline inserts the card in one step.",
@@ -161,7 +161,19 @@ fn search_terms(query: &str) -> impl Iterator<Item = &str> {
 }
 
 fn has_term(text: &str, word: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric()).any(|token| token.starts_with(word))
+    text.split(|c: char| !c.is_alphanumeric()).any(|token| {
+        if token.starts_with(word) { return true; }
+        // Searchers often describe a finished or ongoing action: published, moving, trimming.
+        for suffix in ["ing", "ed", "es", "s"] {
+            let Some(root) = word.strip_suffix(suffix).filter(|root| root.len() >= 3) else { continue };
+            if token == root || token.strip_suffix('e') == Some(root) { return true; }
+            if matches!(suffix, "ing" | "ed") && root.strip_prefix(token).is_some_and(|extra| {
+                extra.len() == 1 && token.ends_with(extra) && extra.as_bytes()[0].is_ascii_alphabetic()
+            }) { return true; }
+        }
+        word.strip_suffix("ies").zip(token.strip_suffix('y'))
+            .is_some_and(|(root, stem)| root.len() >= 2 && root == stem)
+    })
 }
 
 fn rank(guide: &Guide, query: &str) -> Option<usize> {
@@ -286,12 +298,27 @@ fn article(ui: &mut Ui, topic: usize) {
 mod tests {
     use super::*;
     #[test]
+    fn understands_common_forms_of_editor_actions() {
+        for (entry, search) in [
+            ("publish", "published"), ("move", "moving"), ("trim", "trimming"),
+            ("frame", "frames"), ("copy", "copies"), ("clip", "clipped"),
+        ] {
+            assert!(has_term(entry, search), "{entry} should match {search}");
+        }
+        assert!(!has_term("camera", "camping"));
+        assert!(!has_term("a", "added"));
+    }
+
+    #[test]
     fn opens_the_relevant_article_for_common_editing_requests() {
         let ctx = egui::Context::default();
         let mut state = Wiki::default();
         for (query, title) in [
             ("move chapter card", "Reorder shots and revise a cut"),
             ("publish", "Export, cancel and find the result"),
+            ("published movie", "Export, cancel and find the result"),
+            ("conform", "Navigate a long sequence"),
+            ("picture duration", "Navigate a long sequence"),
             ("right-side detail", "Make a portrait or square montage"),
             ("end of file", "Find the last frame and the end of the movie"),
         ] {

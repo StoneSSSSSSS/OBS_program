@@ -184,7 +184,7 @@ impl Workbench {
         } else if page == "workbench_short_captions" {
             self.history.project.caption("Opening cue".into(), cv_core::editor::Span { start: 0, end: TICKS_PER_SECOND }).expect("fixture cue");
         }
-        self.preview_expanded = page == "workbench_preview";
+        self.preview_expanded = matches!(page, "workbench_preview" | "workbench_short_preview");
         self.tab = if page == "workbench_wiki" { Tab::Wiki } else { Tab::Workbench };
     }
 
@@ -224,6 +224,22 @@ impl Workbench {
             return;
         }
 
+        if self.preview_expanded && ui.ctx().viewport_rect().height() < 500.0 {
+            let (stage, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            region(ui, "editor-focus-preview", stage, |ui| self.stage_card(ui, ctx.accent));
+        } else {
+            self.editing_layout(ui, frame, ctx.accent);
+        }
+
+        if self.seek_input.is_none() { self.shortcuts(ui, frame); }
+        self.seek_dialog(ui.ctx());
+        self.details_window(ui.ctx());
+        self.replace_prompt(ui.ctx(), frame);
+        self.generator_prompt(ui.ctx());
+        self.caption_window(ui.ctx(), frame);
+    }
+
+    fn editing_layout(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
         self.commands(ui, frame);
         let compact = ui.available_width() < 600.0 || self.preview_expanded;
         if compact {
@@ -239,24 +255,17 @@ impl Workbench {
         self.output_status(ui, frame);
         ui.add_space(6.0);
         if ui.available_width() < 600.0 && !self.preview_expanded {
-            self.compact_workspace(ui, frame, ctx.accent);
+            self.compact_workspace(ui, frame, accent);
         } else {
             egui::ScrollArea::vertical()
             .id_salt("editor-workbench")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.upper(ui, frame, ctx.accent);
+                self.upper(ui, frame, accent);
                 ui.add_space(10.0);
-                self.timeline(ui, ctx.accent);
+                self.timeline(ui, accent);
             });
         }
-
-        if self.seek_input.is_none() { self.shortcuts(ui, frame); }
-        self.seek_dialog(ui.ctx());
-        self.details_window(ui.ctx());
-        self.replace_prompt(ui.ctx(), frame);
-        self.generator_prompt(ui.ctx());
-        self.caption_window(ui.ctx(), frame);
     }
 
     fn commands(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -542,7 +551,8 @@ impl Workbench {
                 });
             });
             let transport = if ui.available_width() < 340.0 { 57.0 } else { 33.0 };
-            let scrub_height = if self.preview_expanded { 26.0 } else { 0.0 };
+            // Leave the full transport buttons and card margin inside the focused monitor.
+            let scrub_height = if self.preview_expanded { 39.0 } else { 0.0 };
             let height = (ui.available_height() - transport - scrub_height - 5.0).max(42.0);
             let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, duration > 0, "Toggle preview playback"));
