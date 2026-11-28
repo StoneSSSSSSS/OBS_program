@@ -19,6 +19,7 @@ pub(super) struct Timeline {
     window: Option<Window>,
     gesture: Option<Gesture>,
     caption_rows: caption_lane::CaptionRows,
+    item_filter: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +127,15 @@ impl Workbench {
     }
 
     fn navigation_actions(&mut self, ui: &mut Ui, domain: u64, menu: bool) {
+        if menu {
+            let has_frames = self.history.project.duration() > 0;
+            for (label, delta) in [("Previous Frame", -1), ("Next Frame", 1)] {
+                if ui.add_enabled(has_frames, egui::Button::new(label)).clicked() {
+                    self.step(delta, ui.ctx());
+                    ui.close();
+                }
+            }
+        }
         if menu && ui.button("Go to time…").clicked() {
             self.seek_input = Some((String::new(), true));
             ui.close();
@@ -147,21 +157,66 @@ impl Workbench {
         let width = ui.available_width().clamp(70.0, 138.0);
         let label = if self.selected.is_some() { "Selected Item" } else { "Select Item" };
         let mut jump = None;
-        egui::ComboBox::from_id_salt("editor-select-item").width(width).selected_text(label).show_ui(ui, |ui| {
-            ui.selectable_value(&mut self.selected, None, "None");
-            let mut at = 0;
-            for (idx, shot) in project.shots.iter().enumerate() {
-                let name = shot_name(project, &shot.source);
-                let label = format!("Video {} · {} · {name}", idx + 1, clock(at));
-                if ui.selectable_value(&mut self.selected, Some(Selection::Shot(shot.id)), label).clicked() { jump = Some(at); }
-                at += shot.range.len();
-            }
-            for sound in &project.sounds {
-                let name = project.asset(sound.asset).map(|asset| filename(&asset.path)).unwrap_or_default();
-                let label = format!("{} · {} · {name}", role_name(sound.role), clock(sound.at));
-                if ui.selectable_value(&mut self.selected, Some(Selection::Sound(sound.id)), label).clicked() { jump = Some(sound.at); }
-            }
-        });
+        let popup = egui::ComboBox::from_id_salt("editor-select-item")
+            .width(width).selected_text(label)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                let mut search = String::new();
+                let mut enter = false;
+                if project.shots.len() + project.sounds.len() > 6 {
+                    let first = self.timeline.item_filter.is_none();
+                    let filter = self.timeline.item_filter.get_or_insert_with(String::new);
+                    let field = ui.add(egui::TextEdit::singleline(filter)
+                        .hint_text("Shot number, name or time").desired_width(200.0));
+                    if first { field.request_focus(); }
+                    search = filter.trim().to_lowercase();
+                    enter = !search.is_empty() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                }
+                if search.is_empty() && ui.selectable_value(&mut self.selected, None, "None").clicked() {
+                    ui.close();
+                }
+                let number = search.trim_start_matches('#').parse::<usize>().ok();
+                let mut first_match = None;
+                let mut matches = 0;
+                let mut draw = |ui: &mut Ui, selection: Selection, at: u64, ordinal: Option<usize>, label: String| {
+                    let found = match number {
+                        Some(n) => ordinal == Some(n),
+                        None => search.is_empty() || label.to_lowercase().contains(&search),
+                    };
+                    if found {
+                        matches += 1;
+                        first_match.get_or_insert((selection, at));
+                        if ui.selectable_value(&mut self.selected, Some(selection), label).clicked() {
+                            jump = Some(at);
+                            ui.close();
+                        }
+                    }
+                };
+                let mut at = 0;
+                for (idx, shot) in project.shots.iter().enumerate() {
+                    let name = shot_name(project, &shot.source);
+                    let label = format!("Video {} · {} · {name}", idx + 1, clock(at));
+                    draw(ui, Selection::Shot(shot.id), at, Some(idx + 1), label);
+                    at += shot.range.len();
+                }
+                for sound in &project.sounds {
+                    let name = project.asset(sound.asset).map(|asset| filename(&asset.path)).unwrap_or_default();
+                    let label = format!("{} · {} · {name}", role_name(sound.role), clock(sound.at));
+                    draw(ui, Selection::Sound(sound.id), sound.at, None, label);
+                }
+                if matches == 0 {
+                    ui.label("No matching items");
+                } else if enter && matches == 1 {
+                    if let Some((selection, at)) = first_match {
+                        self.selected = Some(selection);
+                        jump = Some(at);
+                        ui.close();
+                    }
+                }
+            });
+        if popup.inner.is_none() {
+            self.timeline.item_filter = None;
+        }
         if let Some(at) = jump {
             if let Some(window) = self.timeline.window.as_mut() {
                 if at < window.start || at >= window.start.saturating_add(window.span) {
@@ -531,5 +586,45 @@ fn paint_item(ui: &Ui, rect: Rect, item: &Item, selected: bool, focused: bool, a
                 painter.line_segment([Pos2::new(x, rect.center().y - 6.0), Pos2::new(x, rect.center().y + 6.0)], Stroke::new(2.5, accent));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    fn render(ctx: &egui::Context, editor: &mut Workbench, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(445.0, 384.0));
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| editor.item_picker(ui));
+        output.textures_delta.clear();
+        output.shapes.iter().filter_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else { return None };
+            Some((text.galley.text().to_owned(), text.visual_bounding_rect().center()))
+        }).collect()
+    }
+
+    #[test]
+    fn type_a_shot_number_to_select_a_late_occurrence() {
+        let mut editor = Workbench::default();
+        for _ in 0..44 { editor.history.project.color([30; 3], TICKS_PER_SECOND).unwrap(); }
+        let ctx = egui::Context::default();
+        let labels = render(&ctx, &mut editor, vec![]);
+        let button = labels.iter().find(|(label, _)| label == "Select Item").unwrap().1;
+        for pressed in [true, false] {
+            render(&ctx, &mut editor, vec![egui::Event::PointerMoved(button), egui::Event::PointerButton {
+                pos: button, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        render(&ctx, &mut editor, vec![]);
+        let rows = render(&ctx, &mut editor, vec![egui::Event::Text("#43".into())]);
+        let videos: Vec<_> = rows.iter().filter(|(label, _)| label.starts_with("Video ")).collect();
+        assert_eq!(videos.len(), 1, "the number must match one occurrence");
+        assert!(videos[0].0.starts_with("Video 43 ·"));
+        render(&ctx, &mut editor, vec![egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+        }]);
+        assert!(editor.selected == Some(Selection::Shot(editor.history.project.shots[42].id)));
+        assert_eq!(editor.playhead, 42 * TICKS_PER_SECOND);
     }
 }

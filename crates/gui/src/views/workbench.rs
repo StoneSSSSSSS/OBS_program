@@ -448,9 +448,22 @@ impl Workbench {
             if open.on_hover_text("Expand preview").clicked() { self.preview_expanded = true; }
             let duration = self.history.project.duration();
             if ui.add_enabled(duration > 0, egui::Button::new(if self.preview.playing() { "Pause" } else { "Play" })).clicked() { self.toggle_play(ui.ctx()); }
-            if !narrow && ui.small_button("Expand").clicked() { self.preview_expanded = true; }
+            if ui.available_width() > 205.0 {
+                self.frame_buttons(ui, duration);
+            }
+            if !narrow && ui.available_width() > 260.0 && ui.small_button("Expand").clicked() { self.preview_expanded = true; }
             self.transport_time(ui, narrow);
         });
+    }
+
+    fn frame_buttons(&mut self, ui: &mut Ui, duration: u64) {
+        for (label, delta) in [("Previous Frame", -1), ("Next Frame", 1)] {
+            let button = ui.add_enabled(duration > 0, egui::Button::new(if delta < 0 { "‹│" } else { "│›" }));
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, duration > 0, label));
+            if button.on_hover_text(label).clicked() {
+                self.step(delta, ui.ctx());
+            }
+        }
     }
 
     fn upper(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
@@ -575,13 +588,7 @@ impl Workbench {
                 {
                     self.toggle_play(ui.ctx());
                 }
-                for (label, delta) in [("Previous Frame", -1), ("Next Frame", 1)] {
-                    let button = ui.add_enabled(duration > 0, egui::Button::new(if delta < 0 { "‹│" } else { "│›" }));
-                    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, duration > 0, label));
-                    if button.on_hover_text(label).clicked() {
-                        self.step(delta, ui.ctx());
-                    }
-                }
+                self.frame_buttons(ui, duration);
                 self.transport_time(ui, false);
             });
         });
@@ -837,7 +844,12 @@ impl Workbench {
         };
         self.relink_task = None;
         match result {
-            Ok((path, info)) => { self.change(ctx, |project| project.relink(id, path, info)); }
+            Ok((path, info)) => {
+                let name = filename(&path);
+                if self.change(ctx, |project| project.relink(id, path, info)).is_some() {
+                    self.notice = Some(Notice::Info(format!("Relinked {name}")));
+                }
+            }
             Err(error) => self.notice = Some(Notice::Error(format!("Relink failed: {error:#}"))),
         }
     }
@@ -1441,7 +1453,7 @@ mod workbench_tests {
         theme::install_fonts(&ctx);
         for scale in [1.0, 1.25, 1.5] {
             theme::apply(&ctx, Color32::LIGHT_BLUE, scale);
-            for (width, compact) in [(260.0, true), (580.0, false)] {
+            for (width, compact) in [(260.0, true), (445.0, true), (580.0, false)] {
                 let stage = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 220.0));
                 let input = egui::RawInput { screen_rect: Some(stage), ..Default::default() };
                 for (at, text) in [(frame_tick(224, 30), "00:07.4666667"), (end, "Last")] {
@@ -1456,6 +1468,14 @@ mod workbench_tests {
                         });
                     });
                     output.textures_delta.clear();
+                    if compact && width >= 400.0 {
+                        for glyph in ["‹│", "│›"] {
+                            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                                egui::Shape::Text(t) if t.galley.text() == glyph
+                                    && shape.clip_rect.contains_rect(t.visual_bounding_rect()))),
+                                "Missing frame control {glyph} at {width} points and {scale} scale");
+                        }
+                    }
                     let feedback = output.shapes.iter().find_map(|shape| {
                         let egui::epaint::Shape::Text(label) = &shape.shape else { return None };
                         let message = label.galley.text();
@@ -1467,6 +1487,31 @@ mod workbench_tests {
                         Rect::from_min_size(feedback.1.pos, feedback.1.galley.size())
                     ), "Frame feedback clipped at {width} points and {scale} scale");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn relink_reports_the_replacement_after_it_passes_validation() {
+        let mut editor = Workbench::default();
+        let info = AssetInfo {
+            kind: AssetKind::Video, duration: 2 * TICKS_PER_SECOND,
+            fps_milli: Some(25_000), width: 640, height: 360,
+        };
+        let id = editor.history.project.import("old.mp4".into(), info.clone()).unwrap();
+        editor.history.project.append(id).unwrap();
+        let ctx = egui::Context::default();
+        for (name, duration) in [("short.mp4", TICKS_PER_SECOND), ("new.mp4", info.duration)] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok((PathBuf::from(name), AssetInfo { duration, ..info.clone() }))).unwrap();
+            editor.relink_task = Some((id, rx));
+            editor.finish_relink(&ctx);
+            if duration < info.duration {
+                assert!(matches!(editor.notice, Some(Notice::Error(_))));
+                assert!(editor.history.project.asset(id).unwrap().path.ends_with("old.mp4"));
+            } else {
+                assert!(matches!(&editor.notice, Some(Notice::Info(receipt)) if receipt == "Relinked new.mp4"));
+                assert!(editor.history.project.asset(id).unwrap().path.ends_with("new.mp4"));
             }
         }
     }
