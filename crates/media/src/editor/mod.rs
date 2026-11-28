@@ -498,8 +498,9 @@ pub fn thumbnail(project: &Project, at: u64, width: u32, height: u32) -> Result<
     project.validate()?;
     ensure!(project.duration() > 0, "The editor timeline is empty");
     ensure!(width > 0 && height > 0 && width <= 4096 && height <= 4096, "Invalid preview size");
-    let frame_length = TICKS_PER_SECOND.div_ceil(u64::from(project.canvas.fps));
-    let at = at.min(project.duration().saturating_sub(frame_length));
+    let fps = project.canvas.fps;
+    let last = cv_core::editor::last_frame(project.duration(), fps).context("Missing final preview frame")?;
+    let at = at.min(cv_core::editor::frame_tick(last, fps));
     if at >= project.visual_duration() { return black_frame(project, at, width, height); }
     match scrub::picture(project, at, width, height) {
         Ok(Some(mut frame)) => {

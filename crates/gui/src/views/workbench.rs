@@ -8,7 +8,7 @@ mod timeline;
 use super::{editor_layout::region, workbench_wiki::{self, Wiki}};
 use crate::{app::Ctx, qa_driver, theme};
 use anyhow::{bail, Context as _, Result};
-use cv_core::editor::{Asset, AssetInfo, AssetKind, History, Id, Project, SoundRole, TICKS_PER_SECOND};
+use cv_core::editor::{frame_number, frame_tick, last_frame, preview_frame, Asset, AssetInfo, AssetKind, History, Id, Project, SoundRole, TICKS_PER_SECOND};
 use eframe::egui::{self, Align, Color32, Key, Layout, Margin, Rect, RichText, Sense, Ui, Vec2};
 use std::{
     path::{Path, PathBuf},
@@ -170,12 +170,13 @@ impl Workbench {
         self.history = History::new(project);
         self.selected = Some(Selection::Shot(id));
         self.dock = Dock::Inspector;
-        self.dock_open = matches!(page, "workbench_short_inspector" | "workbench_short_bin" | "workbench_short_bin_saved");
-        if matches!(page, "workbench_short_bin" | "workbench_short_bin_saved") {
+        self.dock_open = matches!(page, "workbench_short_inspector" | "workbench_short_bin" | "workbench_short_bin_saved" | "workbench_short_bin_stack");
+        if matches!(page, "workbench_short_bin" | "workbench_short_bin_saved" | "workbench_short_bin_stack") {
             self.dock = Dock::Media;
             let info = AssetInfo { kind: AssetKind::Audio, fps_milli: None, duration: TICKS_PER_SECOND, width: 0, height: 0 };
             self.selected_asset = Some(self.history.project.import(PathBuf::from("Synthetic cue.wav"), info).expect("fixture asset"));
-            if page == "workbench_short_bin_saved" {
+            if matches!(page, "workbench_short_bin_saved" | "workbench_short_bin_stack") {
+                if page == "workbench_short_bin_stack" { self.notice = Some(Notice::Info("Saved a revised highlight.cvproj".into())); }
                 self.export.qa_saved(PathBuf::from("An exported film with a long descriptive filename.mp4"));
             } else {
                 self.notice = Some(Notice::Error("Imported 1 file · Skipped 2 · Unsupported media".into()));
@@ -230,6 +231,9 @@ impl Workbench {
                 if ui.selectable_label(!self.dock_open, "Timeline").clicked() { self.dock_open = false; }
                 self.dock_button(ui, Dock::Media, "Media Bin");
                 self.dock_button(ui, Dock::Inspector, "Inspector");
+                if self.dock_open && !self.preview_expanded && ui.ctx().viewport_rect().height() < 430.0 {
+                    if ui.small_button("Preview").on_hover_text("Expand the preview").clicked() { self.preview_expanded = true; }
+                }
             });
         }
         self.output_status(ui, frame);
@@ -403,19 +407,8 @@ impl Workbench {
         let available = ui.available_height();
         let has_captions = !self.history.project.captions.is_empty();
         if available < if has_captions { 320.0 } else { 265.0 } {
-            if !self.dock_open || self.history.project.duration() > 0 {
-                ui.horizontal(|ui| {
-                    let thumbnail = if self.dock_open || !self.history.project.captions.is_empty() { egui::vec2(50.0, 28.0) } else { egui::vec2(70.0, 40.0) };
-                    let (picture, open) = ui.allocate_exact_size(thumbnail, Sense::click());
-                    self.preview.picture(ui, picture, &self.history.project, accent, self.revision, self.playhead);
-                    if open.on_hover_text("Expand preview").clicked() { self.preview_expanded = true; }
-                    let duration = self.history.project.duration();
-                    if ui.add_enabled(duration > 0, egui::Button::new(if self.preview.playing() { "Pause" } else { "Play" })).clicked() { self.toggle_play(ui.ctx()); }
-                    if ui.add_enabled(duration > 0, egui::Button::new(clock(self.playhead))).on_hover_text("Go to time…").clicked() {
-                        self.seek_input = Some((String::new(), true));
-                    }
-                    if ui.small_button("Expand").clicked() { self.preview_expanded = true; }
-                });
+            if !self.dock_open || (self.history.project.duration() > 0 && ui.ctx().viewport_rect().height() >= 430.0) {
+                self.compact_preview_transport(ui, accent);
             }
         } else {
             let maximum = (available - if has_captions { 188.0 } else { 138.0 }).max(123.0);
@@ -432,6 +425,23 @@ impl Workbench {
             egui::ScrollArea::vertical().id_salt("editor-compact-timeline").auto_shrink([false, false])
                 .show(ui, |ui| self.timeline(ui, accent));
         }
+    }
+
+    fn compact_preview_transport(&mut self, ui: &mut Ui, accent: Color32) {
+        let narrow = ui.available_width() < 375.0;
+        ui.horizontal(|ui| {
+            if narrow { ui.spacing_mut().button_padding.x = 6.0; }
+            let small = narrow || self.dock_open || !self.history.project.captions.is_empty();
+            let thumbnail = if small { egui::vec2(50.0, 28.0) } else { egui::vec2(70.0, 40.0) };
+            let (picture, open) = ui.allocate_exact_size(thumbnail, Sense::click());
+            self.preview.picture(ui, picture, &self.history.project, accent, self.revision, self.playhead);
+            open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Expand Preview"));
+            if open.on_hover_text("Expand preview").clicked() { self.preview_expanded = true; }
+            let duration = self.history.project.duration();
+            if ui.add_enabled(duration > 0, egui::Button::new(if self.preview.playing() { "Pause" } else { "Play" })).clicked() { self.toggle_play(ui.ctx()); }
+            if !narrow && ui.small_button("Expand").clicked() { self.preview_expanded = true; }
+            self.transport_time(ui, narrow);
+        });
     }
 
     fn upper(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
@@ -562,20 +572,48 @@ impl Workbench {
                         self.step(delta, ui.ctx());
                     }
                 }
-                let position = clock(self.playhead);
-                let shown = format!("{} / {}", position, clock(duration));
-                let goto = ui.add_enabled(duration > 0, egui::Button::new(RichText::new(shown).monospace()).truncate())
-                    .on_hover_text(format!("Go to time… · Frame {}", frame_number(self.playhead, self.history.project.canvas.fps) + 1));
-                if goto.clicked() { self.seek_input = Some((String::new(), true)); }
+                self.transport_time(ui, false);
             });
         });
+    }
+
+    fn transport_time(&mut self, ui: &mut Ui, compact: bool) {
+        let project = &self.history.project;
+        let duration = project.duration();
+        let fps = project.canvas.fps;
+        let frame = preview_frame(self.playhead, duration, fps);
+        let position = frame.map(|frame| {
+            let displayed = self.preview.playing_frame_time(self.revision)
+                .map(|at| frame_number(at, fps))
+                .zip(last_frame(duration, fps))
+                .map(|(shown, last)| shown.min(last));
+            transport_labels(self.playhead, duration, displayed.unwrap_or(frame), fps)
+        });
+        let style = if compact { egui::TextStyle::Small } else { egui::TextStyle::Button };
+        let (label, details) = match position.as_ref() {
+            Some((labels, details)) => {
+                let available = ui.available_width() - 2.0 * ui.spacing().button_padding.x - 1.0;
+                let font = style.resolve(ui.style());
+                let label = ui.fonts_mut(|fonts| labels.iter().find(|label| {
+                    fonts.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x <= available
+                })).unwrap_or(&labels[2]);
+                (label.as_str(), details.as_str())
+            }
+            None => ("00:00.000", "The project has no frames"),
+        };
+        let label = RichText::new(label).text_style(style);
+        let button = ui.add_enabled(duration > 0, egui::Button::new(label).truncate());
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, duration > 0, details));
+        if button.on_hover_text(details).clicked() { self.seek_input = Some((String::new(), true)); }
     }
 
     fn seek_dialog(&mut self, ctx: &egui::Context) {
         let Some((text, first)) = &mut self.seek_input else { return };
         let mut open = true;
         let mut target = None;
-        let duration = self.history.project.duration();
+        let project = &self.history.project;
+        let duration = project.duration();
+        let fps = project.canvas.fps;
         egui::Window::new("Go to time").open(&mut open).collapsible(false).resizable(false)
             .show(ctx, |ui| {
                 ui.label("Seconds or minutes:seconds");
@@ -584,7 +622,13 @@ impl Workbench {
                 let parsed = parse_time(text).map(ticks).filter(|&at| at <= duration);
                 let go = ui.add_enabled(parsed.is_some(), egui::Button::new("Go"));
                 if go.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) { target = parsed; }
-                if !text.is_empty() && parsed.is_none() { ui.label(format!("Enter a time up to {}.", clock(duration))); }
+                if !text.is_empty() && parsed.is_none() { ui.label(format!("Enter a time up to {}.", precise_clock(duration))); }
+                if let Some(last) = last_frame(duration, fps) {
+                    ui.separator();
+                    let last_at = frame_tick(last, fps);
+                    if ui.button(format!("Last frame {} · {}", last + 1, precise_clock(last_at))).clicked() { target = Some(last_at); }
+                    if ui.button(format!("End (exclusive) · {}", precise_clock(duration))).clicked() { target = Some(duration); }
+                }
             });
         if let Some(at) = target { self.seek(at, ctx); }
         if target.is_some() || !open || ctx.input(|i| i.key_pressed(Key::Escape)) { self.seek_input = None; }
@@ -828,7 +872,7 @@ impl Workbench {
     fn toggle_play(&mut self, ctx: &egui::Context) {
         if self.history.project.duration() == 0 { return; }
         if self.preview.playing() {
-            self.pause();
+            self.seek(self.displayed_or_playhead(), ctx);
         } else {
             if self.playhead >= self.history.project.duration() { self.playhead = 0; }
             self.preview.start(ctx, &self.history.project, self.revision, self.playhead);
@@ -841,9 +885,15 @@ impl Workbench {
     }
 
     fn step(&mut self, delta: i64, ctx: &egui::Context) {
+        let project = &self.history.project;
+        let at = self.displayed_or_playhead();
+        self.seek(step_target(at, project.duration(), project.canvas.fps, delta), ctx);
+    }
+
+    fn displayed_or_playhead(&self) -> u64 {
         let fps = self.history.project.canvas.fps;
-        let frame = frame_number(self.playhead, fps).saturating_add_signed(delta);
-        self.seek(frame_tick(frame, fps), ctx);
+        self.preview.playing_frame_time(self.revision)
+            .map_or(self.playhead, |at| frame_tick(frame_number(at, fps), fps))
     }
 
     fn dirty(&self) -> bool {
@@ -1272,12 +1322,43 @@ fn clock(tick: u64) -> String {
     }
 }
 
-fn frame_number(tick: u64, fps: u32) -> u64 {
-    ((tick as u128 * fps as u128 + TICKS_PER_SECOND as u128 / 2) / TICKS_PER_SECOND as u128) as u64
+fn precise_clock(tick: u64) -> String {
+    let mut label = clock(tick);
+    let sub_ms = tick % (TICKS_PER_SECOND / 1000);
+    if sub_ms > 0 {
+        let digits = format!("{sub_ms:04}");
+        label.push_str(digits.trim_end_matches('0'));
+    }
+    label
 }
 
-fn frame_tick(frame: u64, fps: u32) -> u64 {
-    ((frame as u128 * TICKS_PER_SECOND as u128 + fps as u128 / 2) / fps.max(1) as u128) as u64
+fn transport_labels(at: u64, duration: u64, frame: u64, fps: u32) -> ([String; 3], String) {
+    let position = precise_clock(at);
+    let end = precise_clock(duration);
+    let frame_at = precise_clock(frame_tick(frame, fps));
+    let frame = frame + 1;
+    if at >= duration {
+        ([
+            format!("End {end} · Last frame {frame} at {frame_at}"),
+            format!("End {end} · Last #{frame}"),
+            format!("End · Last #{frame}"),
+        ], format!("Go to time…\nProject end (exclusive) {end}\nLast frame {frame} at {frame_at}"))
+    } else {
+        ([
+            format!("{position} / {end} · Frame {frame}"),
+            format!("{position} · Frame {frame}"),
+            format!("{position} · #{frame}"),
+        ], format!("Go to time…\nPlayhead {position}\nPreview frame {frame} at {frame_at}\nProject end (exclusive) {end}"))
+    }
+}
+
+fn step_target(at: u64, duration: u64, fps: u32, delta: i64) -> u64 {
+    let Some(last) = last_frame(duration, fps) else { return 0 };
+    if at >= duration {
+        return if delta < 0 { frame_tick(last, fps) } else { duration };
+    }
+    let frame = preview_frame(at, duration, fps).unwrap_or(last).saturating_add_signed(delta);
+    if frame > last { duration } else { frame_tick(frame, fps) }
 }
 
 fn role_name(role: SoundRole) -> &'static str {
@@ -1299,6 +1380,85 @@ mod workbench_tests {
         assert_eq!(parse_time("1:00:01.25"), Some(3601.25));
         assert_eq!(parse_time("1:60"), None);
         assert_eq!(parse_time("-3"), None);
+    }
+
+    #[test]
+    fn frame_steps_keep_the_project_end_separate_from_the_last_picture() {
+        use TICKS_PER_SECOND as S;
+        let end = 15 * S / 2;
+        for (fps, number, time) in [
+            (24, 180, "00:07.4583333"),
+            (25, 188, "00:07.480"),
+            (30, 225, "00:07.4666667"),
+            (60, 450, "00:07.4833333"),
+        ] {
+            assert_eq!(preview_frame(end, end, fps), Some(number - 1));
+            let last = frame_tick(number - 1, fps);
+            let previous = frame_tick(number - 2, fps);
+            assert_eq!(precise_clock(last), time);
+            assert_eq!(parse_time(time).map(ticks), Some(last));
+            assert_eq!(step_target(end, end, fps, -1), last);
+            assert_eq!(step_target(end, end, fps, 1), end);
+            assert_eq!(step_target(last, end, fps, -1), previous);
+            assert_eq!(step_target(last, end, fps, 1), end);
+            assert_eq!(step_target(previous, end, fps, 1), last);
+
+            let (wide, details) = transport_labels(end, end, number - 1, fps);
+            assert!(wide[0].contains(&format!("Last frame {number} at {time}")));
+            assert!(wide[2].contains(&format!("End · Last #{number}")));
+            assert!(details.contains("Project end (exclusive) 00:07.500"));
+        }
+        assert_eq!(preview_frame(0, 0, 30), None);
+        assert_eq!(step_target(0, 1, 30, 1), 1);
+        let fractional_end = frame_tick(2, 30);
+        assert_eq!(step_target(fractional_end, fractional_end, 30, -1), frame_tick(1, 30));
+        let cut = 55 * S / 10;
+        let before = cut - S / 1000;
+        assert_eq!(preview_frame(before, end, 30), Some(164));
+        assert_eq!(preview_frame(cut - 1, end, 30), Some(164));
+        assert_eq!(preview_frame(cut, end, 30), Some(165));
+        assert_eq!(step_target(before, end, 30, -1), frame_tick(163, 30));
+        assert_eq!(step_target(before, end, 30, 1), cut);
+    }
+
+    #[test]
+    fn frame_feedback_fits_compact_and_wide_editor_previews() {
+        let mut editor = Workbench::default();
+        let end = 15 * TICKS_PER_SECOND / 2;
+        editor.history.project.canvas.fps = 30;
+        editor.history.project.color([24; 3], end).unwrap();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        for scale in [1.0, 1.25, 1.5] {
+            theme::apply(&ctx, Color32::LIGHT_BLUE, scale);
+            for (width, compact) in [(260.0, true), (580.0, false)] {
+                let stage = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 220.0));
+                let input = egui::RawInput { screen_rect: Some(stage), ..Default::default() };
+                for (at, text) in [(frame_tick(224, 30), "00:07.4666667"), (end, "Last")] {
+                    editor.playhead = at;
+                    let mut output = ctx.run_ui(input.clone(), |ui| {
+                        region(ui, "time-test", stage, |ui| {
+                            if compact {
+                                editor.compact_preview_transport(ui, Color32::LIGHT_BLUE);
+                            } else {
+                                editor.stage_card(ui, Color32::LIGHT_BLUE);
+                            }
+                        });
+                    });
+                    output.textures_delta.clear();
+                    let feedback = output.shapes.iter().find_map(|shape| {
+                        let egui::epaint::Shape::Text(label) = &shape.shape else { return None };
+                        let message = label.galley.text();
+                        (message.contains(text) && message.contains("225")).then_some((shape, label))
+                    }).expect("Missing frame feedback");
+                    assert!(!feedback.1.galley.elided,
+                        "Frame feedback {:?} elided at {width} points and {scale} scale", feedback.1.galley.text());
+                    assert!(feedback.0.clip_rect.expand(1.0).contains_rect(
+                        Rect::from_min_size(feedback.1.pos, feedback.1.galley.size())
+                    ), "Frame feedback clipped at {width} points and {scale} scale");
+                }
+            }
+        }
     }
 
     #[test]

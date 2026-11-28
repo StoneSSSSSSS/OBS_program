@@ -2,7 +2,7 @@
 use super::{availability::Availability, seconds, ticks};
 use crate::{native_player::NativePlayer, theme};
 use anyhow::{bail, Context as _, Result};
-use cv_core::editor::{Id, Project, Source, Span, TICKS_PER_SECOND};
+use cv_core::editor::{frame_number, frame_tick, preview_frame, Id, Project, Source, Span, TICKS_PER_SECOND};
 use cv_media::editor::{self, RenderControl};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 use std::{
@@ -119,8 +119,6 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
 fn thumbnail_sources(project: &Project, at: u64) -> Option<Vec<(PathBuf, FileIdentity)>> {
     // The direct path reads the active shot. Windows composition can also read
     // visual sources within half a second on either side. Paused frames ignore audio.
-    let frame_length = TICKS_PER_SECOND.div_ceil(u64::from(project.canvas.fps.max(1)));
-    let at = at.min(project.duration().saturating_sub(frame_length));
     let mut sources = Vec::<(PathBuf, FileIdentity)>::new();
     if at >= project.visual_duration() { return Some(sources); }
     let start = at.saturating_sub(TICKS_PER_SECOND / 2);
@@ -141,16 +139,21 @@ fn thumbnail_sources(project: &Project, at: u64) -> Option<Vec<(PathBuf, FileIde
 }
 
 fn render_thumbnail(project: &Project, at: u64) -> Result<Arc<ThumbnailImage>> {
-    let sources = thumbnail_sources(project, at);
+    let frame_at = preview_time(project, at);
+    let sources = thumbnail_sources(project, frame_at);
     let scale = THUMBNAIL_EDGE as f64 / f64::from(project.canvas.width.max(project.canvas.height).max(1));
     let width = (f64::from(project.canvas.width) * scale).round().max(1.0) as u32;
     let height = (f64::from(project.canvas.height) * scale).round().max(1.0) as u32;
-    let frame_at = at.min(project.duration().saturating_sub(1));
     let image = editor::thumbnail(project, frame_at, width, height)?;
     let pixels = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize], image.as_raw(),
     ));
     Ok(Arc::new(ThumbnailImage { pixels, sources }))
+}
+
+fn preview_time(project: &Project, at: u64) -> u64 {
+    let fps = project.canvas.fps;
+    preview_frame(at, project.duration(), fps).map_or(0, |frame| frame_tick(frame, fps))
 }
 
 #[derive(Default)]
@@ -174,6 +177,11 @@ pub(super) struct Preview {
 
 impl Preview {
     pub(super) fn playing(&self) -> bool { self.playing }
+
+    pub(super) fn playing_frame_time(&self, revision: u64) -> Option<u64> {
+        self.displayed.filter(|&(frame_revision, _)| self.playing && frame_revision == revision)
+            .map(|(_, at)| at)
+    }
 
     pub(super) fn pause(&mut self) {
         self.playing = false;
@@ -228,10 +236,11 @@ impl Preview {
     pub(super) fn seek(&mut self, ctx: &egui::Context, project: &Project, _revision: u64, at: u64) {
         self.pause();
         self.error = None;
+        let target = preview_time(project, at);
         if let Some((proxy, player)) = self.proxy.as_ref().zip(self.player.as_ref()) {
-            if in_span(proxy.span, at, project.duration()) {
-                player.seek(relative_time(proxy.span, at), true);
-                self.wait_seek = Some((at, Instant::now()));
+            if in_span(proxy.span, target, project.duration()) {
+                player.seek(relative_time(proxy.span, target), true);
+                self.wait_seek = Some((target, Instant::now()));
                 return;
             }
         }
@@ -254,10 +263,11 @@ impl Preview {
                     let proxy = self.proxy.as_ref().unwrap();
                     let player = self.player.get_or_insert_with(|| NativePlayer::for_editor(ctx.clone()));
                     let should_play = self.playing && self.pending_play;
-                    player.load(proxy.path.clone(), relative_time(proxy.span, *at), false, !should_play);
+                    let target = if should_play { *at } else { preview_time(project, *at) };
+                    player.load(proxy.path.clone(), relative_time(proxy.span, target), false, !should_play);
                     self.pending_play = false;
                     self.serial = None;
-                    self.wait_seek = Some((*at, Instant::now()));
+                    self.wait_seek = Some((target, Instant::now()));
                 }
                 Err(error) => {
                     self.playing = false;
@@ -311,7 +321,7 @@ impl Preview {
                 self.shown = Some(task.key);
                 match result {
                     Ok(image) => {
-                        self.displayed = Some(task.key);
+                        self.displayed = Some((revision, preview_time(project, *at)));
                         self.set_image(ctx, Arc::clone(&image.pixels));
                         if !self.playing && image.can_cache() {
                             self.thumbnail_cache.retain(|(key, _)| *key != task.key);
@@ -436,17 +446,18 @@ impl Preview {
         } else if project.duration() == 0 {
             Some(("Add media or a title".into(), theme::TEXT_DIM))
         } else if let Some((frame_revision, shown_at)) = self.displayed {
-            let target = at.min(project.duration().saturating_sub(TICKS_PER_SECOND / u64::from(project.canvas.fps)));
+            let fps = project.canvas.fps;
+            let target = preview_time(project, at);
             let seeking = if self.proxy.is_some() {
-                shown_at.abs_diff(target) > TICKS_PER_SECOND / (2 * u64::from(project.canvas.fps))
+                frame_number(shown_at, fps) != frame_number(target, fps)
             } else { self.shown != Some((revision, at)) };
             if frame_revision != revision {
-                Some((format!("Updating edit at {}…", super::clock(at)), theme::TEXT))
+                Some((format!("Updating edit at {}…", super::precise_clock(at)), theme::TEXT))
             } else if !self.playing && seeking {
-                Some((format!("Showing {} · Seeking {}…", super::clock(shown_at), super::clock(at)), theme::TEXT))
+                Some((format!("Showing {} · Seeking {}…", super::precise_clock(shown_at), super::precise_clock(target)), theme::TEXT))
             } else { None }
         } else {
-            Some((format!("Loading frame at {}…", super::clock(at)), theme::TEXT))
+            Some((format!("Loading frame at {}…", super::precise_clock(preview_time(project, at))), theme::TEXT))
         };
         if let Some((message, color)) = message {
             let message = if rect.width() >= 110.0 { message }

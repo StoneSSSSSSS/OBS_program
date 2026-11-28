@@ -14,6 +14,31 @@ pub type Id = u64;
 pub const TICKS_PER_SECOND: u64 = 10_000_000;
 const STILL_DURATION: u64 = 3 * TICKS_PER_SECOND;
 
+/// The zero-based project frame nearest to a timeline time.
+pub fn frame_number(tick: u64, fps: u32) -> u64 {
+    ((u128::from(tick) * u128::from(fps) + u128::from(TICKS_PER_SECOND) / 2)
+        / u128::from(TICKS_PER_SECOND)) as u64
+}
+
+/// The frame's presentation time rounded to the nearest project tick.
+pub fn frame_tick(frame: u64, fps: u32) -> u64 {
+    let rate = u128::from(fps.max(1));
+    ((u128::from(frame) * u128::from(TICKS_PER_SECOND) + rate / 2) / rate) as u64
+}
+
+/// The last frame before the exclusive end on the project's rounded tick grid.
+pub fn last_frame(duration: u64, fps: u32) -> Option<u64> {
+    let rate = u128::from(fps);
+    let count = (u128::from(duration) * rate).saturating_sub(rate / 2)
+        .div_ceil(u128::from(TICKS_PER_SECOND)) as u64;
+    count.checked_sub(1)
+}
+
+/// The picture presented at the playhead, holding the last picture at the exclusive end.
+pub fn preview_frame(at: u64, duration: u64, fps: u32) -> Option<u64> {
+    last_frame(at.saturating_add(1).min(duration), fps)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssetKind { Video, Image, Audio }
 

@@ -21,7 +21,7 @@ fn paused_cache_limits_retention_and_rejects_in_flight_frames_after_reset() -> R
         preview.thumbnail = Some(ThumbnailTask { key: (1, tick), result, obsolete: false });
         let mut playhead = tick;
         preview.poll(&ctx, &project, 1, &mut playhead, &mut availability);
-        assert_eq!(preview.displayed, Some((1, tick)));
+        assert_eq!(preview.displayed, Some((1, preview_time(&project, tick))));
         ctx.tex_manager().write().take_delta().clear();
     }
     assert!(first.unwrap().upgrade().is_none());
@@ -58,13 +58,31 @@ fn await_thumbnail(
     }
     let elapsed = start.elapsed();
     anyhow::ensure!(preview.error.is_none(), "{:?}", preview.error);
-    assert_eq!(preview.displayed, Some((revision, at)));
+    assert_eq!(preview.displayed, Some((revision, preview_time(project, at))));
     let texture = preview.texture.as_ref().context("Preview texture missing")?.id();
     let mut deltas = ctx.tex_manager().write().take_delta();
     let upload = deltas.set.remove(&texture).and_then(|mut updates| updates.pop());
     deltas.clear();
     let egui::ImageData::Color(pixels) = upload.context("Preview did not upload the requested frame")?.image;
     Ok((elapsed, pixels))
+}
+
+#[test]
+fn paused_project_end_holds_the_actual_last_caption_frame() -> Result<()> {
+    let end = 15 * TICKS_PER_SECOND / 2;
+    for (fps, index) in [(24, 179), (25, 187), (30, 224), (60, 449)] {
+        let mut project = Project::default();
+        project.canvas.fps = fps;
+        let last = frame_tick(index, fps);
+        project.caption("Final frame".into(), Span { start: last, end })?;
+        let previous = frame_tick(index - 1, fps);
+        let before = render_thumbnail(&project, previous)?;
+        let final_picture = render_thumbnail(&project, last)?;
+        let ending = render_thumbnail(&project, end)?;
+        assert_ne!(before.pixels, final_picture.pixels, "{fps} fps");
+        assert_eq!(ending.pixels, final_picture.pixels, "{fps} fps");
+    }
+    Ok(())
 }
 
 #[test]

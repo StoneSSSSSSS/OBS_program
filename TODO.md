@@ -37,7 +37,7 @@
 
 - [x] Build an editable, multi-source timeline with native audio/video previews and exports, portable project files and offline searchable help. See [Editor features](docs/editor-features.md).
 - [x] Verify full-HD landscape and portrait delivery, audio fades, subtitle visibility at cue boundaries, rotation and mirroring with actual native renders.
-- [x] Exercise the Workbench, expanded preview and Wiki from 360 to 1300 logical points. The initial 21-screen sweep passed at 100%, 125% and 150% UI scale. The expanded 23-screen sweep also passed at each scale (1,500 rendered frames per scale), including a complete video lane and Inspector actions at short window heights. The 24-screen sweep also checked the selected audio Media Bin with an import banner and passed 1,512 rendered frames per scale.
+- [x] Exercise the Workbench, expanded preview and Wiki from 360 to 1300 logical points. The initial 21-screen sweep passed at 100%, 125% and 150% UI scale. The expanded 23-screen sweep also passed at each scale (1,500 rendered frames per scale), including a complete video lane and Inspector actions at short window heights. The 24-screen sweep also checked the selected audio Media Bin with an import banner and passed 1,512 rendered frames per scale. The 27-screen sweep exercised caption lanes and Media Bin filenames under import, export and stacked save notices. It passed 1,548 rendered frames at each of 100%, 125% and 150%.
 - [ ] Finish independent editing challenges and document the outcome of each retest. [Review briefs and rubric](docs/editor-challenges.md)
 
 ## Next verification

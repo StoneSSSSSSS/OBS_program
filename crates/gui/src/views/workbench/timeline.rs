@@ -1,7 +1,7 @@
 //! Timeline geometry and gestures calculated from the current frame's width.
 mod caption_lane;
 
-use super::{clock, filename, frame_number, frame_tick, role_name, Generated, Selection, Workbench};
+use super::{clock, filename, frame_number, frame_tick, precise_clock, role_name, Generated, Selection, Workbench};
 use crate::theme;
 use anyhow::Context as _;
 use cv_core::editor::{AssetKind, Id, Project, SoundRole, Source, Span, TICKS_PER_SECOND};

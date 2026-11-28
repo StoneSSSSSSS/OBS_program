@@ -1,4 +1,4 @@
-use super::{clock, seconds, ticks, Workbench};
+use super::{precise_clock, seconds, ticks, Workbench};
 use crate::qa_driver;
 use cv_core::editor::{Caption, CaptionPosition, Id, Span};
 use eframe::egui;
@@ -37,6 +37,14 @@ impl Captions {
         self.end = self.start + 2.0;
         self.message.clear();
     }
+}
+
+fn exact_seconds(ui: &mut egui::Ui, value: &mut f64) {
+    ui.add(egui::DragValue::new(value).range(0.0..=i64::MAX as f64 / 1e7).speed(0.04)
+        .suffix(" s").custom_parser(super::parse_time).custom_formatter(|value, _| {
+            format!("{value:.7}").trim_end_matches('0').trim_end_matches('.').to_owned()
+        }))
+        .on_hover_text("Click to type. Ctrl+A selects the whole time.");
 }
 
 enum Action { Apply, Remove, Import(PathBuf), Export(PathBuf), Go(u64), Position(CaptionPosition) }
@@ -94,7 +102,7 @@ impl Workbench {
                                 let mut cues = project.captions.iter().collect::<Vec<_>>();
                                 cues.sort_by_key(|cue| (cue.range.start, cue.id));
                                 for cue in cues {
-                                    let name = format!("{}   {}", clock(cue.range.start), cue.text.lines().next().unwrap_or(""));
+                                    let name = format!("{}   {}", precise_clock(cue.range.start), cue.text.lines().next().unwrap_or(""));
                                     if ui.add(egui::Button::selectable(state.selected == Some(cue.id), name).truncate()).clicked() {
                                         state.select(cue);
                                         action = Some(Action::Go(cue.range.start));
@@ -107,9 +115,9 @@ impl Workbench {
                         ui.add(egui::TextEdit::multiline(&mut state.text).desired_width(f32::INFINITY).desired_rows(2));
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Start");
-                            ui.add(egui::DragValue::new(&mut state.start).range(0.0..=i64::MAX as f64 / 1e7).speed(0.04).max_decimals(3).suffix(" s").custom_parser(super::parse_time)).on_hover_text("Click to type. Ctrl+A selects the whole time.");
-                            ui.label("End");
-                            ui.add(egui::DragValue::new(&mut state.end).range(0.0..=i64::MAX as f64 / 1e7).speed(0.04).max_decimals(3).suffix(" s").custom_parser(super::parse_time)).on_hover_text("Click to type. Ctrl+A selects the whole time.");
+                            exact_seconds(ui, &mut state.start);
+                            ui.label("End (exclusive)");
+                            exact_seconds(ui, &mut state.end);
                         });
                         if state.end <= state.start { ui.label("Set the end after the start."); }
                         if !state.message.is_empty() { ui.add(egui::Label::new(&state.message).wrap()); }

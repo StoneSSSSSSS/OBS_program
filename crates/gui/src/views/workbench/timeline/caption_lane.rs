@@ -1,4 +1,4 @@
-use super::{clock, theme, Window, Workbench};
+use super::{precise_clock, theme, Window, Workbench};
 use cv_core::editor::Caption;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::{cmp::Reverse, collections::BinaryHeap};
@@ -60,7 +60,7 @@ impl Workbench {
                         let response = ui.interact(clip, ui.make_persistent_id(("caption-span", cue.id)), Sense::click());
                         let first_line = cue.text.lines().next().unwrap_or("");
                         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true,
-                            format!("Caption {first_line}, {} to {}", clock(cue.range.start), clock(cue.range.end))));
+                            format!("Caption {first_line}, {} to {} (exclusive)", precise_clock(cue.range.start), precise_clock(cue.range.end))));
                         let border = if response.hovered() || response.has_focus() { theme::TEXT } else { theme::BORDER_STRONG };
                         painter.rect(clip, 2.0, theme::SURFACE2, Stroke::new(1.0, border), StrokeKind::Inside);
                         if clip.width() > 18.0 {
@@ -78,8 +78,8 @@ impl Workbench {
                             });
                             action = Some((i, if end { cue.range.end } else { cue.range.start }, edit));
                         }
-                        response.on_hover_text(format!("{} – {}\n{}\nClick to seek · Right edge for end · Double-click to edit",
-                            clock(cue.range.start), clock(cue.range.end), cue.text));
+                        response.on_hover_text(format!("{} – {} (exclusive)\n{}\nClick to seek · Right edge for end · Double-click to edit",
+                            precise_clock(cue.range.start), precise_clock(cue.range.end), cue.text));
                     }
                     let x = window.x(axis, self.playhead);
                     if content.x_range().contains(x) {

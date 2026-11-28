@@ -11,6 +11,7 @@ pub(crate) struct Wiki {
     results: Vec<(usize, usize)>,
     matching_titles: usize,
     show_related: bool,
+    last_article: Option<usize>,
 }
 
 struct Guide {
@@ -46,6 +47,11 @@ const GUIDES: &[Guide] = &[
         "Select the shot, move to the first unwanted frame and choose Split. Use the frame controls to move forward exactly once.",
         "Split the following piece at the new position. Use the timeline item picker to select the tiny middle piece, then choose Remove.",
         "Step through the join and check both neighboring frames. After exporting, check the first and last pictures and the movie duration. Removing one frame from a 100-frame, 25 fps source leaves 99 frames lasting 3.960 seconds."] },
+    Guide { section: "Timeline", title: "Find the last frame and the end of the movie", terms: "frame number last frame end of file eof held picture final image freeze stop timecode clock precision decimal timestamp exclusive endpoint",
+        intro: "The playback clock shows the playhead time and the project frame you see. Frame 1 starts at zero. A typed time between frames shows the picture already on screen at that time.",
+        steps: &["Click the playback clock or choose Go to time. Last frame goes to the start of the final picture. End (exclusive) goes to the instant the movie finishes. For a 30 fps cut at 5.500 seconds, 5.499 still shows the preceding picture.",
+        "At End, the preview holds the final picture. A 7.500-second movie at 30 fps contains 225 frames. Frame 225 starts at 7.4666667 seconds and stays on screen until 7.500 seconds.",
+        "From End, press comma to return to the start of the last frame. Press period to reach End again. For a subtitle, the End value is the instant the cue leaves the movie."] },
     Guide { section: "Timeline", title: "Reorder shots and revise a cut", terms: "move shot to beginning end front first last earlier later reorder rearrange duplicate copy undo redo client revision version save as",
         intro: "Each timeline occurrence has its own trims and volume, even when two shots use the same source.",
         steps: &["Use Project → Save Project As… to start a named revision of an existing edit.",
@@ -67,18 +73,25 @@ const GUIDES: &[Guide] = &[
         steps: &["Add the picture first. Import your voiceover and music, then add each to its corresponding audio lane.",
         "Set the narration's timeline start for a short lead-in. Source start trims the beginning of the sound itself.",
         "Select the music, lower Gain in the Inspector and choose Apply Changes. Select the video to adjust its original sound separately.",
+        "The Editor asks Windows for an unprocessed audio stream so you can monitor the mix directly. When the device supports only ordinary shared playback, its usual sound processing applies.",
         "For ducking, split the music at the start and end of the narration and lower the middle piece. Sound splits use the exact playhead time. Picture splits use the nearest project frame."] },
     Guide { section: "Sound", title: "Place repeated sound effects", terms: "foley knocks footsteps sound design cue effects sfx beats audio snip repeat delayed delay timing offset silent silence tail ending credits half volume quiet quieter loud level gain percentage",
         intro: "Independent cues let one sound play at several points with a different level each time.",
-        steps: &["Import the cue and select it in the Media Bin. Choose Go to on the timeline and enter the first entrance time. In a compact window use View → Go to time…. Select Effects and choose Add to Timeline, or drag the source onto the Effects lane.",
+        steps: &["Import the cue and select it in the Media Bin. Choose Go to on the timeline and enter the first entrance time. In a compact window use View → Go to time…. Select Effects and choose Add at the displayed time, or drag the source onto the Effects lane. The arrow beside Add offers Start at 00:00.",
         "Duplicate the cue for each additional entrance. In the Inspector set Start on Timeline, then choose Apply Changes or press Enter.",
         "Set Gain to 50% for half volume on an individual occurrence. Apply Changes, then preview. Source Out trims the cue itself before the credits.",
         "For a silent tail, keep the picture running after the last effect. Select the video and choose Camera audio in the Inspector to mute its Gain. Hover over a short effect to see its full filename and timing, or zoom in for a longer label. Preview the final seconds. Audio extending beyond the last picture adds time on a black background."] },
-    Guide { section: "Pictures", title: "Make a portrait or square montage", terms: "vertical portrait horizontal landscape aspect 9:16 16:9 square canvas resolution still photo montage social fit fill crop reframe zoom in focus subject left right top bottom framing letterbox letterboxing black bars pillarbox border",
+    Guide { section: "Timeline", title: "Cut to a title on a beat or crossfade two sounds", terms: "transition transitions crossfade cross fade soundtrack beat drop hit dissolve music overlap still title timing sound bridge",
+        intro: "A picture cut changes from one shot to the next on a single frame. Two overlapping sound occurrences can fade into one another independently of that cut.",
+        steps: &["Put the still and title next to each other on the Video lane. Click the title in Select Item to find the cut time. Step back and forward to check the two pictures.",
+        "For a music bed, select the audio file and the Music lane. The Add button shows the exact insertion time. Open its arrow and choose Start at 00:00 to lay the bed under the whole sequence.",
+        "For a sound crossfade, overlap the end of one sound with the start of another. Set Fade out on the first and Fade in on the second to the overlap length, then Apply Changes on each. For a one-second crossfade ending at 6.00 s, start the incoming sound at 5.00 s.",
+        "For a sharp hit, place a short effect on the Effects lane at the cut time. Play across the edit and check the exported MP4."] },
+    Guide { section: "Pictures", title: "Make a portrait or square montage", terms: "vertical portrait horizontal landscape aspect 9:16 16:9 square canvas resolution still photo montage social fit fill crop reframe zoom in focus subject keep right-side detail scoreboard left right top bottom edges framing letterbox letterboxing black bars pillarbox border",
         intro: "Choose the output shape first so you can check how landscape footage and portrait stills fit inside it.",
         steps: &["In Project Settings choose a portrait or square Canvas, then Apply Project Settings. The 1080 × 1920 portrait preset is full HD. Add pictures and videos in viewing order.",
         "Select a still, click its Duration value in the Inspector, press Ctrl+A, type the exact length in seconds (for example 1.50), then press Enter to apply. For a video, choose Picture in the Inspector. Under Framing, Fit keeps the whole source visible and can leave black bars. Fill crops the picture to cover the canvas.",
-        "With Fill selected, adjust Horizontal Focus toward the left or right subject, or Vertical Focus toward the top or bottom. Choose Apply Changes. Drag the divider below Preview for a larger picture alongside the Inspector, or choose Expand Preview to check the whole composition. Each shot keeps its own framing.",
+        "With Fill selected, move Horizontal Focus toward the right to keep a right-side detail, such as a scoreboard or a speaker at the edge. Move it left to keep the opposite side. Vertical Focus moves the crop up or down. Choose Apply Changes. Drag the divider below Preview for a larger picture alongside the Inspector, or choose Expand Preview to check the whole composition. Each shot keeps its own framing.",
         "For an opener, choose + Title and select Beginning. Check text, framing and the final image in Preview.",
         "Export MP4… creates a file using the selected canvas and frame rate."] },
     Guide { section: "Pictures", title: "Rotate or mirror a picture", terms: "sideways rotate rotation upside down flip horizontal mirror orientation photo video",
@@ -100,11 +113,11 @@ const GUIDES: &[Guide] = &[
     Guide { section: "Pictures", title: "Show closing credits on black after video", terms: "black after video last picture footage closing end credits captions subtitles blank screen extend hold tail",
         intro: "A caption can continue after the last video frame. The editor shows a black picture until the final caption ends.",
         steps: &["Seek to the end of the last picture. Open Captions… and choose New at Playhead. Enter the credit, set Start and End, then choose Add Caption.",
-        "The Captions lane shows the cue below the time ruler. Click its start or right edge and step with comma or period to check the cut to black. The end time is the first instant without the cue.",
+        "The Captions lane shows the cue below the time ruler. Click its start or right edge and step with comma or period to check the cut to black. The end time is the first instant without the cue. At the end of the project the monitor holds the last exported frame. At 30 fps a 7.500-second movie has 225 frames, and the last one starts at 7.4666667 seconds.",
         "Choose Export MP4… for a movie with visible credits. For a separate subtitle file, open Captions… and choose Export SRT…."] },
     Guide { section: "Timeline", title: "Keyboard shortcuts and a larger preview", terms: "keys keyboard hotkeys shortcuts shortcut play pause step nudge enlarge expand restore save undo",
         intro: "Use these shortcuts when editing in the Workbench.",
-        steps: &["Choose Go to on the timeline, View → Go to time… in a small window, or click the playback clock. Type seconds or minutes:seconds and press Enter. Space plays or pauses. Comma steps back one frame and period steps forward. S splits the selected item and Delete removes it.",
+        steps: &["Choose Go to on the timeline, View → Go to time… in a small window, or click the playback clock. Type seconds or minutes:seconds and press Enter. Last frame jumps to the start of the final picture. End (exclusive) jumps to the instant after the movie while holding that same picture. Project frame numbers in the playback clock start at 1. Space plays or pauses. Comma steps back one frame and period steps forward. S splits the selected item and Delete removes it.",
         "Ctrl+Z undoes and Ctrl+Y redoes. Ctrl+I imports media. Ctrl+O opens a project, Ctrl+S saves, and Ctrl+Shift+S saves a new version.",
         "Choose Expand Preview above the picture for a larger monitor. Use the scrub bar beneath it to seek. Choose Restore Preview for the editing layout."] },
     Guide { section: "Pictures", title: "Add a title card or solid color", terms: "slate title text credit opening chapter intertitle black blank color matte",
@@ -120,7 +133,7 @@ const GUIDES: &[Guide] = &[
         "To share the finished video for viewing, use Export MP4… and share that output."] },
     Guide { section: "Files", title: "Find missing media and relink it", terms: "missing offline not found broken moved renamed locate reconnect relink original sources file",
         intro: "Relinking updates references to a source while preserving trims, placement and gain.",
-        steps: &["Open the project. Choose Relink in the missing-file notice beside the project name, or select a missing item in the Media Bin. Check its filename before choosing a replacement.",
+        steps: &["Open the project. Choose Relink in the missing-file notice beside the project name, or select a missing item in the Media Bin. Hover over a row for its complete path, or right-click to read and copy the full filename. Check it before choosing a replacement.",
         "Select the item, choose Relink Media… and locate its original file at the new path.",
         "Use the same kind of media with enough duration to cover the existing trims. Preview every occurrence, then save the project."] },
     Guide { section: "Files", title: "Export a second version", terms: "export a second version v2 alternate revised revision preserve first filename save copy deliver another output",
@@ -128,7 +141,7 @@ const GUIDES: &[Guide] = &[
         steps: &["Save the editable revision with Project → Save Project As… if you want to keep both projects.",
         "Choose Export MP4…. When the previous movie still exists, the suggested filename adds a number, such as Tutorial (2).mp4. You can also type your own version name.",
         "If you select an occupied filename, choose Choose new filename… and pick a fresh name. Open Output Folder shows the delivery beside the original."] },
-    Guide { section: "Files", title: "Export, cancel and find the result", terms: "render delivery job mp4 progress cancel overwrite existing location destination folder output share",
+    Guide { section: "Files", title: "Export, cancel and find the result", terms: "render publish publishing publishable deliver delivery movie master job mp4 progress cancel overwrite existing location destination folder output share sharing",
         intro: "Preview and export use the same shot order, source trims, timing and audio levels.",
         steps: &["Check the canvas, frame rate and end of the timeline. Choose Export MP4… and select a new output filename.",
         "Watch the progress indicator. If you cancel, wait for the job to finish cancelling before starting again.",
@@ -187,7 +200,8 @@ pub(crate) fn show(ui: &mut Ui, state: &mut Wiki) {
             ui.selectable_value(&mut state.section, Some(name), name);
         }
     });
-    if state.last_search.as_ref().is_none_or(|(query, section)| query != &state.query || *section != state.section) {
+    let new_search = state.last_search.as_ref().is_none_or(|(query, section)| query != &state.query || *section != state.section);
+    if new_search {
         let query = state.query.trim().to_lowercase();
         state.results = GUIDES.iter().enumerate()
             .filter(|(_, g)| state.section.is_none_or(|section| section == g.section))
@@ -218,6 +232,8 @@ pub(crate) fn show(ui: &mut Ui, state: &mut Wiki) {
         }
     }
     ui.separator();
+    let reset_scroll = new_search || state.last_article != Some(state.topic);
+    state.last_article = Some(state.topic);
     if ui.available_width() >= 650.0 {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         let split = rect.left() + (rect.width() * 0.32).clamp(200.0, 285.0);
@@ -226,9 +242,13 @@ pub(crate) fn show(ui: &mut Ui, state: &mut Wiki) {
         let mut list = ui.new_child(egui::UiBuilder::new().id_salt("wiki-sections").max_rect(list_rect));
         egui::ScrollArea::vertical().id_salt("wiki-list").show(&mut list, |ui| links(ui, &mut state.topic, visible, false));
         let mut reader = ui.new_child(egui::UiBuilder::new().id_salt("wiki-guide").max_rect(article_rect));
-        egui::ScrollArea::vertical().id_salt(("wiki-article", state.topic)).show(&mut reader, |ui| article(ui, state.topic));
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("wiki-article", state.topic));
+        if reset_scroll { scroll = scroll.vertical_scroll_offset(0.0); }
+        scroll.show(&mut reader, |ui| article(ui, state.topic));
     } else {
-        egui::ScrollArea::vertical().id_salt(("wiki-narrow", state.topic)).show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("wiki-narrow", state.topic));
+        if reset_scroll { scroll = scroll.vertical_scroll_offset(0.0); }
+        scroll.show(ui, |ui| {
             egui::ComboBox::from_id_salt("wiki-choose").width(ui.available_width().max(1.0)).truncate()
                 .selected_text(GUIDES[state.topic].title).show_ui(ui, |ui| links(ui, &mut state.topic, visible, true));
             ui.add_space(8.0);
@@ -268,8 +288,8 @@ mod tests {
     #[test]
     fn search_finds_workflows_by_user_vocabulary() {
         for (query, expected) in [("black after video", "closing credits"), ("caption boundaries", "captions"), ("missing file", "relink"), ("frame counter", "one frame"), ("how do I nudge a frame", "one frame"),
-            ("voiceover music", "narration"), ("camera audio", "camera audio"), ("portrait montage", "portrait"), ("penultimate shot", "long sequence"), ("cancel export", "Export"), ("export a second version", "second version"),
-            ("move shot to beginning", "Reorder"), ("move title to front", "Reorder"), ("move closing chaptercard to front", "Reorder"), ("save as revision", "revise"), ("foley", "effects"), ("effects cue", "effects"), ("silent tail", "effects"), ("half volume", "effects"), ("letterbox", "portrait"), ("crop fill focus", "portrait")] {
+            ("voiceover music", "narration"), ("camera audio", "camera audio"), ("portrait montage", "portrait"), ("penultimate shot", "long sequence"), ("publish", "Export, cancel"), ("publish movie", "Export, cancel"), ("cancel export", "Export"), ("export a second version", "second version"),
+            ("move shot to beginning", "Reorder"), ("move title to front", "Reorder"), ("move closing chaptercard to front", "Reorder"), ("save as revision", "revise"), ("transition", "crossfade"), ("crossfade", "crossfade"), ("foley", "effects"), ("effects cue", "effects"), ("silent tail", "effects"), ("half volume", "effects"), ("last frame", "last frame"), ("end of file", "last frame"), ("timecode", "last frame"), ("right-side detail", "portrait"), ("letterbox", "portrait"), ("crop fill focus", "portrait")] {
             assert!(GUIDES.iter().any(|g| g.title.to_lowercase().contains(&expected.to_lowercase()) && rank(g, query).is_some()), "{query}");
         }
         assert!(GUIDES.iter().all(|g| rank(g, "unfindable0001").is_none()));
