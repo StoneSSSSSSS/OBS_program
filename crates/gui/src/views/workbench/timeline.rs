@@ -273,8 +273,15 @@ impl Workbench {
         let project = &self.history.project;
         let width = ui.available_width().clamp(70.0, 138.0);
         let label = match self.selected {
-            Some(Selection::Shot(_)) => self.selected_shot_index()
-                .map(|index| shot_name(project, &project.shots[index].source)),
+            Some(Selection::Shot(_)) => self.selected_shot_index().map(|index| {
+                let shot = &project.shots[index];
+                let name = shot_name(project, &shot.source);
+                if project.shots.iter().any(|other| other.id != shot.id && other.source == shot.source) {
+                    format!("{}. {name}", index + 1)
+                } else {
+                    name
+                }
+            }),
             Some(Selection::Sound(id)) => project.sounds.iter().find(|sound| sound.id == id)
                 .and_then(|sound| project.asset(sound.asset)).map(|asset| filename(&asset.path)),
             None => None,
@@ -612,7 +619,7 @@ impl Workbench {
         self.change(ctx, |project| project.remove(selection.id()));
     }
 
-    fn selected_shot_index(&self) -> Option<usize> {
+    pub(super) fn selected_shot_index(&self) -> Option<usize> {
         let Some(Selection::Shot(id)) = self.selected else { return None; };
         self.history.project.shots.iter().position(|shot| shot.id == id)
     }
@@ -669,7 +676,7 @@ fn shot_name(project: &Project, source: &Source) -> String {
 
 fn lanes(project: &Project) -> Vec<Lane> {
     let mut at = 0;
-    let video = project.shots.iter().map(|shot| {
+    let video = project.shots.iter().enumerate().map(|(index, shot)| {
         let limit = match shot.source {
             Source::Asset(id) => project.asset(id).filter(|asset| asset.info.kind == AssetKind::Video)
                 .map_or(i64::MAX as u64, |asset| asset.info.duration),
@@ -680,7 +687,8 @@ fn lanes(project: &Project) -> Vec<Lane> {
             Source::Title(_) => Color32::from_gray(91),
             Source::Asset(_) => Color32::from_gray(69),
         };
-        let item = Item { selection: Selection::Shot(shot.id), at, range: shot.range, limit, label: shot_name(project, &shot.source), rgb, audio: None };
+        let label = format!("{}. {}", index + 1, shot_name(project, &shot.source));
+        let item = Item { selection: Selection::Shot(shot.id), at, range: shot.range, limit, label, rgb, audio: None };
         at += shot.range.len();
         item
     }).collect();
@@ -979,7 +987,10 @@ mod shot_placement_tests {
             assert_eq!(editor.playhead, 8 * TICKS_PER_SECOND);
 
             let controls = render(&ctx, &mut editor, size, vec![]);
-            assert_eq!(controls.iter().filter(|(name, _)| name == "Final whistle").count(), 1);
+            assert_eq!(controls.iter().filter(|(name, _)| name == "1. Final whistle").count(), 1);
+            let board = lanes(&editor.history.project);
+            assert_eq!(board[0].rows[0][0].label, "1. Final whistle");
+            assert_eq!(board[0].rows[0][3].label, "4. Final whistle");
             let preview = if compact {
                 click(&ctx, &mut editor, size, button(&controls, "View"));
                 let menu = render(&ctx, &mut editor, size, vec![]);
@@ -999,7 +1010,7 @@ mod shot_placement_tests {
         let (mut editor, ids) = sequence();
         editor.playhead = 9 * TICKS_PER_SECOND;
         let labels = render(&ctx, &mut editor, size, vec![]);
-        let title = button(&labels, "Final whistle");
+        let title = button(&labels, "3. Final whistle");
         click(&ctx, &mut editor, size, title);
         assert!(editor.selected == Some(Selection::Shot(ids[2])));
         assert_eq!(editor.playhead, 9 * TICKS_PER_SECOND);

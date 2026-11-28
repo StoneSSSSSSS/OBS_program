@@ -283,7 +283,9 @@ impl Workbench {
                         duration_field(ui, *input, output, still_limit, state.frame_units.then_some(fps));
                     }
                 }
-                ui.label(RichText::new(format!("Timeline start {}", clock(at))).small().color(theme::TEXT_DIM));
+                if let Some(index) = self.selected_shot_index() {
+                    ui.label(RichText::new(format!("Video {} · Timeline start {}", index + 1, clock(at))).small().color(theme::TEXT_DIM));
+                }
             }
             Properties::Sound { role, at, input, output, gain, fade } => {
                 let Selection::Sound(id) = selection else { return; };
