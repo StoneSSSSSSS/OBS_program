@@ -23,6 +23,12 @@ impl Collection {
         matches!(self.status, Some(Status::Running(_)))
     }
 
+    pub(super) fn clear_result(&mut self) {
+        if !self.running() {
+            self.status = None;
+        }
+    }
+
     pub(super) fn pick(
         &mut self,
         frame: &eframe::Frame,
@@ -101,5 +107,29 @@ impl Collection {
             self.status = None;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_projects_clears_the_previous_receipt_and_keeps_a_copy_in_progress() {
+        let mut collection = Collection { status: Some(Status::Saved(PathBuf::from("old/Handoff.cvproj"))) };
+        collection.clear_result();
+        assert!(collection.status.is_none());
+        collection.status = Some(Status::Failed("occupied folder".into()));
+        collection.clear_result();
+        assert!(collection.status.is_none());
+
+        let (sender, receiver) = mpsc::channel();
+        collection.status = Some(Status::Running(receiver));
+        collection.clear_result();
+        assert!(collection.running());
+        let path = PathBuf::from("new/Handoff.cvproj");
+        sender.send(Ok(path.clone())).unwrap();
+        collection.poll();
+        assert!(matches!(&collection.status, Some(Status::Saved(saved)) if saved == &path));
     }
 }

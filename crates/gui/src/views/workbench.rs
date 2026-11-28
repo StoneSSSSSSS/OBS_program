@@ -1140,6 +1140,7 @@ impl Workbench {
         self.seek_input = None;
         self.error_details = None;
         self.generator = None;
+        self.collection.clear_result();
         self.export.clear_result();
         self.last_export = None;
         self.timeline.reset();
