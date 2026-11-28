@@ -20,6 +20,7 @@ use std::{
 
 const PROXY_LENGTH: u64 = 12 * TICKS_PER_SECOND;
 const OPENING_PROXY_LENGTH: u64 = 4 * TICKS_PER_SECOND;
+const FINAL_SEEK_TAIL: u64 = 2 * TICKS_PER_SECOND;
 const PROXY_HANDLE_MS: u64 = 150;
 const THUMBNAIL_EDGE: usize = 640;
 const THUMBNAIL_CACHE_SIZE: usize = 4;
@@ -521,10 +522,15 @@ fn in_span(span: Span, at: u64, duration: u64) -> bool {
 
 fn opening_span(total: u64, at: u64, fps: u32) -> Span {
     let frame = TICKS_PER_SECOND.div_ceil(u64::from(fps.max(1)));
-    if total < PROXY_LENGTH + frame { return Span { start: 0, end: total }; }
     // Whole-second bounds are on the original picture grid at every supported frame rate.
     let mut start = at.min(total.saturating_sub(1)) / TICKS_PER_SECOND * TICKS_PER_SECOND;
     if total.saturating_sub(start) < frame { start = start.saturating_sub(TICKS_PER_SECOND); }
+    if total < PROXY_LENGTH + frame {
+        // Keep the single proxy for short edits. Only a near-end seek that skips
+        // substantial work benefits from rendering a separate, smaller window.
+        let skip_prefix = start >= OPENING_PROXY_LENGTH && total.saturating_sub(start) <= FINAL_SEEK_TAIL;
+        return Span { start: if skip_prefix { start } else { 0 }, end: total };
+    }
     let limit = start.saturating_add(OPENING_PROXY_LENGTH);
     let end = if total.saturating_sub(limit) < frame { total } else { limit };
     Span { start, end }

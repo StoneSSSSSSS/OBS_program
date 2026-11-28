@@ -247,3 +247,23 @@ fn render_handles_cover_both_sides_of_a_join_on_the_picture_grid() {
         assert_eq!(render_span(tail, total, fps).end, total);
     }
 }
+
+#[test]
+fn final_seek_in_a_short_program_uses_one_bounded_proxy() {
+    let s = TICKS_PER_SECOND;
+    for fps in [24, 25, 30, 50, 60] {
+        for total in [7 * s, 9 * s, 12 * s + 1] {
+            for at in [0, 2 * s, 42 * s / 10] {
+                assert_eq!(opening_span(total, at, fps), Span { start: 0, end: total });
+            }
+        }
+        let newsroom = opening_span(7 * s, 68 * s / 10, fps);
+        assert_eq!(newsroom, Span { start: 6 * s, end: 7 * s });
+        assert!(successor_span(7 * s, newsroom.end, fps).is_none());
+        let portrait = opening_span(9 * s, 86 * s / 10, fps);
+        assert_eq!(portrait, Span { start: 8 * s, end: 9 * s });
+        assert!(successor_span(9 * s, portrait.end, fps).is_none());
+        assert_eq!(opening_span(9 * s + 1, 9 * s, fps), Span { start: 8 * s, end: 9 * s + 1 });
+        assert_eq!(opening_span(5 * s, 3 * s, fps), Span { start: 0, end: 5 * s });
+    }
+}

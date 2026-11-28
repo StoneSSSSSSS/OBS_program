@@ -112,6 +112,8 @@ The museum tutorial review scored **97/100**. Both editable versions reopened an
 
 ## Native verification
 
+On short edits, playing the final two seconds can skip rendering an earlier section. In the seven-second newsroom edit the first decoded picture after a near-end seek improved from 1.403 to 1.173 seconds. In the nine-second portrait edit it improved from 2.416 to 1.684 seconds. The tested tails each used one preview file and matched their exports with zero measured audio lag. Starting from the beginning uses the existing path.
+
 In a native 24 fps portrait export, all 216 presentation timestamps now fall exactly on the 24,000 Hz video clock. The last picture starts at tick 215,000 and ends at 216,000. An independent decode of both a metadata-corrected copy and a fresh project export matched every full-resolution picture and the original decoded audio. The correction kept the original compressed packets and offsets on the eligible flat file.
 
 The dedicated Windows suites check rendered video dimensions and durations, source-frame matches, layered WAV and MP3 audio, trimmed native recordings, fades across splits, subtitle occupancy in a preview and its MP4, rotation, mirroring, cancellation and preservation of existing outputs. Separate resize sweeps cover the editor, expanded monitor and Wiki at three UI scales.
