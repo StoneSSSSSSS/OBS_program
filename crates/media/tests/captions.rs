@@ -132,3 +132,45 @@ fn a_single_frame_credit_switches_on_the_requested_presentation_frame() -> Resul
     ensure!(failures.is_empty(), "Caption changes landed on the wrong published frame: {failures:?}");
     Ok(())
 }
+
+#[test]
+#[ignore = "uses native Windows composition and a disposable Editor media profile"]
+fn off_grid_still_cut_matches_preview_at_caption_start_and_exclusive_end() -> Result<()> {
+    use cv_core::editor::{frame_tick, last_frame};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.clipvault-local/edge-dev").canonicalize()?;
+    let profile = cv_core::paths::data_dir().canonicalize()?;
+    ensure!(profile.starts_with(&root), "Use a disposable Editor test profile");
+    let work = tempfile::tempdir_in(profile)?;
+    for (fps, cut_ms, begins) in [(24, 5510, true), (25, 5490, true), (30, 5510, true), (30, 5510, false), (60, 5505, true)] {
+        let mut project = Project::default();
+        project.canvas = Canvas { width: 640, height: 360, fps };
+        let cut = cut_ms * S / 1000;
+        let end = 6 * S;
+        project.color([16, 175, 32], cut)?;
+        project.color([170, 16, 32], end - cut)?;
+        let cue = if begins { Span { start: cut, end } } else { Span { start: 5 * S, end: cut } };
+        project.caption("Caption at a fractional cut".into(), cue)?;
+        let output = work.path().join(format!("{fps}-{begins}.mp4"));
+        render(&project, &output, &RenderControl::default())?;
+        let reader = Mp4Reader::open(&output)?;
+        let video = reader.video().context("Missing published video")?;
+        let previous = last_frame(cut, fps).context("The cut has no outgoing frame")?;
+        for index in [previous, previous + 1, previous + 2] {
+            let at = frame_tick(index, fps);
+            let input_seconds = at as f64 / S as f64;
+            let (frame, presented) = frame_at_time(&reader, video, input_seconds + 0.000001)?;
+            assert!((presented - input_seconds).abs() < 0.000001);
+            let paused = image::DynamicImage::ImageRgba8(thumbnail(&project, at, 640, 360)?).to_rgb8();
+            let published = nv12_to_rgb(&frame, 640);
+            for (path, pixels) in [("paused", paused), ("published", published)] {
+                let [r, g, _] = pixels.get_pixel(32, 4).0;
+                let caption_ink = pixels.pixels().filter(|pixel| pixel.0[..3].iter().all(|&channel| channel > 180)).count();
+                assert_eq!(r > g, at >= cut, "{path} picture at {at} ticks and {fps} fps");
+                assert_eq!(caption_ink > 100, cue.start <= at && at < cue.end,
+                    "{path} caption at {at} ticks and {fps} fps: {caption_ink} bright pixels");
+            }
+        }
+    }
+    Ok(())
+}
