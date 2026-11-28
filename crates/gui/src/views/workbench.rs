@@ -1368,11 +1368,26 @@ impl Workbench {
     fn replace_prompt(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(action) = self.replace else { return; };
         let modal = egui::Modal::new(egui::Id::unique("editor-unsaved")).show(ctx, |ui| {
-            ui.set_max_width(255.0);
+            ui.set_width(255.0);
             ui.heading("Save changes?");
+            if let Some(file) = &self.file {
+                ui.add(egui::Label::new(RichText::new(filename(file)).strong()).wrap());
+                if let Some(folder) = file.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+                    ui.label("Project folder");
+                    egui::ScrollArea::vertical()
+                        .id_salt(("editor-unsaved-location", file))
+                        .max_height(125.0)
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(folder.display().to_string()).wrap().selectable(true));
+                        });
+                }
+            } else {
+                ui.add(egui::Label::new(RichText::new(&self.history.project.name).strong()).wrap());
+                ui.label("Unsaved project. Choose a file location when saving.");
+            }
             let closing = matches!(action, Replace::Close);
-            ui.label(if closing { "Save the current project before closing ClipVault." }
-                else { "Save the current project before continuing." });
             if let Some(Notice::Error(error)) = &self.notice {
                 ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap());
             }
