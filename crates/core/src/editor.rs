@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 mod captions;
+mod cues;
 mod storage;
 pub use captions::{Caption, CaptionPosition, CaptionRun, OverlayStyle, TitlePosition, TitleSize};
 #[cfg(test)]
@@ -208,6 +209,8 @@ pub struct Project {
     pub captions: Vec<Caption>,
     #[serde(default)]
     pub caption_position: CaptionPosition,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cues: Vec<u64>,
 }
 
 impl Default for Project {
@@ -215,7 +218,7 @@ impl Default for Project {
         Self {
             format: "clipvault-editor".into(), version: 1, next_id: 1, name: "Untitled".into(),
             canvas: Canvas { width: 1280, height: 720, fps: 30 },
-            assets: Vec::new(), shots: Vec::new(), sounds: Vec::new(), captions: Vec::new(), caption_position: CaptionPosition::default(),
+            assets: Vec::new(), shots: Vec::new(), sounds: Vec::new(), captions: Vec::new(), caption_position: CaptionPosition::default(), cues: Vec::new(),
         }
     }
 }
@@ -437,6 +440,7 @@ impl Project {
             ensure!(!cue.text.trim().is_empty(), "Enter the caption text.");
             cue.range.check(i64::MAX as u64)?;
         }
+        self.validate_cues()?;
         ensure!(self.next_id > 0 && ids.iter().all(|id| *id > 0 && *id < self.next_id), "Invalid project item IDs.");
         ensure!(self.duration() <= i64::MAX as u64, "The project exceeds the supported time range.");
         Ok(())
@@ -450,6 +454,7 @@ impl Project {
         result.shots.clear();
         result.sounds.clear();
         result.captions.clear();
+        result.cues.clear();
         let mut at = 0;
         for shot in &self.shots {
             let timeline = Span { start: at, end: at + shot.range.len() };

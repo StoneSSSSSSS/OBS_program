@@ -1,11 +1,12 @@
 //! Timeline geometry and gestures calculated from the current frame's width.
 mod audio_wave;
 mod caption_lane;
+mod focused_waveform;
 
 use super::{clock, filename, frame_number, frame_tick, precise_clock, role_name, Generated, Selection, Workbench};
 use crate::theme;
 use anyhow::Context as _;
-use cv_core::editor::{AssetKind, AudioFade, Id, Project, SoundRole, Source, Span, TICKS_PER_SECOND};
+use cv_core::editor::{Asset, AssetKind, AudioFade, Id, Project, Sound, SoundRole, Source, Span, TICKS_PER_SECOND};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 
 const TICK_HEIGHT: f32 = 28.0;
@@ -22,6 +23,7 @@ pub(super) struct Timeline {
     caption_rows: caption_lane::CaptionRows,
     item_filter: Option<String>,
     waves: audio_wave::Waves,
+    focused_waveform: Option<focused_waveform::FocusedWaveform>,
 }
 
 impl Timeline {
@@ -72,6 +74,16 @@ struct Item {
     label: String,
     rgb: Color32,
     audio: Option<AudioItem>,
+}
+
+impl Item {
+    fn sound(sound: &Sound, asset: &Asset, rgb: Color32) -> Self {
+        Self {
+            selection: Selection::Sound(sound.id), at: sound.at, range: sound.range, limit: asset.info.duration,
+            label: filename(&asset.path), rgb,
+            audio: Some(AudioItem { asset: sound.asset, gain: sound.gain as f32, fade: sound.audio_fade }),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -230,6 +242,7 @@ impl Workbench {
             if ui.button("Pan Left").clicked() { self.pan(domain, -0.3); ui.close(); }
             if ui.button("Pan Right").clicked() { self.pan(domain, 0.3); ui.close(); }
         });
+        self.cue_menu(ui);
     }
 
     fn item_picker(&mut self, ui: &mut Ui) {
@@ -323,14 +336,20 @@ impl Workbench {
         let response = ui.interact(axis, ui.make_persistent_id("editor-ruler"), Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Scrub Timeline"));
         let cursor = self.playhead;
+        let cues = focused_waveform::cue_positions(&self.history.project);
         if response.clicked() || response.dragged() || response.drag_stopped() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let at = self.snap(window.tick(axis, pos.x));
+                let marker = response.clicked().then(|| focused_waveform::cue_at(&cues, window, axis, pos.x)).flatten();
+                let at = marker.unwrap_or_else(|| self.snap(window.tick(axis, pos.x)));
                 if self.playhead != at { self.seek(at, ui.ctx()); }
             }
         }
         self.axis_scroll(ui, &response, window, axis, domain);
         paint_ruler(ui, ruler, axis, window, cursor, accent);
+        focused_waveform::paint_cue_flags(ui, axis, window, &cues);
+        if let Some(tick) = response.hover_pos().and_then(|pos| focused_waveform::cue_at(&cues, window, axis, pos.x)) {
+            response.on_hover_text(format!("Cue at {} · Click to seek", precise_clock(tick)));
+        }
         self.caption_lane(ui, axis, window, accent);
 
         let mut drop = None;
@@ -379,9 +398,23 @@ impl Workbench {
                             let selected = self.selected == Some(item.selection);
                             clip.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &item.label));
                             if clip.clicked() || clip.double_clicked() { select = Some(Some(item.selection)); }
+                            let can_open_waveform = self.can_open_waveform(&item);
+                            if can_open_waveform {
+                                clip.context_menu(|ui| {
+                                    if ui.button("Expand Waveform").clicked() {
+                                        self.open_waveform(&item, item.at, ui.ctx());
+                                        select = Some(Some(item.selection));
+                                        ui.close();
+                                    }
+                                });
+                            }
                             if clip.double_clicked() {
                                 match item.selection {
                                     Selection::Shot(_) => self.preview_shot_at(item.at, item.range.len(), ui.ctx()),
+                                    Selection::Sound(_) if can_open_waveform => {
+                                        let at = clip.interact_pointer_pos().map_or(item.at, |pos| window.tick(axis, pos.x));
+                                        self.open_waveform(&item, at, ui.ctx());
+                                    }
                                     Selection::Sound(_) => self.seek(item.at, ui.ctx()),
                                 }
                             }
@@ -418,10 +451,12 @@ impl Workbench {
                                 waveform.map(|wave| (wave, axis, window)));
                             let instruction = match item.selection {
                                 Selection::Shot(_) => "\nClick to select · Double-click to preview",
+                                Selection::Sound(_) if can_open_waveform => "\nDouble-click to expand waveform",
                                 Selection::Sound(_) => "",
                             };
                             clip.on_hover_text(format!("{}\n{} · {}{instruction}", item.label, clock(item.at), clock(item.range.len())));
                         }
+                        focused_waveform::paint_cue_lines(ui, content, axis, window, &cues);
                         let x = window.x(axis, self.playhead);
                         if content.x_range().contains(x) {
                             ui.painter_at(content).line_segment([Pos2::new(x, content.top()), Pos2::new(x, content.bottom())], Stroke::new(1.6, accent));
@@ -636,11 +671,7 @@ fn lanes(project: &Project) -> Vec<Lane> {
             let index = rows.iter().position(|row| row.last().is_none_or(|last| last.at.saturating_add(last.range.len()) <= sound.at))
                 .unwrap_or(rows.len());
             if rows.len() == index { rows.push(Vec::new()); }
-            rows[index].push(Item {
-                selection: Selection::Sound(sound.id), at: sound.at, range: sound.range, limit: asset.info.duration,
-                label: filename(&asset.path), rgb,
-                audio: Some(AudioItem { asset: sound.asset, gain: sound.gain as f32, fade: sound.audio_fade }),
-            });
+            rows[index].push(Item::sound(sound, asset, rgb));
         }
         result.push(Lane { role: Some(role), rows });
     }

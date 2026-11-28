@@ -48,6 +48,12 @@ pub(super) struct Waves {
     frame: u64,
 }
 
+pub(super) enum WaveStatus<'a> {
+    Loading,
+    Unavailable,
+    Ready(&'a AudioWaveform),
+}
+
 impl Waves {
     pub(super) fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
@@ -67,15 +73,22 @@ impl Waves {
     }
 
     pub(super) fn visible(&mut self, path: &Path, duration: u64) -> Option<&AudioWaveform> {
+        match self.status(path, duration) {
+            WaveStatus::Ready(wave) => Some(wave),
+            WaveStatus::Loading | WaveStatus::Unavailable => None,
+        }
+    }
+
+    pub(super) fn status(&mut self, path: &Path, duration: u64) -> WaveStatus<'_> {
         if let Some(index) = self.cache.iter().position(|entry| entry.source.matches(path, duration)) {
             let entry = &mut self.cache[index];
             entry.seen = self.frame;
-            return entry.wave.as_ref();
+            return entry.wave.as_ref().map_or(WaveStatus::Unavailable, WaveStatus::Ready);
         }
         if self.candidate.is_none() && self.active.is_none() {
             self.candidate = Some(Source { path: path.to_owned(), duration });
         }
-        None
+        WaveStatus::Loading
     }
 
     pub(super) fn schedule(&mut self, ctx: &egui::Context) {
@@ -147,15 +160,39 @@ pub(super) fn paint(
     waveform: &AudioWaveform,
     selected: bool,
 ) {
-    let Some(sound) = item.audio else { return };
     let body = Rect::from_min_max(
         Pos2::new(rect.left() + 1.0, rect.top() + if rect.width() >= 14.0 { 15.0 } else { 2.0 }),
         Pos2::new(rect.right() - 1.0, rect.bottom() - 2.0),
     );
+    paint_columns(painter, body, rect, axis, window, item, waveform, selected, 512);
+}
+
+pub(super) fn paint_detail(
+    painter: &Painter,
+    area: Rect,
+    window: Window,
+    item: &Item,
+    waveform: &AudioWaveform,
+) {
+    paint_columns(painter, area, area, area, window, item, waveform, true, 1024);
+}
+
+fn paint_columns(
+    painter: &Painter,
+    body: Rect,
+    clip: Rect,
+    axis: Rect,
+    window: Window,
+    item: &Item,
+    waveform: &AudioWaveform,
+    selected: bool,
+    max_columns: usize,
+) {
+    let Some(sound) = item.audio else { return };
     if !body.is_positive() {
         return;
     }
-    let columns = (body.width() / 2.0).ceil().clamp(1.0, 512.0) as usize;
+    let columns = (body.width() / 2.0).ceil().clamp(1.0, max_columns as f32) as usize;
     let step = body.width() / columns as f32;
     let middle = body.center().y;
     let half_height = body.height() * 0.5;
@@ -167,11 +204,11 @@ pub(super) fn paint(
     );
     // Query by project time before applying the clip's source trim. At the
     // edges use the full column interval so an impulse at the cut stays visible.
-    let mut from = window.tick(axis, rect.left());
+    let mut from = window.tick(axis, clip.left());
     for column in 0..columns {
         let left = body.left() + column as f32 * step;
         let right = left + step;
-        let to = window.tick(axis, if column + 1 == columns { rect.right() } else { right });
+        let to = window.tick(axis, if column + 1 == columns { clip.right() } else { right });
         let source = source_span(item, from, to);
         let amplitude = (waveform.peak(source, sound.fade) * sound.gain).clamp(0.0, 1.0);
         if amplitude > 0.0 {
@@ -188,13 +225,13 @@ pub(super) fn paint(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use super::super::super::{Selection, Workbench};
     use cv_core::editor::{AssetInfo, AssetKind, AudioFade, SoundRole, TICKS_PER_SECOND};
     use std::io::{BufWriter, Write};
 
-    fn pulse_fixture(path: &Path) -> anyhow::Result<()> {
+    pub(in crate::views::workbench::timeline) fn pulse_fixture(path: &Path) -> anyhow::Result<()> {
         let mut file = BufWriter::new(std::fs::File::create(path)?);
         let size = 2 * 48_000 * 2u32;
         file.write_all(b"RIFF")?;

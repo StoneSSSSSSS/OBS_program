@@ -281,7 +281,9 @@ impl Workbench {
 
         let seek_bounds = ui.max_rect().intersect(ui.ctx().content_rect());
         let short = ui.ctx().viewport_rect().height() < 500.0;
-        if self.preview_expanded && (short || !self.history.project.captions.is_empty()) {
+        if self.waveform_open() {
+            self.waveform_view(ui, ctx.accent);
+        } else if self.preview_expanded && (short || !self.history.project.captions.is_empty()) {
             self.focused_preview(ui, ctx.accent, !short);
         } else {
             self.editing_layout(ui, frame, ctx.accent);
