@@ -2,7 +2,7 @@
 use super::{clock, filename, frame_tick, seconds, ticks, Selection, Workbench};
 use crate::theme;
 use anyhow::{ensure, Context as _, Result};
-use cv_core::editor::{AssetKind, AudioFade, Canvas, Framing, Project, Rotation, SoundRole, Source, Span, VisualTransform};
+use cv_core::editor::{Asset, AssetKind, AudioFade, Canvas, Framing, Project, Rotation, SoundRole, Source, Span, VisualTransform};
 use eframe::egui::{self, RichText, Ui};
 
 #[derive(Clone, PartialEq)]
@@ -26,6 +26,75 @@ enum SoundTab {
     Timing,
 }
 
+const CANVAS_PRESETS: [(&str, (u32, u32)); 5] = [
+    ("Landscape · 720p", (1280, 720)),
+    ("Landscape · 1080p", (1920, 1080)),
+    ("Portrait · 720 × 1280", (720, 1280)),
+    ("Portrait · 1080 × 1920", (1080, 1920)),
+    ("Square · 1:1", (1080, 1080)),
+];
+
+struct CanvasDraft {
+    original: Canvas,
+    preset: Option<usize>,
+    width: String,
+    height: String,
+    fps: u32,
+}
+
+impl CanvasDraft {
+    fn new(canvas: Canvas) -> Self {
+        let preset = CANVAS_PRESETS.iter().position(|(_, size)| *size == (canvas.width, canvas.height));
+        Self {
+            original: canvas,
+            preset,
+            width: canvas.width.to_string(),
+            height: canvas.height.to_string(),
+            fps: canvas.fps,
+        }
+    }
+
+    fn sync(&mut self, canvas: Canvas) {
+        if (self.original.width, self.original.height) != (canvas.width, canvas.height) {
+            *self = Self::new(canvas);
+        } else if self.original.fps != canvas.fps {
+            self.original.fps = canvas.fps;
+            self.fps = canvas.fps;
+        }
+    }
+
+    fn use_source_size(&mut self, width: u32, height: u32) {
+        self.preset = None;
+        self.width = width.to_string();
+        self.height = height.to_string();
+    }
+
+    fn value(&self) -> std::result::Result<Canvas, &'static str> {
+        let (width, height) = if let Some(preset) = self.preset {
+            CANVAS_PRESETS[preset].1
+        } else {
+            let whole = |text: &str| text.trim().parse::<u32>()
+                .map_err(|_| "Enter whole numbers for width and height.");
+            let (width, height) = (whole(&self.width)?, whole(&self.height)?);
+            validate_canvas_size(width, height)?;
+            (width, height)
+        };
+        Ok(Canvas { width, height, fps: self.fps })
+    }
+}
+
+// Use the dimensions accepted by Project::validate. Export checks the encoder
+// on the current Windows device without restricting portable project files.
+fn validate_canvas_size(width: u32, height: u32) -> std::result::Result<(), &'static str> {
+    if !(16..=8192).contains(&width) || !(16..=8192).contains(&height) {
+        return Err("Width and height must each be between 16 and 8192 px.");
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err("Width and height must both be even.");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Inspector {
     selection: Option<Selection>,
@@ -37,7 +106,7 @@ pub(super) struct Inspector {
     sound_tab: SoundTab,
     frame_units: bool,
     name: String,
-    canvas: Option<Canvas>,
+    canvas: Option<CanvasDraft>,
     scroll_offset: f32,
     owns_wheel_scroll: bool,
 }
@@ -51,7 +120,8 @@ impl Workbench {
         if revision_changed {
             state.revision = Some(self.revision);
             state.name = self.history.project.name.clone();
-            state.canvas = Some(self.history.project.canvas);
+            let canvas = self.history.project.canvas;
+            state.canvas.get_or_insert_with(|| CanvasDraft::new(canvas)).sync(canvas);
         }
         if selection_changed {
             state.shot_tab = ShotTab::Timing;
@@ -69,26 +139,32 @@ impl Workbench {
         let wheel = inspector_wheel(ui, &mut state.owns_wheel_scroll);
         let sound_selected = matches!(state.properties, Some(Properties::Sound { .. }));
         let compact_sound = sound_selected && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
-        if compact_sound {
+        let compact_project = self.selected.is_none() && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
+        let compact_header = compact_sound || compact_project;
+        if compact_header {
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().button_padding.y = 3.0;
         }
         let apply = ui.horizontal_wrapped(|ui| {
-            if compact_sound {
+            if compact_header {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().button_padding.x = 5.0;
             }
             ui.strong("Inspector");
             let label = if self.selected.is_some() { "Apply Changes" } else { "Apply Project Settings" };
             let pending = if self.selected.is_some() { state.properties != state.original } else {
-                state.name != self.history.project.name || state.canvas != Some(self.history.project.canvas)
+                state.name != self.history.project.name
+                    || state.canvas.as_ref().and_then(|canvas| canvas.value().ok()) != Some(self.history.project.canvas)
             };
-            let text = if compact_sound { RichText::new(label).small() } else { RichText::new(label) };
+            let can_apply = self.selected.is_some() || state.canvas.as_ref().is_some_and(|canvas| canvas.value().is_ok());
+            let text = if compact_header { RichText::new(label).small() } else { RichText::new(label) };
             let mut button = egui::Button::new(text);
             if pending {
                 button = button.stroke(egui::Stroke::new(1.0, theme::TEXT));
             }
-            ui.add(button).on_hover_text(if pending {
+            ui.add_enabled(can_apply, button)
+                .on_disabled_hover_text("Correct the canvas dimensions to apply project settings.")
+                .on_hover_text(if pending {
                 "Unapplied edits. Enter also applies changes to a selected item."
             } else {
                 "Apply edited fields. Enter also applies changes to a selected item."
@@ -171,29 +247,72 @@ impl Workbench {
         self.inspector = state;
     }
 
+    fn canvas_source(&self) -> Option<&Asset> {
+        let project = &self.history.project;
+        let picture = |id| project.asset(id).filter(|asset| asset.info.kind != AssetKind::Audio);
+        let shot_source = |shot: &cv_core::editor::Shot| match shot.source {
+            Source::Asset(id) => picture(id),
+            _ => None,
+        };
+        let selected_shot = match self.selected {
+            Some(Selection::Shot(id)) => project.shots.iter().find(|shot| shot.id == id).and_then(shot_source),
+            _ => None,
+        };
+        self.selected_asset.and_then(picture)
+            .or(selected_shot)
+            .or_else(|| project.shots.iter().find_map(shot_source))
+    }
+
     fn project_properties(&mut self, ui: &mut Ui, state: &mut Inspector, show_apply: bool) {
         let Some(canvas) = &mut state.canvas else { return; };
-        let sizes = [
-            ("Landscape · 720p", (1280, 720)),
-            ("Landscape · 1080p", (1920, 1080)),
-            ("Portrait · 720 × 1280", (720, 1280)),
-            ("Portrait · 1080 × 1920", (1080, 1920)),
-            ("Square · 1:1", (1080, 1080)),
-        ];
-        let mut size = (canvas.width, canvas.height);
-        let size_label = sizes.iter().find(|(_, dims)| *dims == size).map(|(name, _)| *name).unwrap_or("Custom");
+        let source = self.canvas_source();
+        let size_label = canvas.preset.map_or("Custom", |index| CANVAS_PRESETS[index].0);
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Canvas");
             egui::ComboBox::from_id_salt("editor-canvas")
                 .width(148.0)
+                .height(255.0)
                 .selected_text(size_label)
                 .show_ui(ui, |ui| {
-                    for (name, dims) in sizes { ui.selectable_value(&mut size, dims, name); }
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.selectable_value(&mut canvas.preset, None, "Custom");
+                    let supported = source.is_some_and(|asset| validate_canvas_size(asset.info.width, asset.info.height).is_ok());
+                    let matched = ui.add_enabled(supported, egui::Button::new("Match Source Size"));
+                    if let Some(asset) = source {
+                        let (width, height) = (asset.info.width, asset.info.height);
+                        if matched.on_hover_text(format!("{} · {width} × {height} px", filename(&asset.path)))
+                            .on_disabled_hover_text("The source dimensions must be even and between 16 and 8192 px.")
+                            .clicked()
+                        {
+                            canvas.use_source_size(width, height);
+                            ui.close();
+                        }
+                    } else {
+                        matched.on_disabled_hover_text("Select a video or still in the Media Bin or add a picture to the timeline.");
+                    }
+                    ui.separator();
+                    for (index, (name, _)) in CANVAS_PRESETS.iter().enumerate() {
+                        ui.selectable_value(&mut canvas.preset, Some(index), *name);
+                    }
                 })
                 .response
                 .labelled_by(label.id);
         });
-        (canvas.width, canvas.height) = size;
+        if canvas.preset.is_none() {
+            ui.columns_const(|[width, height]| {
+                let dimension = |column: &mut Ui, label, value: &mut String| {
+                    let label = column.label(label);
+                    column.add(egui::TextEdit::singleline(value).desired_width(column.available_width().min(112.0)))
+                        .labelled_by(label.id);
+                };
+                dimension(width, "Width (px)", &mut canvas.width);
+                dimension(height, "Height (px)", &mut canvas.height);
+            });
+            if let Err(error) = canvas.value() {
+                ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap());
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Frame Rate");
             egui::ComboBox::from_id_salt("editor-fps")
@@ -207,13 +326,13 @@ impl Workbench {
         });
         ui.label("Project Name");
         ui.add(egui::TextEdit::singleline(&mut state.name).desired_width(ui.available_width()));
-        if show_apply && ui.button("Apply Project Settings").clicked() {
+        if show_apply && ui.add_enabled(canvas.value().is_ok(), egui::Button::new("Apply Project Settings")).clicked() {
             self.apply_project_settings(ui.ctx(), state);
         }
     }
 
     fn apply_project_settings(&mut self, ctx: &egui::Context, state: &Inspector) {
-        let Some(canvas) = state.canvas else { return; };
+        let Some(canvas) = state.canvas.as_ref().and_then(|draft| draft.value().ok()) else { return; };
         let name = state.name.trim().to_owned();
         if self.history.project.name == name && self.history.project.canvas == canvas { return; }
         self.change(ctx, |project| {
@@ -950,6 +1069,112 @@ mod tests {
         let timing = fixture.click("Timing");
         assert!(timing.shows("Source Out"));
         assert!(matches!(fixture.editor.inspector.properties, Some(Properties::Sound { output: 1.0, gain: 1.0, .. })));
+    }
+
+    #[test]
+    fn custom_canvas_reopens_and_switches_to_a_preset_at_the_same_rate() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("Custom canvas.cvproj");
+        let custom = Canvas { width: 1728, height: 1080, fps: 25 };
+        let mut project = Project::default();
+        project.canvas = custom;
+        project.title("Custom output".into(), TICKS_PER_SECOND)?;
+        project.save(&file)?;
+
+        let mut fixture = Fixture::new();
+        fixture.editor.history = cv_core::editor::History::new(Project::load(&file)?);
+        fixture.editor.selected = None;
+        let view = fixture.frame(Vec::new());
+        assert!(view.shows("Custom"));
+        assert!(view.shows("1728") && view.shows("1080"));
+        assert!(view.shows("25 fps") && view.shows("Apply Project Settings"), "{:?}", view.visible_text);
+        let width = view.label_rect("Width (px)").unwrap();
+        let height = view.label_rect("Height (px)").unwrap();
+        assert!(width.right() < height.left());
+        assert!((width.top() - height.top()).abs() < 1.0);
+        assert_eq!(fixture.editor.history.project.canvas, custom);
+
+        fixture.click("Custom");
+        let preset = fixture.click("Landscape · 1080p");
+        assert!(!preset.shows("Width (px)") && !preset.shows("Height (px)"));
+        fixture.click("Apply Project Settings");
+        assert_eq!(fixture.editor.history.project.canvas, Canvas { width: 1920, height: 1080, fps: 25 });
+        assert_eq!(fixture.editor.history.project.shots, project.shots);
+        fixture.editor.undo(&fixture.ctx);
+        assert!(fixture.frame(Vec::new()).shows("1728"));
+        assert_eq!(fixture.editor.history.project.canvas, custom);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_canvas_validation_keeps_the_edit_and_accepts_640_by_360() {
+        let mut fixture = Fixture::new();
+        fixture.height = 284.0;
+        fixture.editor.selected = None;
+        let original = fixture.editor.history.project.clone();
+        fixture.click("Portrait · 720 × 1280");
+        fixture.click("Custom");
+        for (width, height, message) in [
+            ("", "360", "Enter whole numbers for width and height."),
+            ("640.5", "360", "Enter whole numbers for width and height."),
+            ("10", "360", "Width and height must each be between 16 and 8192 px."),
+            ("9000", "360", "Width and height must each be between 16 and 8192 px."),
+            ("641", "360", "Width and height must both be even."),
+            ("640", "361", "Width and height must both be even."),
+        ] {
+            let draft = fixture.editor.inspector.canvas.as_mut().unwrap();
+            draft.width = width.into();
+            draft.height = height.into();
+            assert!(fixture.frame(Vec::new()).shows(message));
+            fixture.click("Apply Project Settings");
+            assert_eq!(fixture.editor.history.project, original);
+        }
+        let draft = fixture.editor.inspector.canvas.as_mut().unwrap();
+        draft.width = "640".into();
+        draft.height = "360".into();
+        fixture.click("30 fps");
+        fixture.click("25 fps");
+        assert_eq!(fixture.editor.history.project.canvas, original.canvas);
+        fixture.click("Apply Project Settings");
+        let mut expected = original;
+        expected.canvas = Canvas { width: 640, height: 360, fps: 25 };
+        assert_eq!(fixture.editor.history.project, expected);
+    }
+
+    #[test]
+    fn match_source_size_uses_the_bin_then_the_timeline_without_changing_rate() -> Result<()> {
+        let mut fixture = Fixture::new();
+        fixture.editor.selected = None;
+        let project = &mut fixture.editor.history.project;
+        let still = project.import(PathBuf::from("Selected landscape.png"), AssetInfo {
+            kind: AssetKind::Image, fps_milli: None, duration: 0, width: 640, height: 360,
+        })?;
+        let invalid = project.import(PathBuf::from("Odd source.mp4"), AssetInfo {
+            kind: AssetKind::Video, fps_milli: Some(25_000), duration: TICKS_PER_SECOND, width: 641, height: 360,
+        })?;
+        fixture.editor.selected_asset = Some(invalid);
+        assert_eq!(fixture.editor.canvas_source().unwrap().id, invalid);
+        fixture.click("Portrait · 720 × 1280");
+        fixture.click("Match Source Size");
+        assert_eq!(fixture.editor.inspector.canvas.as_ref().unwrap().preset, Some(2));
+
+        fixture.editor.selected_asset = Some(still);
+        if !fixture.frame(Vec::new()).shows("Match Source Size") {
+            fixture.click("Portrait · 720 × 1280");
+        }
+        fixture.click("Match Source Size");
+        let draft = fixture.editor.inspector.canvas.as_ref().unwrap().value().unwrap();
+        assert_eq!(draft, Canvas { width: 640, height: 360, fps: 30 });
+        assert_eq!(fixture.editor.history.project.canvas, Canvas { width: 720, height: 1280, fps: 30 });
+        fixture.click("Apply Project Settings");
+        assert_eq!(fixture.editor.history.project.canvas, draft);
+
+        fixture.editor.selected_asset = None;
+        fixture.click("Custom");
+        fixture.click("Match Source Size");
+        let draft = fixture.editor.inspector.canvas.as_ref().unwrap().value().unwrap();
+        assert_eq!(draft, Canvas { width: 1280, height: 720, fps: 30 });
+        Ok(())
     }
 
     #[test]
