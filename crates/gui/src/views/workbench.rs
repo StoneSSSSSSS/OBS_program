@@ -187,6 +187,7 @@ pub struct Workbench {
     dock: Dock,
     dock_open: bool,
     preview_expanded: bool,
+    preview_focus: bool,
     compact_preview_height: Option<f32>,
     wide_preview_height: Option<f32>,
     seek_input: Option<(String, bool)>,
@@ -226,6 +227,7 @@ impl Default for Workbench {
             dock: Dock::default(),
             dock_open: false,
             preview_expanded: false,
+            preview_focus: false,
             compact_preview_height: None,
             wide_preview_height: None,
             seek_input: None,
@@ -268,7 +270,7 @@ impl Workbench {
         let mut project = Project::default();
         let id = project.title("Opening title".into(), 2 * TICKS_PER_SECOND).expect("fixture title");
         project.color([62; 3], 3 * TICKS_PER_SECOND).expect("fixture color");
-        if page == "workbench_portrait" {
+        if matches!(page, "workbench_portrait" | "workbench_portrait_expanded" | "workbench_portrait_focus") {
             project.canvas = cv_core::editor::Canvas { width: 1080, height: 1920, fps: 25 };
         }
         *self = Self::default();
@@ -293,7 +295,9 @@ impl Workbench {
         } else if page == "workbench_short_captions" {
             self.history.project.caption("Opening cue".into(), cv_core::editor::Span { start: 0, end: TICKS_PER_SECOND }).expect("fixture cue");
         }
-        self.preview_expanded = matches!(page, "workbench_preview" | "workbench_short_preview");
+        self.preview_expanded = matches!(page, "workbench_preview" | "workbench_short_preview"
+            | "workbench_portrait_expanded" | "workbench_portrait_focus");
+        self.preview_focus = page == "workbench_portrait_focus";
         self.tab = if page == "workbench_wiki" { Tab::Wiki } else { Tab::Workbench };
     }
 
@@ -338,7 +342,15 @@ impl Workbench {
         let short = ui.ctx().viewport_rect().height() < 500.0;
         if self.waveform_open() {
             self.waveform_view(ui, ctx.accent);
-        } else if self.preview_expanded && (short || !self.history.project.captions.is_empty()) {
+        } else if self.preview_focus {
+            if self.uses_portrait_workspace(ui) {
+                self.portrait_workspace(ui, frame, ctx.accent);
+            } else {
+                self.focused_preview(ui, ctx.accent, false);
+            }
+        } else if self.preview_expanded
+            && (short || (!self.history.project.captions.is_empty() && !self.uses_portrait_workspace(ui)))
+        {
             self.focused_preview(ui, ctx.accent, !short);
         } else {
             self.editing_layout(ui, frame, ctx.accent);
@@ -371,7 +383,8 @@ impl Workbench {
     fn editing_layout(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
         self.commands(ui, frame);
         let compact = ui.available_width() < COMPACT_WIDTH;
-        if compact || self.preview_expanded {
+        let expanded_portrait = self.preview_expanded && self.uses_portrait_workspace(ui);
+        if (compact || self.preview_expanded) && !expanded_portrait {
             ui.horizontal_wrapped(|ui| {
                 if ui.selectable_label(!self.dock_open, "Timeline").clicked() { self.dock_open = false; }
                 self.dock_button(ui, Dock::Media, "Media Bin");
@@ -383,6 +396,10 @@ impl Workbench {
         }
         self.output_status(ui, frame);
         ui.add_space(6.0);
+        if expanded_portrait {
+            self.portrait_workspace(ui, frame, accent);
+            return;
+        }
         let project = &self.history.project;
         let portrait = project.canvas.height > project.canvas.width;
         let text_rows = self.timeline.visible_text_rows(self.revision, &project.captions);
@@ -590,7 +607,7 @@ impl Workbench {
             open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Expand Preview"));
             if open.on_hover_text("Expand preview").clicked() { self.preview_expanded = true; }
             let duration = self.history.project.duration();
-            if ui.add_enabled(duration > 0, egui::Button::new(if self.preview.playing() { "Pause" } else { "Play" })).clicked() { self.toggle_play(ui.ctx()); }
+            self.play_button(ui, duration);
             if ui.available_width() > 205.0 {
                 self.frame_buttons(ui, duration);
             }
@@ -615,6 +632,69 @@ impl Workbench {
             if button.on_hover_text(label).clicked() {
                 self.step(delta, ui.ctx());
             }
+        }
+    }
+
+    fn uses_portrait_workspace(&self, ui: &Ui) -> bool {
+        let canvas = self.history.project.canvas;
+        canvas.height > canvas.width && ui.available_width() >= COMPACT_WIDTH
+            && ui.ctx().viewport_rect().height() >= 560.0
+    }
+
+    fn portrait_workspace(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
+        let focused = self.preview_focus;
+        let available = ui.available_size();
+        let gap = ui.spacing().item_spacing.x;
+        let height = if focused {
+            available.y
+        } else {
+            let vertical_gap = ui.spacing().item_spacing.y;
+            let project = &self.history.project;
+            let text_rows = self.timeline.visible_text_rows(self.revision, &project.captions);
+            let remaining = |tracks| available.y - vertical_gap - timeline::height_for_tracks(ui, true, text_rows, tracks);
+            // Preserve extra tracks when they fit beside a useful portrait preview.
+            (1..=4).rev().map(remaining).find(|height| *height >= 345.0)
+                .unwrap_or_else(|| remaining(1)).max(168.0)
+        };
+        let canvas = self.history.project.canvas;
+        let picture_width = (height - 20.0) * canvas.width as f32 / canvas.height as f32;
+        let width = (picture_width + 20.0).clamp(180.0, available.x - 310.0 - gap);
+        let (row, _) = ui.allocate_exact_size(egui::vec2(available.x, height), Sense::hover());
+        let stage = Rect::from_min_size(row.min, egui::vec2(width, row.height()));
+        let tools = Rect::from_min_max(stage.right_top() + egui::vec2(gap, 0.0), row.right_bottom());
+        region(ui, "portrait-monitor", stage, |ui| {
+            card(ui, |ui| {
+                let height = ui.available_height();
+                self.preview_picture(ui, accent, height);
+            });
+        });
+        region(ui, "portrait-monitor-tools", tools, |ui| {
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    self.preview_size_button(ui, false);
+                    if !focused && ui.button("Focus Preview").on_hover_text("Use the full height for the picture").clicked() {
+                        self.preview_focus = true;
+                    }
+                    self.frame_rate_menu(ui);
+                });
+                let duration = self.history.project.duration();
+                self.preview_transport(ui, duration);
+                self.preview_scrub(ui, duration);
+                if self.history.project.captions.iter().any(|cue| cue.overlay.is_none()) {
+                    self.caption_readout(ui);
+                }
+                if !focused {
+                    ui.separator();
+                    self.dock_tabs(ui);
+                    self.dock_contents(ui, frame);
+                }
+            });
+        });
+        if focused {
+            self.timeline.suspend_waveforms();
+        } else {
+            egui::ScrollArea::vertical().id_salt("expanded-portrait-timeline").auto_shrink([false, false])
+                .show(ui, |ui| self.timeline(ui, accent));
         }
     }
 
@@ -657,17 +737,25 @@ impl Workbench {
     fn dock_card(&mut self, ui: &mut Ui, frame: &eframe::Frame, show_switcher: bool) {
         card(ui, |ui| {
             if show_switcher {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.dock, Dock::Media, "Media Bin");
-                    ui.selectable_value(&mut self.dock, Dock::Inspector, "Inspector");
-                });
+                self.dock_tabs(ui);
                 ui.separator();
             }
-            match self.dock {
-                Dock::Media => self.bin(ui, frame),
-                Dock::Inspector => self.inspector(ui),
-            }
+            self.dock_contents(ui, frame);
         });
+    }
+
+    fn dock_tabs(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.dock, Dock::Media, "Media Bin");
+            ui.selectable_value(&mut self.dock, Dock::Inspector, "Inspector");
+        });
+    }
+
+    fn dock_contents(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        match self.dock {
+            Dock::Media => self.bin(ui, frame),
+            Dock::Inspector => self.inspector(ui),
+        }
     }
 
     fn compact_stage_card(&mut self, ui: &mut Ui, accent: Color32) {
@@ -697,13 +785,8 @@ impl Workbench {
                 let audio_only = !self.history.project.sounds.is_empty() && self.history.project.visual_duration() == 0;
                 ui.strong(if audio_only { "Preview · Audio only" } else { "Preview" });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let action = if self.preview_expanded { "Restore Preview" } else { "Expand Preview" };
-                    let label = if ui.available_width() < 238.0 {
-                        if self.preview_expanded { "Restore" } else { "Expand" }
-                    } else { action };
-                    let button = ui.button(label);
-                    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, action));
-                    if button.on_hover_text(action).clicked() { self.preview_expanded = !self.preview_expanded; }
+                    let short = ui.available_width() < 238.0;
+                    self.preview_size_button(ui, short);
                     self.frame_rate_menu(ui);
                     if ui.available_width() >= 68.0 {
                         let canvas = self.history.project.canvas;
@@ -719,21 +802,39 @@ impl Workbench {
             let height = (ui.available_height() - transport - scrub_height - caption_height - 5.0).max(42.0);
             self.preview_picture(ui, accent, height);
             if transcript { self.caption_readout(ui); }
-            if self.preview_expanded {
-                ui.scope(|ui| {
-                    ui.spacing_mut().slider_width = ui.available_width();
-                    let mut at = seconds(self.playhead);
-                    let bar = egui::Slider::new(&mut at, 0.0..=seconds(duration)).show_value(false);
-                    let response = ui.add_enabled(duration > 0, bar).on_hover_text("Scrub the preview");
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, duration > 0, "Preview playhead"));
-                    if response.changed() { self.seek(ticks(at), ui.ctx()); }
-                });
-            }
-            ui.horizontal_wrapped(|ui| {
-                self.play_button(ui, duration);
-                self.frame_buttons(ui, duration);
-                self.transport_time(ui, false);
-            });
+            if self.preview_expanded { self.preview_scrub(ui, duration); }
+            self.preview_transport(ui, duration);
+        });
+    }
+
+    fn preview_size_button(&mut self, ui: &mut Ui, short: bool) {
+        let (action, short_label) = if self.preview_focus { ("Exit Focus", "Exit Focus") }
+            else if self.preview_expanded { ("Restore Preview", "Restore") }
+            else { ("Expand Preview", "Expand") };
+        let button = ui.button(if short { short_label } else { action });
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, action));
+        if button.on_hover_text(action).clicked() {
+            if self.preview_focus { self.preview_focus = false; }
+            else { self.preview_expanded = !self.preview_expanded; }
+        }
+    }
+
+    fn preview_scrub(&mut self, ui: &mut Ui, duration: u64) {
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = ui.available_width();
+            let mut at = seconds(self.playhead);
+            let bar = egui::Slider::new(&mut at, 0.0..=seconds(duration)).show_value(false);
+            let response = ui.add_enabled(duration > 0, bar).on_hover_text("Scrub the preview");
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, duration > 0, "Preview playhead"));
+            if response.changed() { self.seek(ticks(at), ui.ctx()); }
+        });
+    }
+
+    fn preview_transport(&mut self, ui: &mut Ui, duration: u64) {
+        ui.horizontal_wrapped(|ui| {
+            self.play_button(ui, duration);
+            self.frame_buttons(ui, duration);
+            self.transport_time(ui, false);
         });
     }
 
@@ -754,10 +855,14 @@ impl Workbench {
     }
 
     fn play_button(&mut self, ui: &mut Ui, duration: u64) {
-        let label = if self.preview.playing() { "Pause" } else { "Play" };
-        if ui.add_enabled(duration > 0, egui::Button::new(label)).on_hover_text("Space").clicked() {
-            self.toggle_play(ui.ctx());
+        let preparing = self.preview.preparing(self.playhead);
+        let label = if preparing { "Preparing…" } else if self.preview.playing() { "Pause" } else { "Play" };
+        let response = ui.add_enabled(duration > 0, egui::Button::new(label));
+        if preparing {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Preparing playback. Cancel preparation"));
         }
+        let hint = if preparing { "Preparing playback · Click or press Space to cancel" } else { "Space" };
+        if response.on_hover_text(hint).clicked() { self.toggle_play(ui.ctx()); }
     }
 
     fn frame_rate_menu(&mut self, ui: &mut Ui) {
@@ -1888,6 +1993,33 @@ mod workbench_tests {
                 if text.galley.text() == label && compact.intersect(shape.clip_rect).contains_rect(text.visual_bounding_rect()))),
                 "{label} must remain visible with a long title on a small display");
         }
+    }
+
+    #[test]
+    fn preparing_playback_has_a_transport_status_without_covering_the_picture() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, theme::TEXT, 1.0);
+        let mut editor = Workbench::default();
+        editor.history.project.color([40; 3], 3 * TICKS_PER_SECOND).unwrap();
+        editor.toggle_play(&ctx);
+        assert!(editor.preview.preparing(0));
+        for (width, expanded) in [(350.0, false), (620.0, true)] {
+            editor.preview_expanded = expanded;
+            let stage = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 310.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(stage), ..Default::default() }, |ui| {
+                region(ui, "preparing-transport", stage, |ui| editor.stage_card(ui, Color32::LIGHT_BLUE));
+            });
+            output.textures_delta.clear();
+            let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if shape.clip_rect.contains_rect(text.visual_bounding_rect()) => Some(text.galley.text()),
+                _ => None,
+            }).collect();
+            for expected in ["Preparing…", "‹│", "│›"] { assert!(texts.contains(&expected), "{texts:?}"); }
+            assert!(!texts.iter().any(|text| text.starts_with("Loading frame") || text.starts_with("Preparing playback")));
+        }
+        editor.pause();
+        assert!(!editor.preview.preparing(0));
     }
 
     #[test]

@@ -24,6 +24,8 @@ const PAGES: &[(&str, &str)] = &[
     ("workbench", "Workbench"),
     ("workbench_preview", "Workbench"),
     ("workbench_portrait", "Video"),
+    ("workbench_portrait_expanded", "Video"),
+    ("workbench_portrait_focus", "Exit Focus"),
     ("workbench_compact_status", "Video"),
     ("workbench_wiki", "Editor Wiki"),
     ("workbench_short_timeline", "Video"),
@@ -58,9 +60,11 @@ const WORKBENCH_WIDTHS: &[f32] = &[
 
 const PORTRAIT_WIDTHS: &[f32] = &[780., 899., 900., 1048., 1180., 1250.];
 const COMPACT_STATUS_WIDTHS: &[f32] = &[500., 552., 608., 640., 670.];
+const PORTRAIT_MONITOR_WIDTHS: &[f32] = &[820., 904., 1048.];
 
 fn workbench_fit_fixture(page: &str) -> bool {
-    matches!(page, "workbench_portrait" | "workbench_compact_status")
+    matches!(page, "workbench_portrait" | "workbench_portrait_expanded"
+        | "workbench_portrait_focus" | "workbench_compact_status")
 }
 
 struct Line {
@@ -185,12 +189,11 @@ fn require_visible(
     issues.insert(format!("{issue}: {}", expected.trim_end()));
 }
 
-fn require_preview_geometry(ctx: &Context, min_width: f32, min_height: f32, issues: &mut BTreeSet<String>) {
+fn require_preview_geometry(ctx: &Context, min_width: f32, min_height: f32, divider: bool, issues: &mut BTreeSet<String>) {
     let pass = ctx.cumulative_pass_nr();
-    for (name, width, height) in [
-        ("workbench_picture", min_width, min_height),
-        ("workbench_preview_divider", 100.0, 10.0),
-    ] {
+    let picture = ("workbench_picture", min_width, min_height);
+    let divider = divider.then_some(("workbench_preview_divider", 100.0, 10.0));
+    for (name, width, height) in std::iter::once(picture).chain(divider) {
         let current = ctx.data(|data| {
             let paint_pass = data.get_temp::<u64>(egui::Id::unique(("clipvault-interaction-pass", name)))?;
             if paint_pass != pass { return None; }
@@ -253,7 +256,7 @@ fn inspect(
             for expected in ["Play", "‹│", "│›", "Time", "Music", "Voice", "Effects"] {
                 require_visible(&lines, &opaque, expected, &mut issues);
             }
-            require_preview_geometry(ctx, 85.0, 150.0, &mut issues);
+            require_preview_geometry(ctx, 85.0, 150.0, true, &mut issues);
             if rect.width() < 1100.0 || rect.height() < 720.0 {
                 let toolbar = ["Edit", "Place Shot", "View"];
                 for expected in toolbar {
@@ -268,11 +271,23 @@ fn inspect(
                 }
             }
         }
+        if page == "workbench_portrait_expanded" {
+            for expected in ["Restore Preview", "Focus Preview", "Play", "‹│", "│›", "Media Bin", "Inspector", "Time"] {
+                require_visible(&lines, &opaque, expected, &mut issues);
+            }
+            require_preview_geometry(ctx, 167.0, 300.0, false, &mut issues);
+        }
+        if page == "workbench_portrait_focus" {
+            for expected in ["Play", "‹│", "│›"] {
+                require_visible(&lines, &opaque, expected, &mut issues);
+            }
+            require_preview_geometry(ctx, 250.0, 450.0, false, &mut issues);
+        }
         if page == "workbench_compact_status" && rect.width() >= 607.0 {
             for expected in ["Dismiss", "Saved a revised highlight.cvproj", "Play", "‹│", "│›", "Edit", "Place Shot", "View", "Time"] {
                 require_visible(&lines, &opaque, expected, &mut issues);
             }
-            require_preview_geometry(ctx, 105.0, 60.0, &mut issues);
+            require_preview_geometry(ctx, 105.0, 60.0, true, &mut issues);
         }
         if page == "workbench_short_timeline" {
             // The picker shows the selected title. Its second occurrence is inside the track.
@@ -495,6 +510,7 @@ impl Sweep {
         let short_editor = page.starts_with("workbench_short");
         let widths: &[f32] = match page {
             "workbench_portrait" => PORTRAIT_WIDTHS,
+            "workbench_portrait_expanded" | "workbench_portrait_focus" => PORTRAIT_MONITOR_WIDTHS,
             "workbench_compact_status" => COMPACT_STATUS_WIDTHS,
             _ if short_editor => &[500., 528., 576., 620.],
             _ if page.starts_with("workbench") => WORKBENCH_WIDTHS,
@@ -606,6 +622,8 @@ impl Sweep {
         let width = widths[index];
         let height = if page == "workbench_portrait" {
             if self.step < widths.len() { 680.0 } else { 760.0 }
+        } else if matches!(page, "workbench_portrait_expanded" | "workbench_portrait_focus") {
+            if self.step < widths.len() { 608.0 } else { 690.0 }
         } else if page == "workbench_compact_status" {
             if self.step < widths.len() { 520.0 } else { 560.0 }
         } else if short_editor {

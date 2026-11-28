@@ -171,6 +171,11 @@ pub(super) struct Preview {
 impl Preview {
     pub(super) fn playing(&self) -> bool { self.playing }
 
+    pub(super) fn preparing(&self, at: u64) -> bool {
+        self.playing && self.error.is_none()
+            && (self.serial.is_none() || self.proxy.as_ref().is_none_or(|proxy| at >= proxy.span.end))
+    }
+
     pub(super) fn playing_frame_time(&self, revision: u64) -> Option<u64> {
         self.displayed.filter(|&(frame_revision, _)| self.playing && frame_revision == revision)
             .map(|(_, at)| at)
@@ -445,7 +450,9 @@ impl Preview {
 
     pub(super) fn picture(&self, ui: &Ui, rect: Rect, project: &Project, accent: Color32, revision: u64, at: u64) {
         let painter = ui.painter_at(rect);
-        painter.rect(rect, 5.0, theme::SIDEBAR, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+        let preparing = self.preparing(at);
+        let border = if preparing { accent } else { theme::BORDER };
+        painter.rect(rect, 5.0, theme::SIDEBAR, Stroke::new(1.0, border), StrokeKind::Inside);
         let source = Vec2::new(project.canvas.width.max(1) as f32, project.canvas.height.max(1) as f32);
         let scale = (rect.width() / source.x).min(rect.height() / source.y);
         let picture = Rect::from_center_size(rect.center(), source * scale);
@@ -459,10 +466,8 @@ impl Preview {
         }
         let message = if let Some(error) = &self.error {
             Some((error.clone(), theme::DANGER))
-        } else if let Some(task) = self.task.as_ref().filter(|task| {
-            self.playing && !task.cancelled && self.proxy.as_ref().is_none_or(|proxy| at >= proxy.span.end)
-        }) {
-            Some((format!("Preparing playback… {:.0}%", task.worker.control.progress() * 100.0), accent))
+        } else if preparing {
+            None
         } else if project.duration() == 0 {
             Some(("Add media or a title".into(), theme::TEXT_DIM))
         } else if let Some((frame_revision, shown_at)) = self.displayed {
