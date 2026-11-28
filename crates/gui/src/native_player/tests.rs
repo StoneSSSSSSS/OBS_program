@@ -782,3 +782,50 @@ fn new_load_invalidates_the_previous_segment_before_the_worker_opens_it() {
 
 #[path = "backfill_bench.rs"]
 mod backfill_bench;
+
+#[test]
+fn exact_seek_preserves_the_picture_until_the_next_keyframe_starts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("short-frame-before-keyframe.mp4");
+    let fixture = Fixture::make()?;
+    assert!(fixture.video[GOP].idr);
+    let track = &fixture.tracks[0];
+    let mut file = FlatWriter::new(&path, std::slice::from_ref(track), 0)?;
+    for (i, frame) in fixture.video.iter().take(2 * GOP).enumerate() {
+        let duration = track.default_duration - u32::from(i == GOP - 1);
+        file.add(0, &SampleRef { data: &frame.data, duration, sync: frame.idr, cts: 0 })?;
+    }
+    file.finish(&path, None)?;
+
+    let mut media = Media::open(path, false, &PreviewMix::default())?;
+    let scale = f64::from(track.timescale);
+    let boundary = (GOP as f64 * f64::from(track.default_duration) - 1.0) / scale;
+    let just_before = boundary - 0.25 / scale;
+    let mut failures = Vec::new();
+    for (at, expected) in [
+        (0.0, 0),
+        (just_before, GOP - 1),
+        (boundary - 0.25 / VIDEO_CLOCK, GOP - 1),
+        (boundary, GOP),
+        (boundary + 0.25 / scale, GOP),
+        (media.duration, 2 * GOP - 1),
+    ] {
+        let position = media.seek(at, true)?;
+        let decoded = (0..32).find_map(|_| media.picture(position).transpose()).transpose()?.context("No picture")?;
+        let frame = VideoFrame {
+            serial: 0, at_seconds: at, width: decoded.width as usize, height: decoded.height as usize,
+            rgba: rgba_from_nv12(&decoded),
+        };
+        let actual = displayed_frame(&frame);
+        if actual != expected {
+            failures.push(format!("{at:.9}s showed frame {actual}, expected {expected}"));
+        }
+    }
+    let position = media.seek(just_before, true)?;
+    let stepped = media.step(position, true)?;
+    if stepped != boundary {
+        failures.push(format!("Stepping just before {boundary:.9}s landed at {stepped:.9}s"));
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
+    Ok(())
+}

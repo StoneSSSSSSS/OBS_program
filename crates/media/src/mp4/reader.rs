@@ -42,9 +42,26 @@ pub struct TrackInfo {
 }
 
 impl TrackInfo {
+    /// Media ticks skipped by the edit list (keyframe pre-roll).
+    pub fn edit_start_ticks(&self) -> i64 {
+        self.edit.map_or(0, |(start, _)| start.max(0))
+    }
+
     /// Seconds of media skipped by the edit list (keyframe pre-roll).
     pub fn edit_start_s(&self) -> f64 {
-        self.edit.map(|(m, _)| m.max(0) as f64 / self.timescale.max(1) as f64).unwrap_or(0.0)
+        self.edit_start_ticks() as f64 / f64::from(self.timescale.max(1))
+    }
+
+    /// Floor seconds to the presentation timebase, correcting for floating-point
+    /// error when a frame's exact time lands just below its integer tick.
+    pub fn presentation_tick(&self, seconds: f64) -> i64 {
+        let tick = seconds * f64::from(self.timescale);
+        let nearest = tick.round();
+        if (tick - nearest).abs() <= (tick.abs() * f64::EPSILON).min(0.25) {
+            nearest as i64
+        } else {
+            tick.floor() as i64
+        }
     }
 }
 

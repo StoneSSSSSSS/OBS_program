@@ -99,11 +99,15 @@ pub fn avcc_to_annexb(sample: &[u8], len_size: usize, params: Option<(&[Vec<u8>]
             break;
         }
         let nal = &sample[p..p + len];
-        if nal_type(nal) == NAL_SPS {
-            has_sps = true;
+        p += len;
+        // The MP4 sample already delimits the access unit. An AUD after
+        // injected SPS/PPS can skew the Media Foundation output timestamp.
+        match nal_type(nal) {
+            NAL_AUD => continue,
+            NAL_SPS => has_sps = true,
+            _ => {}
         }
         nals.push(nal);
-        p += len;
     }
     if let (Some((sps, pps)), false) = (params, has_sps) {
         if nals.iter().any(|n| nal_type(n) == NAL_IDR) {
@@ -428,6 +432,15 @@ mod tests {
         let p = [0, 0, 0, 2, 0x41, 1];
         let out = avcc_to_annexb(&p, 4, Some((&sps, &pps)));
         assert_eq!(split_annexb(&out), vec![&[0x41, 1][..]]);
+    }
+
+    #[test]
+    fn access_unit_delimiters_are_unneeded_for_a_single_decoder_sample() {
+        let sample = [0, 0, 0, 2, 9, 0xF0, 0, 0, 0, 2, 0x65, 1];
+        let sps = vec![vec![0x67, 9]];
+        let pps = vec![vec![0x68, 8]];
+        let out = avcc_to_annexb(&sample, 4, Some((&sps, &pps)));
+        assert_eq!(split_annexb(&out), vec![&[0x67, 9][..], &[0x68, 8], &[0x65, 1]]);
     }
 
     #[test]

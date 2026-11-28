@@ -416,13 +416,12 @@ impl Media {
     }
 
     fn step(&mut self, position: f64, forward: bool) -> Result<f64> {
-        let scale = f64::from(self.reader.tracks[self.video].timescale);
         let at = if let Some(shown) = self.shown_frame {
             shown
         } else {
             // A seek and a frame shortcut can arrive in the same input batch.
             // Resolve the image under the seek cursor before advancing from it.
-            let ticks = (position * scale).round() as i64;
+            let ticks = self.reader.tracks[self.video].presentation_tick(position);
             self.load_frame_window(ticks)?;
             let after = self.frame_starts.partition_point(|&t| t <= ticks);
             after.checked_sub(1).and_then(|i| self.frame_starts.get(i).copied()).unwrap_or(self.first_frame)
@@ -442,7 +441,7 @@ impl Media {
     fn seek(&mut self, t: f64, exact: bool) -> Result<f64> {
         let target = if t.is_finite() { t.clamp(0.0, self.duration) } else { 0.0 };
         let track = &self.reader.tracks[self.video];
-        let ticks = ((target + track.edit_start_s()) * track.timescale as f64).round() as u64;
+        let ticks = track.presentation_tick(target).saturating_add(track.edit_start_ticks()) as u64;
         let key = self.reader.sync_at_or_before(self.video, ticks)?;
         self.next_dts = key.map_or(0, |s| s.dts);
         let position = match (exact, key) {
@@ -484,9 +483,11 @@ impl Media {
 
     fn picture(&mut self, position: f64) -> Result<Option<DecodedFrame>> {
         let track = &self.reader.tracks[self.video];
-        let timescale = track.timescale as f64;
-        let edit = track.edit_start_s();
-        let target = (position.min((self.duration - 0.00001).max(0.0)) * VIDEO_CLOCK).round() as i64;
+        let timescale = f64::from(track.timescale);
+        let edit = track.edit_start_ticks();
+        let position = position.min((self.duration - 0.00001).max(0.0));
+        let to_hns = |ticks: i64| (ticks as f64 / timescale * VIDEO_CLOCK).round() as i64;
+        let target = to_hns(track.presentation_tick(position));
         let mut frame = None;
         // Decode a bounded batch so rapid scrubbing can supersede an expensive seek.
         for _ in 0..12 {
@@ -514,7 +515,7 @@ impl Media {
                 break;
             };
             self.next_dts = sample.end().max(sample.dts.saturating_add(1));
-            let pts = ((sample.pts() as f64 / timescale - edit) * VIDEO_CLOCK).round() as i64;
+            let pts = to_hns(sample.pts().saturating_sub(edit));
             self.pictures.extend(self.decoder.decode(&self.reader.read(&sample)?, pts)?);
             // For native live files, the decoder sees a continuous stream with no B-frames.
             // A sample ahead of playback may already be decoded and waiting in pictures.
