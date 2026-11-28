@@ -159,6 +159,11 @@ impl Workbench {
                             ui.label("End (exclusive)");
                             exact_seconds(ui, &mut state.end);
                         });
+                        if let Some(style) = state.overlay {
+                            let range = Span { start: ticks(state.start), end: ticks(state.end) };
+                            self.title_monitor.show(ui, project, self.revision, &state.text,
+                                super::title_monitor::Placement::Over { id: state.selected, style, range });
+                        }
                         if state.end <= state.start { ui.label("Set the end after the start."); }
                         if !state.message.is_empty() { ui.add(egui::Label::new(&state.message).wrap()); }
                     });

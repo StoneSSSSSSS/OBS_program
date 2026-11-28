@@ -4,6 +4,7 @@ mod captions;
 mod inspector;
 mod preview;
 mod timeline;
+mod title_monitor;
 
 use super::{editor_layout::region, workbench_wiki::{self, Wiki}};
 use crate::{app::Ctx, qa_driver, theme};
@@ -75,6 +76,51 @@ struct Generator {
     duration: f64,
 }
 
+impl Generator {
+    fn fields(&mut self, ui: &mut Ui, playhead: u64) {
+        match self.kind {
+            Generated::Title => {
+                ui.heading("Add Title");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(self.overlay.is_none(), "Title card").clicked() { self.overlay = None; }
+                    if ui.selectable_label(self.overlay.is_some(), "Over footage").clicked() {
+                        self.overlay.get_or_insert_with(Default::default);
+                    }
+                });
+                ui.add(egui::TextEdit::multiline(&mut self.text).desired_width(f32::INFINITY).desired_rows(2).hint_text("Title text"));
+            }
+            Generated::Color => {
+                ui.heading("Add Color");
+                ui.color_edit_button_srgb(&mut self.rgb);
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label("Duration");
+            ui.add(egui::DragValue::new(&mut self.duration).range(0.04..=600.0).speed(0.1).suffix(" s"));
+        });
+        if let Some(style) = &mut self.overlay {
+            ui.label(format!("Starts at playhead {}", precise_clock(playhead)));
+            captions::overlay_style(ui, style);
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Placement");
+                ui.selectable_value(&mut self.at_start, true, "Beginning");
+                ui.selectable_value(&mut self.at_start, false, "End");
+            });
+        }
+    }
+
+    fn preview_placement(&self, playhead: u64) -> title_monitor::Placement {
+        match self.overlay {
+            None => title_monitor::Placement::Card,
+            Some(style) => title_monitor::Placement::Over {
+                id: None, style,
+                range: cv_core::editor::Span { start: playhead, end: playhead.saturating_add(ticks(self.duration)) },
+            },
+        }
+    }
+}
+
 enum Notice {
     Info(String),
     Error(String),
@@ -114,6 +160,7 @@ pub struct Workbench {
     replace: Option<Replace>,
     close_confirmed: bool,
     generator: Option<Generator>,
+    title_monitor: title_monitor::TitleMonitor,
     notice: Option<Notice>,
     revision: u64,
 }
@@ -151,6 +198,7 @@ impl Default for Workbench {
             replace: None,
             close_confirmed: false,
             generator: None,
+            title_monitor: Default::default(),
             notice: None,
             revision: 0,
         }
@@ -165,6 +213,7 @@ impl Workbench {
     pub fn leave(&mut self) {
         self.pause();
         self.timeline.suspend_waveforms();
+        self.title_monitor.clear();
     }
 
     pub(crate) fn qa_view(&mut self, page: &str) {
@@ -244,6 +293,7 @@ impl Workbench {
         self.replace_prompt(ui.ctx(), frame);
         self.generator_prompt(ui.ctx());
         self.caption_window(ui.ctx(), frame);
+        if self.generator.is_none() && !self.captions.open { self.title_monitor.clear(); }
     }
 
     fn focused_preview(&mut self, ui: &mut Ui, accent: Color32, caption_timeline: bool) {
@@ -1176,39 +1226,27 @@ impl Workbench {
         let mut accept = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("editor-generator")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 40.0).clamp(150.0, 355.0));
+            let title = matches!(draft.kind, Generated::Title);
+            let wide = title && ctx.content_rect().width() >= 740.0;
+            let limit = if wide { 730.0 } else { 355.0 };
+            ui.set_width((ctx.content_rect().width() - 40.0).clamp(150.0, limit));
+            let before = ui.next_widget_position().y;
+            if title && !wide {
+                self.title_monitor.show(ui, &self.history.project, self.revision,
+                    &draft.text, draft.preview_placement(self.playhead));
+            }
+            let monitor_height = ui.next_widget_position().y - before;
             egui::ScrollArea::vertical().id_salt("editor-generator-fields")
-                .max_height((ctx.content_rect().height() - 90.0).max(75.0))
+                .max_height((ctx.content_rect().height() - 90.0 - monitor_height).max(32.0))
                 .auto_shrink([false, true]).show(ui, |ui| {
-                    match draft.kind {
-                        Generated::Title => {
-                            ui.heading("Add Title");
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.selectable_label(draft.overlay.is_none(), "Title card").clicked() { draft.overlay = None; }
-                                if ui.selectable_label(draft.overlay.is_some(), "Over footage").clicked() {
-                                    draft.overlay.get_or_insert_with(Default::default);
-                                }
-                            });
-                            ui.add(egui::TextEdit::multiline(&mut draft.text).desired_width(f32::INFINITY).desired_rows(2).hint_text("Title text"));
-                        }
-                        Generated::Color => {
-                            ui.heading("Add Color");
-                            ui.color_edit_button_srgb(&mut draft.rgb);
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Duration");
-                        ui.add(egui::DragValue::new(&mut draft.duration).range(0.04..=600.0).speed(0.1).suffix(" s"));
-                    });
-                    if let Some(style) = &mut draft.overlay {
-                        ui.label(format!("Starts at playhead {}", precise_clock(self.playhead)));
-                        captions::overlay_style(ui, style);
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label("Placement");
-                            ui.selectable_value(&mut draft.at_start, true, "Beginning");
-                            ui.selectable_value(&mut draft.at_start, false, "End");
+                    if wide {
+                        ui.columns(2, |columns| {
+                            draft.fields(&mut columns[0], self.playhead);
+                            self.title_monitor.show(&mut columns[1], &self.history.project, self.revision,
+                                &draft.text, draft.preview_placement(self.playhead));
                         });
+                    } else {
+                        draft.fields(ui, self.playhead);
                     }
                 });
             ui.horizontal(|ui| {

@@ -8,7 +8,7 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | --- | ---: | --- |
 | Single-frame correction | 100/100 | All 99 retained source numbers and timestamps matched. |
 | Media handoff and relink | 97/100 | Both packaged cameras reopened using relative links. The 175-frame master and all hashes passed. The reviewer requested a relink receipt and guidance for redirecting a source that was still online. |
-| Client revision | 98/100 | All 353 rendered pictures and camera audio matched. Seconds and frames were easy to confuse. The search for an exact frame opened the removal guide. |
+| Client revision | 97/100 | A first-time editor verified 343 pictures, the 1.20-second opening copy and 2.00-second original at the end. The reviewer wanted direct placement, a way to preview the selected shot and the full name of short shots. |
 | Location sound | 99/100 | Three cue starts matched within a sample, the middle cue measured 50.03%, and the closing two seconds were digital silence. The selected file moved below the Media Bin controls. |
 | Portrait montage | 96/100 | All 222 frames of a 9.25-second portrait trailer matched. Focus controls needed a taller Inspector, and the Wiki search for an exact still duration ranked another guide first. |
 | Long assembly | 97/100 | A 6,395-frame master preserved all other shots and closing audio. The compact thumbnail lacked an expansion label, and the Wiki missed “broadcast master”. |
@@ -17,7 +17,9 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | Sports highlight | 97/100 | Two 110-frame exports matched on decoded video, audio, timing and color. The reviewer wanted an explanation of source counters, project frame numbering and output color. |
 | Edge cases | 100/100 | Stacked notices, Unicode paths, rejected edits, source preservation and retry passed in the focused round. |
 
-The first square-teaser ideas review scored 84/100 on its own usability scale. A second operator scored 90/100 and verified an 8.5-second square MP4 with a picture cut on the 4-second music accent. They requested audio waveforms, simpler title overlays and visible fade controls.
+The first square-teaser ideas review scored 84/100 on its own usability scale. A second operator scored 90/100 and verified an 8.5-second square MP4 with a picture cut on the 4-second music accent. They requested audio waveforms, simpler title overlays and visible fade controls. A third first-time operator scored 84/100. Their 270-frame arts announcement cut on the accent at 4.500 seconds, with a 1.50-second fade. They wanted to enlarge the waveform and see title wrapping before committing the edit.
+
+The preceding client revision scored 98/100. Both camera shots and all 353 rendered pictures matched. That operator requested clearer units and a better search result for “exact frame”.
 
 ## First deliveries
 
