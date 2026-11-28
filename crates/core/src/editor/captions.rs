@@ -79,6 +79,25 @@ fn parse_srt(text: &str) -> Result<Vec<CaptionRun>> {
 }
 
 impl Project {
+    /// Combined text at this instant and the interval over which it stays the same.
+    pub fn caption_run_at(&self, at: u64) -> CaptionRun {
+        let mut range = Span { start: 0, end: u64::MAX };
+        let mut text = String::new();
+        for cue in &self.captions {
+            if at < cue.range.start {
+                range.end = range.end.min(cue.range.start);
+            } else if at >= cue.range.end {
+                range.start = range.start.max(cue.range.end);
+            } else {
+                range.start = range.start.max(cue.range.start);
+                range.end = range.end.min(cue.range.end);
+                if !text.is_empty() { text.push('\n'); }
+                text.push_str(&cue.text);
+            }
+        }
+        CaptionRun { range, text }
+    }
+
     pub fn caption(&mut self, text: String, range: Span) -> Result<Id> {
         ensure!(!text.trim().is_empty(), "Enter the caption text.");
         range.check(i64::MAX as u64)?;
@@ -157,6 +176,12 @@ mod tests {
         assert_eq!(p.import_srt(&input)?, 2);
         assert_eq!(p.duration(), 4 * S);
         assert_eq!(p.caption_runs().iter().map(|r| &*r.text).collect::<Vec<_>>(), ["First", "First\n二", "二"]);
+        for (at, start, end, text) in [
+            (0, 0, S, ""), (S, S, 2 * S, "First"), (2 * S, 2 * S, 3 * S, "First\n二"),
+            (3 * S, 3 * S, 4 * S, "二"), (4 * S, 4 * S, u64::MAX, ""),
+        ] {
+            assert_eq!(p.caption_run_at(at), CaptionRun { range: Span { start, end }, text: text.into() });
+        }
         let window = p.slice(Span { start: 2 * S, end: 3 * S })?;
         assert_eq!(window.duration(), S);
         assert_eq!(window.caption_runs(), [CaptionRun { range: Span { start: 0, end: S }, text: "First\n二".into() }]);

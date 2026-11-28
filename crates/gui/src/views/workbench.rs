@@ -469,7 +469,11 @@ impl Workbench {
     fn upper(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
         let width = ui.available_width();
         if self.preview_expanded {
-            let height = (ui.clip_rect().height() * 0.80).clamp(220.0, 565.0);
+            let viewport = ui.clip_rect().height();
+            let mut height = (viewport * 0.80).clamp(220.0, 565.0);
+            if !self.dock_open && !self.history.project.captions.is_empty() {
+                height = height.min((viewport - 198.0).max(210.0));
+            }
             let (stage, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
             region(ui, "editor-stage", stage, |ui| self.stage_card(ui, accent));
             if self.dock_open {
@@ -484,6 +488,7 @@ impl Workbench {
         let maximum = (viewport - 135.0).clamp(222.0, 900.0);
         let canvas = self.history.project.canvas;
         let default = if canvas.height > canvas.width { (viewport * 0.66).clamp(260.0, 625.0) }
+            else if !self.history.project.captions.is_empty() { (viewport * 0.53).clamp(248.0, 398.0) }
             else { (viewport * 0.43).clamp(222.0, 328.0) };
         let height = self.wide_preview_height.unwrap_or(default).clamp(222.0, maximum);
         let (row, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
@@ -566,11 +571,20 @@ impl Workbench {
             let transport = if ui.available_width() < 340.0 { 57.0 } else { 33.0 };
             // Leave the full transport buttons and card margin inside the focused monitor.
             let scrub_height = if self.preview_expanded { 39.0 } else { 0.0 };
-            let height = (ui.available_height() - transport - scrub_height - 5.0).max(42.0);
+            let transcript = !self.history.project.captions.is_empty() && ui.available_height() >= 154.0;
+            let caption_height = if transcript { ui.spacing().interact_size.y + ui.spacing().item_spacing.y } else { 0.0 };
+            let height = (ui.available_height() - transport - scrub_height - caption_height - 5.0).max(42.0);
             let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, duration > 0, "Toggle preview playback"));
             self.preview.picture(ui, rect, &self.history.project, accent, self.revision, self.playhead);
             if response.clicked() { self.toggle_play(ui.ctx()); }
+            if transcript {
+                let project = &self.history.project;
+                let fps = project.canvas.fps;
+                let at = self.preview.playing_frame_time(self.revision).unwrap_or(self.playhead);
+                let visible = preview_frame(at, duration, fps).map_or(0, |frame| frame_tick(frame, fps));
+                self.captions.readout(ui, project, self.revision, visible);
+            }
             if self.preview_expanded {
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = ui.available_width();
@@ -1518,6 +1532,29 @@ mod workbench_tests {
                     ), "Frame feedback clipped at {width} points and {scale} scale");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn caption_readout_shows_both_languages_at_the_held_last_frame() {
+        use cv_core::editor::Span;
+        let ctx = egui::Context::default();
+        let mut editor = Workbench::default();
+        editor.history.project.canvas.fps = 30;
+        let end = 3 * TICKS_PER_SECOND;
+        editor.history.project.color([42; 3], end).unwrap();
+        editor.history.project.caption("Café\nDeuxième ligne".into(), Span { start: TICKS_PER_SECOND, end }).unwrap();
+        let stage = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(585.0, 310.0));
+        for at in [0, TICKS_PER_SECOND, end] {
+            editor.playhead = at;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(stage), ..Default::default() }, |ui| {
+                region(ui, "caption-readout-test", stage, |ui| editor.stage_card(ui, Color32::LIGHT_BLUE));
+            });
+            output.textures_delta.clear();
+            let expected = if at == 0 { "—" } else { "Café  ·  Deuxième ligne" };
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                if t.galley.text() == expected && !t.galley.elided
+                    && shape.clip_rect.contains_rect(t.visual_bounding_rect()))), "missing readout at {at}");
         }
     }
 

@@ -10,6 +10,40 @@ const LEFT: u64 = 17_600_000;
 const RIGHT: u64 = 18_000_000;
 const AFTER: u64 = 18_400_000;
 
+#[test]
+fn captioned_color_cards_scrub_directly_across_picture_and_text_boundaries() -> Result<()> {
+    let mut project = Project::default();
+    project.canvas = cv_core::editor::Canvas { width: WIDTH, height: HEIGHT, fps: 25 };
+    let first = [91, 137, 163];
+    let second = [149, 104, 80];
+    project.color(first, TICKS_PER_SECOND)?;
+    project.color(second, TICKS_PER_SECOND)?;
+    let frame = TICKS_PER_SECOND / 25;
+    project.caption("Café\nSecond line".into(), Span { start: 24 * frame, end: 26 * frame })?;
+    let mut direct = Vec::new();
+    let mut composed = Vec::new();
+    for (index, expected, caption) in [(23, first, false), (24, first, true), (25, second, true), (26, second, false)] {
+        let at = index * frame;
+        assert!(picture(&project, at, WIDTH, HEIGHT)?.is_some(), "matte must use direct preview");
+        let started = Instant::now();
+        let image = thumbnail(&project, at, WIDTH, HEIGHT)?;
+        direct.push(started.elapsed().as_secs_f64() * 1000.0);
+        let started = Instant::now();
+        let reference = thumbnail_winrt(&project, at, WIDTH, HEIGHT)?;
+        composed.push(started.elapsed().as_secs_f64() * 1000.0);
+        let matte = [expected[0], expected[1], expected[2], 255];
+        assert_eq!(image.get_pixel(0, 0).0, matte);
+        for (a, b) in reference.get_pixel(10, 10).0.into_iter().zip(matte) {
+            assert!(a.abs_diff(b) <= 5, "reference matte at {index}: {a} vs {b}");
+        }
+        let has_text = |frame: &RgbaImage| frame.pixels().filter(|p| p.0[..3].iter().all(|&v| v > 200)).count() > 15;
+        assert_eq!(has_text(&image), caption, "direct frame {index}");
+        assert_eq!(has_text(&reference), caption, "composed frame {index}");
+    }
+    eprintln!("Cold 640×360 seeks in ms: direct {direct:?}, Windows composition {composed:?}");
+    Ok(())
+}
+
 fn fixture() -> Result<(Project, PathBuf)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../.clipvault-local/qa/editor-reviews/sports-delivery-two-339d4bfe");

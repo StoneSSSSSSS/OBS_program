@@ -40,11 +40,8 @@ fn panel(project: &Project, text: &str) -> Result<(image::RgbaImage, u32, u32)> 
 }
 
 pub(super) fn draw_at(frame: &mut image::RgbaImage, project: &Project, at: u64) -> Result<()> {
-    let active: Vec<_> = project.captions.iter()
-        .filter(|cue| cue.range.start <= at && at < cue.range.end)
-        .collect();
-    if active.is_empty() { return Ok(()); }
-    let text = active.iter().map(|cue| cue.text.as_str()).collect::<Vec<_>>().join("\n");
+    let text = project.caption_run_at(at).text;
+    if text.is_empty() { return Ok(()); }
     let (original, left, top) = panel(project, &text)?;
     let (w, h) = frame.dimensions();
     let sx = |n: u32| (u64::from(n) * u64::from(w) / u64::from(project.canvas.width)) as u32;

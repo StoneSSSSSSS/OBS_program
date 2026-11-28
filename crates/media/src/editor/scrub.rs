@@ -26,6 +26,9 @@ pub(super) fn picture(project: &Project, at: u64, width: u32, height: u32) -> Re
         if !shot.visual_transform.is_identity() {
             return Ok(None);
         }
+        if let Source::Color([r, g, b]) = shot.source {
+            return Ok(Some(RgbaImage::from_pixel(width, height, Rgba([r, g, b, 255]))));
+        }
         let Source::Asset(id) = shot.source else { return Ok(None); };
         let Some(asset) = project.asset(id).filter(|asset| asset.info.kind == AssetKind::Video) else {
             return Ok(None);

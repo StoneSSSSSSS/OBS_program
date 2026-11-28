@@ -1,6 +1,6 @@
 use super::{precise_clock, seconds, ticks, Workbench};
 use crate::qa_driver;
-use cv_core::editor::{Caption, CaptionPosition, Id, Span};
+use cv_core::editor::{Caption, CaptionPosition, CaptionRun, Id, Project, Span};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -8,6 +8,7 @@ use std::path::PathBuf;
 pub(super) struct Captions {
     pub(super) open: bool,
     was_open: bool,
+    readout: Option<(u64, CaptionRun, String)>,
     selected: Option<Id>,
     text: String,
     start: f64,
@@ -16,6 +17,23 @@ pub(super) struct Captions {
 }
 
 impl Captions {
+    pub(super) fn readout(&mut self, ui: &mut egui::Ui, project: &Project, revision: u64, at: u64) {
+        if !self.readout.as_ref().is_some_and(|(rev, run, _)|
+            *rev == revision && run.range.start <= at && at < run.range.end)
+        {
+            let run = project.caption_run_at(at);
+            let line = run.text.lines().collect::<Vec<_>>().join("  ·  ");
+            self.readout = Some((revision, run, line));
+        }
+        if let Some((_, run, line)) = &self.readout {
+            ui.horizontal(|ui| {
+                ui.label(crate::theme::small("Caption"));
+                let display = if line.is_empty() { "—" } else { line.as_str() };
+                ui.add(egui::Label::new(display).truncate()).on_hover_text(&run.text);
+            });
+        }
+    }
+
     pub(super) fn open_cue(&mut self, cue: &Caption) {
         self.select(cue);
         self.open = true;
