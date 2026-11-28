@@ -39,6 +39,7 @@ pub struct TrackInfo {
     movie_duration: u64,
     editor_scrub_layout: bool,
     pub(crate) stable_avc_config: bool,
+    picture_timing: PictureTiming,
     /// Media duration in ticks from the header (0 for fragmented files).
     pub header_duration: u64,
 }
@@ -121,10 +122,39 @@ fn track_edits(edit_list: &[u8], movie_scale: u32, track_scale: u32) -> Result<(
     Ok((first, total.filter(|duration| *duration > 0)))
 }
 
-fn picture_sample_end(samples: &[Sample]) -> u64 {
-    samples.iter().filter(|sample| sample.size > 0 && sample.duration > 0)
-        .filter_map(|sample| sample.dts.checked_add_signed(i64::from(sample.cts) + i64::from(sample.duration)))
-        .max().unwrap_or(0)
+/// The already-visible picture at a fractional in-point, unless another picture starts there.
+pub(crate) fn picture_overlapping_start(samples: &[Sample], start: u64) -> Option<Sample> {
+    let tick = i128::from(start);
+    let mut covering: Option<Sample> = None;
+    for sample in samples.iter().filter(|s| s.size > 0 && s.duration > 0) {
+        let pts = i128::from(sample.pts());
+        if pts == tick { return None; }
+        if pts < tick && pts + i128::from(sample.duration) > tick
+            && covering.is_none_or(|other| sample.pts() > other.pts())
+        {
+            covering = Some(*sample);
+        }
+    }
+    covering
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct PictureTiming {
+    min_offset: i32,
+    max_offset: i32,
+    end: u64,
+}
+
+impl PictureTiming {
+    fn include(&mut self, samples: &[Sample]) {
+        for sample in samples.iter().filter(|s| s.size > 0 && s.duration > 0) {
+            self.min_offset = self.min_offset.min(sample.cts);
+            self.max_offset = self.max_offset.max(sample.cts);
+            if let Some(end) = sample.dts.checked_add_signed(i64::from(sample.cts) + i64::from(sample.duration)) {
+                self.end = self.end.max(end);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -139,7 +169,6 @@ struct FragRef {
     start: u64,
     end: u64,
     frag: u32,
-    picture_end: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -537,6 +566,8 @@ impl Mp4Reader {
             .map(|list| track_edits(list, self.movie_timescale, timescale))
             .transpose()?.unwrap_or_default();
         let samples = parse_sample_tables(stbl, kind == TrackKind::Video).unwrap_or_default();
+        let mut picture_timing = PictureTiming::default();
+        if kind == TrackKind::Video { picture_timing.include(&samples); }
         Ok((
             TrackInfo {
                 id,
@@ -553,6 +584,7 @@ impl Mp4Reader {
                 movie_duration,
                 editor_scrub_layout,
                 stable_avc_config,
+                picture_timing,
             },
             samples,
         ))
@@ -567,8 +599,9 @@ impl Mp4Reader {
         for (track_id, samples) in &parsed {
             let Some(ti) = self.tracks.iter().position(|t| t.id == *track_id) else { continue };
             let (Some(first), Some(last)) = (samples.first(), samples.last()) else { continue };
-            let picture_end = if self.tracks[ti].kind == TrackKind::Video { picture_sample_end(samples) } else { 0 };
-            self.track_frags[ti].push(FragRef { start: first.dts, end: last.end(), frag: idx, picture_end });
+            let track = &mut self.tracks[ti];
+            if track.kind == TrackKind::Video { track.picture_timing.include(samples); }
+            self.track_frags[ti].push(FragRef { start: first.dts, end: last.end(), frag: idx });
             any = true;
         }
         if any {
@@ -715,8 +748,8 @@ impl Mp4Reader {
     /// Presentation extent of an unambiguous picture track, with its own timebase.
     /// Container-wide duration may include a longer audio track.
     pub(crate) fn picture_duration(&self) -> Option<(u64, u32)> {
-        let mut pictures = self.tracks.iter().enumerate().filter(|(_, track)| track.kind == TrackKind::Video);
-        let (index, track) = pictures.next()?;
+        let mut pictures = self.tracks.iter().filter(|track| track.kind == TrackKind::Video);
+        let track = pictures.next()?;
         if pictures.next().is_some() {
             return None;
         }
@@ -728,9 +761,7 @@ impl Mp4Reader {
             // media source resolve the available range and any gaps.
             return None;
         }
-        let samples = picture_sample_end(&self.flat[index]);
-        let fragments = self.track_frags[index].iter().map(|frag| frag.picture_end).max().unwrap_or(0);
-        let duration = samples.max(fragments);
+        let duration = track.picture_timing.end;
         (duration > 0).then_some((duration, track.timescale))
     }
 
@@ -774,16 +805,21 @@ impl Mp4Reader {
     pub fn duration_secs(&self) -> f64 {
         (0..self.tracks.len())
             .filter(|i| self.tracks[*i].kind != TrackKind::Other)
-            .map(|i| {
-                let t = &self.tracks[i];
-                let end = self.end_secs(i);
-                match t.edit {
-                    Some((m, d)) if d > 0 => (d as f64 / t.timescale as f64).min(end - m.max(0) as f64 / t.timescale as f64),
-                    Some((m, _)) => end - m.max(0) as f64 / t.timescale as f64,
-                    None => end,
-                }
-            })
+            .map(|i| self.track_duration_secs(i))
             .fold(0.0, f64::max)
+    }
+
+    /// Playable duration of one track, bounded by both its pictures or packets and its edit list.
+    pub(crate) fn track_duration_secs(&self, index: usize) -> f64 {
+        let track = &self.tracks[index];
+        let end = if track.kind == TrackKind::Video {
+            track.picture_timing.end
+        } else {
+            self.end_ticks(index)
+        };
+        let available = end.saturating_sub(track.edit_start_ticks() as u64);
+        let duration = track.edit.filter(|(_, length)| *length > 0).map_or(available, |(_, length)| length.min(available));
+        duration as f64 / f64::from(track.timescale)
     }
 
     /// Visible frame starts in presentation order, in track ticks relative to the edit.
@@ -869,6 +905,26 @@ impl Mp4Reader {
             }
         }
         Ok(None)
+    }
+
+    /// Copy a presentation interval in decode order, including the references needed by its pictures.
+    pub(crate) fn cut_pictures(&self, index: usize, start: u64, end: u64) -> Result<Vec<Sample>> {
+        let timing = self.tracks[index].picture_timing;
+        let (earliest_offset, latest_offset) = (timing.min_offset, timing.max_offset);
+        let (first_decode, last_decode) = if (earliest_offset, latest_offset) == (0, 0) {
+            (start, end)
+        } else {
+            let candidates = self.samples(index, start.saturating_add_signed(-i64::from(latest_offset)),
+                end.saturating_add_signed(-i64::from(earliest_offset)))?;
+            let mut visible = candidates.iter().filter(|s| {
+                let pts = i128::from(s.pts());
+                pts < i128::from(end) && pts + i128::from(s.duration) > i128::from(start)
+            });
+            let Some(first) = visible.next() else { return Ok(Vec::new()); };
+            (first.dts, visible.next_back().unwrap_or(first).end())
+        };
+        let key = self.sync_at_or_before(index, first_decode)?.context("no keyframe in range")?;
+        self.samples(index, key.dts, last_decode)
     }
 
     /// All sync sample decode times of a track (seconds), e.g. for snapping.

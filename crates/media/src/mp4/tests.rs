@@ -293,6 +293,96 @@ fn picture_duration_keeps_gaps_composition_offsets_and_short_last_picture() {
 }
 
 #[test]
+fn legacy_cut_preserves_reordered_pictures_through_a_file_boundary() -> anyhow::Result<()> {
+    use crate::cut::{cut, CutSource};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir()?;
+    let mut sources = Vec::new();
+    for (name, timescale, delay_frames, marker) in [("first", 1000, 2, 10u8), ("second", 90000, 0, 20u8)] {
+        let path = dir.path().join(format!("{name}.mp4"));
+        let mut track = tracks().remove(0);
+        track.timescale = timescale;
+        let frame = timescale / 25;
+        let mut writer = FlatWriter::new(&path, &[track], 0)?;
+        for (decode, display) in [0i32, 3, 1, 2, 4, 7, 5, 6].into_iter().enumerate() {
+            let data = [marker + display as u8];
+            writer.add(0, &SampleRef {
+                data: &data, duration: frame, sync: display % 4 == 0,
+                cts: (display + delay_frames - decode as i32) * frame as i32,
+            })?;
+        }
+        writer.set_edit(0, (delay_frames as u64) * u64::from(frame), 8 * u64::from(frame));
+        writer.finish(&path, None)?;
+        assert!((Mp4Reader::open(&path)?.duration_secs() - 0.320).abs() < 1e-8);
+        sources.push(path);
+    }
+    let cases = [
+        ("crossing", vec![
+            CutSource { path: sources[0].clone(), from_s: 0.12, to_s: None },
+            CutSource { path: sources[1].clone(), from_s: 0.0, to_s: Some(0.12) },
+        ], 0.320, vec![(0, 13), (40, 14), (80, 15), (120, 16), (160, 17), (200, 20), (240, 21), (280, 22)]),
+        ("between", vec![
+            CutSource { path: sources[0].clone(), from_s: 0.135, to_s: Some(0.189) },
+        ], 0.054, vec![(0, 13), (25, 14)]),
+    ];
+    for (name, selection, duration, expected) in cases {
+        let destination = dir.path().join(format!("{name}.mp4"));
+        let clip = cut(&selection, &destination, None, &mut |_| {}, &AtomicBool::new(false))?;
+        assert!((clip.duration - duration).abs() < 1e-8);
+        let output = Mp4Reader::open(&destination)?;
+        assert!((output.duration_secs() - duration).abs() < 1e-8);
+        let (start, length) = output.tracks[0].edit.unwrap();
+        let mut pictures = Vec::new();
+        for sample in output.samples(0, 0, u64::MAX)? {
+            let at = sample.pts() - start;
+            if at >= 0 && at < length as i64 {
+                pictures.push((at, output.read(&sample)?[0]));
+            }
+        }
+        pictures.sort_by_key(|(at, _)| *at);
+        assert_eq!(pictures, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_audio_cut_keeps_each_packet_at_its_source_presentation_time() -> anyhow::Result<()> {
+    use crate::cut::{cut, CutSource};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("different-track-edits.mp4");
+    let spec = tracks();
+    let mut writer = FlatWriter::new(&source, &spec[..2], 0)?;
+    for i in 0..25 {
+        writer.add(0, &SampleRef { data: &vsample(i), duration: 3600, sync: i == 0, cts: 7200 })?;
+    }
+    for i in 0..48 {
+        writer.add(1, &SampleRef { data: &asample(i, 0xA0), duration: 1024, sync: true, cts: 0 })?;
+    }
+    writer.set_edit(0, 7200, 90000);
+    writer.set_edit(1, 1024, 48000);
+    writer.finish(&source, None)?;
+
+    let output = dir.path().join("135ms-through-464ms.mp4");
+    cut(&[CutSource { path: source.clone(), from_s: 0.135, to_s: Some(0.464) }],
+        &output, None, &mut |_| {}, &AtomicBool::new(false))?;
+    let original = Mp4Reader::open(&source)?;
+    let cropped = Mp4Reader::open(&output)?;
+    let (edit, shown) = cropped.tracks[1].edit.unwrap();
+    assert_eq!(shown, 15792);
+    assert_eq!(edit, 1360);
+    let original_audio = original.samples(1, 0, u64::MAX)?;
+    for sample in cropped.samples(1, 0, u64::MAX)? {
+        let original_ticks = sample.dts as i64 - edit + 6480 + original.tracks[1].edit_start_ticks();
+        let reference = original_audio.iter().find(|s| s.dts as i64 == original_ticks).unwrap();
+        assert_eq!(cropped.read(&sample)?, original.read(reference)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn fragmented_to_flat_video_copy_preserves_color_and_packets() -> anyhow::Result<()> {
     use crate::cut::{cut, CutSource};
     use std::sync::atomic::AtomicBool;
