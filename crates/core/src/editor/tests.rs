@@ -133,6 +133,48 @@ fn saved_edit_moves_with_inputs_and_leaves_existing_files_intact() -> Result<()>
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn long_windows_project_path_can_save_and_replace_without_losing_the_previous_file() -> Result<()> {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let root = tempfile::tempdir()?;
+    let mut folder = root.path().to_path_buf();
+    while folder.as_os_str().encode_wide().count() < 320 {
+        folder.push("Exhibition handoff folder");
+    }
+    fs::create_dir_all(&folder)?;
+    let source = folder.join("Take 二.mp4");
+    fs::write(&source, b"source footage")?;
+    let path = folder.join("Handoff.cvproj");
+
+    let mut project = Project::default();
+    let media = project.import(source, info(AssetKind::Video, 3))?;
+    project.append(media)?;
+    project.save(&path)?;
+    let before = fs::read(&path)?;
+    let mut edited = Project::load(&path)?;
+    edited.name = "Replacement edit".into();
+
+    let guard = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&path)?;
+    let error = edited.save(&path).expect_err("the read handle denies replacement");
+    assert!(error.to_string().contains("Replace the saved project."));
+    assert_eq!(fs::read(&path)?, before);
+    // The persistence error owns the temporary file until the caller drops it.
+    drop(error);
+    assert_eq!(fs::read_dir(&folder)?.count(), 2, "failed save left a temporary file");
+    drop(guard);
+
+    edited.save(&path)?;
+    let reopened = Project::load(&path)?;
+    assert_eq!(reopened, edited);
+    assert_eq!(fs::read(&reopened.assets[0].path)?, b"source footage");
+    let saved: Project = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(saved.assets[0].path, std::path::Path::new("Take 二.mp4"));
+    Ok(())
+}
+
 #[test]
 fn split_and_preview_keep_audio_fades_at_the_same_source_samples() -> Result<()> {
     let mut p = Project::default();

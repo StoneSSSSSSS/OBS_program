@@ -67,24 +67,28 @@ impl Project {
         self.validate()?;
         let path = project_path(path)?;
         let folder = path.parent().context("Missing project folder.")?;
-        let existing = path.try_exists()?;
+        // tempfile passes paths directly to Win32; the canonical folder keeps long paths usable.
+        // Keep the selected folder spelling when writing relative media references.
+        let write_folder = folder.canonicalize().context("Open the project folder.")?;
+        let destination = write_folder.join(path.file_name().context("Missing project filename.")?);
+        let existing = destination.try_exists()?;
         if existing {
-            read_project(&path).context("The destination is already occupied. Choose another project name.")?;
+            read_project(&destination).context("The destination is already occupied. Choose another project name.")?;
         }
         let mut document = self.clone();
         for asset in &mut document.assets {
             ensure!(asset.path != path, "Choose a project destination separate from the source media.");
             asset.path = portable_path(&asset.path, folder);
         }
-        let mut temp = tempfile::NamedTempFile::new_in(folder).context("Create a temporary project file.")?;
+        let mut temp = tempfile::NamedTempFile::new_in(&write_folder).context("Create a temporary project file.")?;
         serde_json::to_writer_pretty(&mut temp, &document)?;
         writeln!(temp)?;
         ensure!(temp.as_file().metadata()?.len() <= MAX_PROJECT_BYTES, "The project exceeds the 32 MB document limit.");
         temp.as_file().sync_all()?;
         if existing {
-            temp.persist(&path).context("Replace the saved project.")?;
+            temp.persist(&destination).context("Replace the saved project.")?;
         } else {
-            temp.persist_noclobber(&path).context("Another file appeared at that destination. Choose another name.")?;
+            temp.persist_noclobber(&destination).context("Another file appeared at that destination. Choose another name.")?;
         }
         Ok(())
     }
