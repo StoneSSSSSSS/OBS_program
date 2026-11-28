@@ -96,8 +96,8 @@ impl Workbench {
                         self.edit_actions(ui);
                     });
                     ui.horizontal_wrapped(|ui| {
-                        let label = format!("Go to {}", clock(self.playhead));
-                        if ui.button(label).on_hover_text("Go to time… · type seconds or minutes:seconds").clicked() {
+                        let hint = format!("Playhead {}\nType seconds or minutes:seconds", super::precise_clock(self.playhead));
+                        if ui.button("Go to time…").on_hover_text(hint).clicked() {
                             self.seek_input = Some((String::new(), true));
                         }
                         self.item_picker(ui);
