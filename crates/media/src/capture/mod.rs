@@ -94,6 +94,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "samples the primary Windows monitor during an explicit hardware check"]
     fn captures_the_screen_by_any_method() {
         unsafe {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -131,6 +132,7 @@ mod tests {
     /// Plays a short quiet tone from a child PowerShell process and records
     /// that process's audio on its own (per-app capture) plus the default mic.
     #[test]
+    #[ignore = "plays a test tone and samples the default microphone during an explicit hardware check"]
     fn app_audio_capture() {
         crate::mf::init();
         let dir = tempfile::tempdir().unwrap();
