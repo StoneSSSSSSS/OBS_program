@@ -12,9 +12,9 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | Location sound | 99/100 | Three cue starts matched within a sample, the middle cue measured 50.03%, and the closing two seconds were digital silence. The selected file moved below the Media Bin controls. |
 | Portrait montage | 97/100 | All 216 pictures in the nine-second full-HD trailer matched, including the right-hand scoreboard and complete still borders. The 24 fps track began its third shot 1/24,000 s early. The reviewer also wanted the tracks visible on a shorter window and quicker Play. |
 | Long assembly | 97/100 | Only shot 43 changed, by eight frames. All 6,417 frames and the stereo track decoded. A small default preview and clipped controls cost points at compact sizes. The Wiki omitted how title cards are numbered. |
-| Accessible screening | 98/100 | All 279 pictures matched, including 54 frames with captions over black. The standard preview made accents hard to read, and expanding it hid the caption lane. |
+| Accessible screening | 98/100 | All 200 pictures and the UTF-8 subtitle file matched the requested eight-second screening. Clicking a cue ending at 5.500 seconds showed the previous picture at 5.480 seconds. |
 | Narrated tutorial | 97/100 | Both 12-second museum tutorials had 360 identical pictures. Narration began at 1.50046 seconds in both. The quieter music measured 6.02–6.03 dB lower. The operator wanted clearer exact-value entry and less scrolling in the side panels. |
-| Sports highlight | 97/100 | Two 110-frame exports matched on decoded video, audio, timing and color. The reviewer wanted an explanation of source counters, project frame numbering and output color. |
+| Sports highlight | 83/100 | All 135 pictures, both audio segments and the 5.400-second duration matched. A new project offered no 640 × 360 canvas. The operator could deliver only a 1280 × 720 fallback. |
 | Edge cases | 100/100 | Stacked notices, Unicode paths, rejected edits, source preservation and retry passed in the focused round. |
 
 The first square-teaser ideas review scored 84/100 on its own usability scale. A second operator scored 90/100 and verified an 8.5-second square MP4 with a picture cut on the 4-second music accent. They requested audio waveforms, simpler title overlays and visible fade controls. A third first-time operator scored 84/100. Their 270-frame arts announcement cut on the accent at 4.500 seconds, with a 1.50-second fade. They wanted to enlarge the waveform and see title wrapping before committing the edit.
@@ -113,6 +113,10 @@ The museum tutorial review scored **97/100**. Both editable versions reopened an
 The client bumper review scored **98/100**. The operator moved the title, undid the change and made an opening copy. The opening contained 33 frames and the rest matched the donor. All three audio cues shifted by 1.320 seconds. At 25 fps the closing title began on the first picture after its 11.820-second start. The exact end at 13.820 seconds gave the last of its 50 pictures a 20 ms hold. The donor export had the same half-frame boundary. The operator wanted distinct labels for the two title occurrences.
 
 The fourth creative review scored **94/100**. A 10.500-second planetarium announcement placed a picture change and title on the music accent at 2.500 seconds. Its 315-frame square MP4 and stereo AAC decoded. The closing invitation persisted through the last picture and the final 20 ms were silent. The operator requested adjustable title backing, a steadier toolbar as track types appear, and direct guidance from beat editing to cue markers and overlay titles.
+
+The basketball replay desk scored **83/100**. The exported 5.400-second highlight retained all 135 expected source frames and made the camera cut at 2.800 seconds. Both audio segments matched at zero sample offset and the original hashes matched. The required 640 × 360 output size was unavailable in a new project's canvas menu. The reviewer used 1280 × 720. An earlier sports review scored **97/100** on its assigned output.
+
+The evening screening review scored **98/100**. All 200 pictures, including both lines of the accented opening cue and 40 closing caption frames over black, matched the supplied brief. The independent decoder measured zero audio samples above silence after the picture ended at 6.000 seconds. The right edge of a cue originally sought to the authored 5.500-second timestamp, which displayed the frame at 5.480 rather than the first uncaptioned picture at 5.520.
 
 ## Native verification
 

@@ -1,4 +1,4 @@
-use super::{precise_clock, theme, Window, Workbench};
+use super::{first_picture_at_or_after, precise_clock, theme, Window, Workbench};
 use cv_core::editor::Caption;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::{cmp::Reverse, collections::BinaryHeap};
@@ -79,7 +79,7 @@ impl Workbench {
                             });
                             action = Some((i, if end { cue.range.end } else { cue.range.start }, edit));
                         }
-                        response.on_hover_text(format!("{} – {} (exclusive)\n{}\nClick to seek · Right edge for end · Double-click to edit",
+                        response.on_hover_text(format!("{} – {} (exclusive)\n{}\nClick for the first picture at the start · Right edge for the first picture at or after the end · Double-click to edit",
                             precise_clock(cue.range.start), precise_clock(cue.range.end), cue.text));
                     }
                     let x = window.x(axis, self.playhead);
@@ -90,8 +90,10 @@ impl Workbench {
             });
         if let Some((i, at, edit)) = action {
             if edit { self.captions.open_cue(&cues[i]); }
+            let project = &self.history.project;
+            let target = first_picture_at_or_after(at, project.canvas.fps).min(project.duration());
             self.pause();
-            self.seek(at, ui.ctx());
+            self.seek(target, ui.ctx());
         }
     }
 }
@@ -100,6 +102,19 @@ impl Workbench {
 mod tests {
     use super::*;
     use cv_core::editor::Span;
+
+    #[test]
+    fn caption_boundary_seek_uses_the_first_possible_picture_without_moving_authored_time() {
+        let s = cv_core::editor::TICKS_PER_SECOND;
+        assert_eq!(first_picture_at_or_after(55 * s / 10, 25), 552 * s / 100);
+        assert_eq!(first_picture_at_or_after(64 * s / 10, 25), 64 * s / 10);
+        for fps in [24, 25, 30, 50, 60] {
+            let frame = cv_core::editor::frame_tick(13, fps);
+            assert_eq!(first_picture_at_or_after(frame - 1, fps), frame);
+            assert_eq!(first_picture_at_or_after(frame, fps), frame);
+            assert_eq!(first_picture_at_or_after(frame + 1, fps), cv_core::editor::frame_tick(14, fps));
+        }
+    }
 
     #[test]
     fn touching_and_overlapping_cues_stay_individually_selectable() {

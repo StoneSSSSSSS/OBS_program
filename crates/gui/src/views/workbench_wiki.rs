@@ -12,6 +12,20 @@ pub(crate) struct Wiki {
     matching_titles: usize,
     show_related: bool,
     last_article: Option<usize>,
+    linked_topic: Option<usize>,
+}
+
+const BEAT_CUT: &str = "Cut to a title on a beat or crossfade two sounds";
+const MUSIC_CUE: &str = "Find a music accent and mark a cue";
+const TITLE_OVERLAY: &str = "Overlay a title on footage or a still";
+
+fn related_guides(title: &str) -> &'static [&'static str] {
+    match title {
+        BEAT_CUT => &[MUSIC_CUE, TITLE_OVERLAY],
+        MUSIC_CUE => &[BEAT_CUT, TITLE_OVERLAY],
+        TITLE_OVERLAY => &[MUSIC_CUE, BEAT_CUT],
+        _ => &[],
+    }
 }
 
 struct Guide {
@@ -91,14 +105,14 @@ const GUIDES: &[Guide] = &[
         "Duplicate the cue for each additional entrance. In Mix set Start on Timeline, then choose Apply Changes or press Enter.",
         "Set Gain in Mix to 50% for half volume on an individual occurrence. Apply Changes, then preview. Source Out in Timing trims the cue itself before the credits.",
         "For a silent tail, keep the picture running after the last effect. Select the video and choose Camera audio in the Inspector to mute its Gain. Hover over a short effect to see its full filename and timing, or zoom in for a longer label. Preview the final seconds. Audio extending beyond the last picture adds time on a black background."] },
-    Guide { section: "Timeline", title: "Cut to a title on a beat or crossfade two sounds", terms: "transition transitions crossfade cross fade soundtrack beat drop hit dissolve music overlap still title timing sound bridge waveform amplitude peak accent drum",
+    Guide { section: "Timeline", title: BEAT_CUT, terms: "transition transitions crossfade cross fade soundtrack beat drop hit dissolve music overlap still title timing sound bridge waveform amplitude peak accent drum",
         intro: "A picture cut changes from one shot to the next on a single frame. Two overlapping sound occurrences can fade into one another independently of that cut.",
         steps: &["Put the still and title next to each other on the Video lane. Click the title in Select Item to find the cut time. Step back and forward to check the two pictures.",
         "For a music bed, select the audio file and the Music lane. The Add button shows the exact insertion time. Open its arrow and choose Start at 00:00 to lay the bed under the whole sequence.",
         "For a sound crossfade, overlap the end of one sound with the start of another. In Mix, set Fade out on the first and Fade in on the second to the overlap length, then Apply Changes on each. For a one-second crossfade ending at 6.00 s, start the incoming sound at 5.00 s.",
         "Look for a tall peak in the Music or Effects waveform. Zoom in around that peak, then place the picture cut or title there. Trims, gain and fades change the waveform you see.",
         "For a sharp hit, place a short effect on the Effects lane at the cut time. Play across the edit and check the exported MP4."] },
-    Guide { section: "Sound", title: "Find a music accent and mark a cue", terms: "expand waveform zoom pulse beat cue marker bookmark frame accent onset drum audio seek pan",
+    Guide { section: "Sound", title: MUSIC_CUE, terms: "expand waveform zoom pulse beat cue marker bookmark frame accent onset drum audio seek pan",
         intro: "The expanded waveform shows a sound occurrence at a larger scale. Cues mark project time while you edit.",
         steps: &["Double-click a sound on a timeline lane or right-click it and choose Expand Waveform.",
         "Use Zoom In and Pan to examine an accent. Click the waveform to move to the nearest project frame. Use Previous Frame, Next Frame or Play to check the timing. Fit Clip shows the whole occurrence again.",
@@ -124,7 +138,7 @@ const GUIDES: &[Guide] = &[
     Guide { section: "Pictures", title: "Add timed captions or import subtitles", terms: "bilingual multilingual subtitle subtitles caption captions accessibility srt subrip transcript closed open burned burn cue boundaries text position bottom top background frame counter scoreboard legible keep visible",
         intro: "Time a subtitle to speech, burn it into the shared MP4, or save a separate SubRip file.",
         steps: &["Open Captions… and choose New at Playhead. Enter Caption text. Press Enter within the text box for a second language on a new line. Click a time, use Ctrl+A and type seconds or minutes:seconds, then press Enter. Choose Add Caption.",
-        "The Caption readout below Preview shows the current wording at interface text size. Hover over it to read each line. The Captions lane shows each cue below the time ruler. Click a cue to jump to its start, or click its right edge to jump to the end. Double-click a cue to edit its text and times, then choose Save Caption.",
+        "The Caption readout below Preview shows the current wording at interface text size. Hover over it to read each line. The Captions lane shows each cue below the time ruler. Click a cue to see the first picture at or after its start. Click its right edge for the first picture at or after its exclusive end. At 25 fps a cue ending at 5.500 s disappears at frame time 5.520 s. A cue ending with the movie holds on the last picture when you seek to the end. Double-click a cue to edit its text and times, then choose Save Caption.",
         "Use Import SRT… for existing subtitles. Caption position moves subtitles to the top or bottom of the picture so important detail stays visible. Export SRT… writes a separate subtitle file. Choose a fresh filename.",
         "Start is the first included time and End is the first time without that cue. Check both sides with Previous Frame and Next Frame. Export MP4… includes the captions in the picture."] },
     Guide { section: "Pictures", title: "Show closing credits on black after video", terms: "black after video last picture footage closing end credits captions subtitles blank screen extend hold tail",
@@ -137,7 +151,7 @@ const GUIDES: &[Guide] = &[
         steps: &["Choose Go to on the timeline, View → Go to time… in a small window, or click the playback clock. Type seconds or minutes:seconds and press Enter. Last frame jumps to the start of the final picture. End (exclusive) jumps to the instant after the movie while holding that same picture. Project frame numbers in the playback clock start at 1. Space plays or pauses. Comma steps back one frame and period steps forward. S splits the selected item and Delete removes it.",
         "Ctrl+Z undoes and Ctrl+Y redoes. Ctrl+I imports media. Ctrl+O opens a project, Ctrl+S saves, and Ctrl+Shift+S saves a new version.",
         "Choose Expand Preview above the picture for a larger monitor. The small thumbnail also expands when clicked. On a short window the expanded monitor keeps frame controls and the scrub bar visible together. Choose Restore Preview for the editing layout."] },
-    Guide { section: "Pictures", title: "Overlay a title on footage or a still", terms: "title overlay text over photo lower third superimpose typography large small center position headline opening text wrap wrapping live preview headline wraps",
+    Guide { section: "Pictures", title: TITLE_OVERLAY, terms: "title overlay text over photo lower third superimpose typography large small center position headline opening text wrap wrapping live preview headline wraps",
         intro: "An overlay adds text for a chosen time while the picture and its sound continue underneath.",
         steps: &["Seek to the first frame that needs the text. Choose + Title and select Over footage. Type the title and its duration, then choose the position and type size. Title preview shows the actual picture and line wrapping as you type. Add a line break or choose a smaller size to change the wrap.",
         "Choose Add to Timeline. Double-click the title in the Text lane to change its wording, start, exclusive end, size or position. Save Title applies those changes.",
@@ -257,6 +271,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut Wiki) {
     });
     let new_search = state.last_search.as_ref().is_none_or(|(query, section)| query != &state.query || *section != state.section);
     if new_search {
+        state.linked_topic = None;
         let query = state.query.trim().to_lowercase();
         state.results = GUIDES.iter().enumerate()
             .filter(|(_, g)| state.section.is_none_or(|section| section == g.section))
@@ -287,42 +302,45 @@ pub(crate) fn show(ui: &mut Ui, state: &mut Wiki) {
         }
     }
     ui.separator();
-    let reset_scroll = new_search || state.last_article != Some(state.topic);
-    state.last_article = Some(state.topic);
+    let displayed = state.linked_topic.unwrap_or(state.topic);
+    let reset_scroll = new_search || state.last_article != Some(displayed);
+    state.last_article = Some(displayed);
     if ui.available_width() >= 650.0 {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         let split = rect.left() + (rect.width() * 0.32).clamp(200.0, 285.0);
         let list_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split - 7.0, rect.bottom()));
         let article_rect = egui::Rect::from_min_max(egui::pos2(split + 7.0, rect.top()), rect.max);
         let mut list = ui.new_child(egui::UiBuilder::new().id_salt("wiki-sections").max_rect(list_rect));
-        egui::ScrollArea::vertical().id_salt("wiki-list").show(&mut list, |ui| links(ui, &mut state.topic, visible, false));
+        egui::ScrollArea::vertical().id_salt("wiki-list").show(&mut list, |ui| links(ui, &mut state.topic, &mut state.linked_topic, visible, false));
         let mut reader = ui.new_child(egui::UiBuilder::new().id_salt("wiki-guide").max_rect(article_rect));
-        let mut scroll = egui::ScrollArea::vertical().id_salt(("wiki-article", state.topic));
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("wiki-article", displayed));
         if reset_scroll { scroll = scroll.vertical_scroll_offset(0.0); }
-        scroll.show(&mut reader, |ui| article(ui, state.topic));
+        scroll.show(&mut reader, |ui| article(ui, state.topic, &mut state.linked_topic));
     } else {
-        let mut scroll = egui::ScrollArea::vertical().id_salt(("wiki-narrow", state.topic));
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("wiki-narrow", displayed));
         if reset_scroll { scroll = scroll.vertical_scroll_offset(0.0); }
         scroll.show(ui, |ui| {
             egui::ComboBox::from_id_salt("wiki-choose").width(ui.available_width().max(1.0)).truncate()
-                .selected_text(GUIDES[state.topic].title).show_ui(ui, |ui| links(ui, &mut state.topic, visible, true));
+                .selected_text(GUIDES[displayed].title).show_ui(ui, |ui| links(ui, &mut state.topic, &mut state.linked_topic, visible, true));
             ui.add_space(8.0);
-            article(ui, state.topic);
+            article(ui, state.topic, &mut state.linked_topic);
         });
     }
 }
 
-fn links(ui: &mut Ui, topic: &mut usize, results: &[(usize, usize)], popup: bool) {
+fn links(ui: &mut Ui, topic: &mut usize, linked: &mut Option<usize>, results: &[(usize, usize)], popup: bool) {
     for &(i, _) in results {
         if ui.add(egui::Button::selectable(*topic == i, GUIDES[i].title).wrap()).clicked() {
             *topic = i;
+            *linked = None;
             if popup { ui.close_kind(egui::UiKind::Popup); }
         }
     }
 }
 
-fn article(ui: &mut Ui, topic: usize) {
-    let guide = &GUIDES[topic];
+fn article(ui: &mut Ui, topic: usize, linked: &mut Option<usize>) {
+    let guide = &GUIDES[linked.unwrap_or(topic)];
+    if linked.is_some() && ui.small_button("Back to selected guide").clicked() { *linked = None; }
     ui.label(theme::small(guide.section));
     ui.add(egui::Label::new(RichText::new(guide.title).size(22.0).strong()).wrap());
     ui.add_space(5.0);
@@ -335,11 +353,40 @@ fn article(ui: &mut Ui, topic: usize) {
         });
         ui.add_space(6.0);
     }
+    for &title in related_guides(guide.title) {
+        if ui.link(title).clicked() {
+            *linked = GUIDES.iter().position(|entry| entry.title == title).filter(|&target| target != topic);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn beat_and_title_references_open_even_outside_the_active_search() {
+        let ctx = egui::Context::default();
+        let mut state = Wiki { query: BEAT_CUT.to_owned(), section: Some("Timeline"), ..Default::default() };
+        let draw = |state: &mut Wiki| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, state));
+            output.textures_delta.clear();
+        };
+        draw(&mut state);
+        assert_eq!(GUIDES[state.topic].title, BEAT_CUT);
+        for title in related_guides(BEAT_CUT) {
+            let id = GUIDES.iter().position(|entry| entry.title == *title).unwrap();
+            assert!(related_guides(title).contains(&BEAT_CUT));
+            state.linked_topic = Some(id);
+            draw(&mut state);
+            assert_eq!(state.last_article, Some(id));
+            assert_eq!(state.section, Some("Timeline"));
+            assert_eq!(state.query, BEAT_CUT);
+        }
+        state.query = "frames".into();
+        draw(&mut state);
+        assert!(state.linked_topic.is_none());
+    }
+
     #[test]
     fn understands_common_forms_of_editor_actions() {
         for (entry, search) in [

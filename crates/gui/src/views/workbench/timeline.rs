@@ -648,9 +648,7 @@ impl Workbench {
 
     fn preview_shot_at(&mut self, at: u64, length: u64, ctx: &egui::Context) {
         let fps = self.history.project.canvas.fps;
-        let nearest = frame_number(at, fps);
-        let first_frame = nearest + u64::from(frame_tick(nearest, fps) < at);
-        let first_picture = frame_tick(first_frame, fps);
+        let first_picture = first_picture_at_or_after(at, fps);
         // The edit boundary can precede this shot's first pictured frame.
         let target = if first_picture < at.saturating_add(length) { first_picture } else { at };
         self.jump_to_time(target, ctx);
@@ -664,6 +662,12 @@ impl Workbench {
         }
         self.seek(target, ctx);
     }
+}
+
+fn first_picture_at_or_after(at: u64, fps: u32) -> u64 {
+    let nearest = frame_number(at, fps);
+    let index = nearest.saturating_add(u64::from(frame_tick(nearest, fps) < at));
+    frame_tick(index, fps)
 }
 
 fn shot_name(project: &Project, source: &Source) -> String {
