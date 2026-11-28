@@ -673,7 +673,16 @@ impl Workbench {
 
     fn bin(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let short_dock = self.dock_open && ui.ctx().viewport_rect().height() < 590.0 && ui.available_width() < 600.0;
-        if !short_dock { ui.strong("Media Bin"); }
+        let selected = self.selected_asset.and_then(|id| self.history.project.asset(id));
+        if !short_dock {
+            ui.horizontal(|ui| {
+                ui.strong("Media Bin");
+                if let Some(asset) = selected {
+                    ui.add(egui::Label::new(filename(&asset.path)).truncate())
+                        .on_hover_text(asset.path.display().to_string());
+                }
+            });
+        }
         if self.history.project.assets.is_empty() {
             ui.add(egui::Label::new("Import video, images or audio, or drop files here.").wrap());
             if ui.add_enabled(self.imports.is_none(), egui::Button::new("Import Media…")).clicked() {
@@ -689,8 +698,9 @@ impl Workbench {
         if hovered_file {
             ui.label("Drop files to import");
         }
-        let selected = self.selected_asset.and_then(|id| self.history.project.asset(id));
-        let compact = ui.ctx().viewport_rect().height() < 590.0 && ui.available_width() < 600.0;
+        // A sidebar bin can be narrower than the compact editor even on a tall monitor.
+        let compact = ui.available_width() < 345.0
+            || (ui.ctx().viewport_rect().height() < 590.0 && ui.available_width() < 600.0);
         ui.horizontal_wrapped(|ui| {
             if let Some(asset) = selected.filter(|asset| asset.info.kind == AssetKind::Audio && compact) {
                 egui::ComboBox::from_id_salt(("editor-bin-role-compact", asset.id)).width(65.0)
@@ -698,7 +708,7 @@ impl Workbench {
                         for role in [SoundRole::Voice, SoundRole::Music, SoundRole::Effect] {
                             ui.selectable_value(&mut self.audio_role, role, role_name(role));
                         }
-                    });
+                    }).response.on_hover_text("Audio lane for the next sound");
             }
             let eligible = selected.is_some_and(|asset| !self.availability.missing(asset.id));
             let audio = selected.is_some_and(|asset| asset.info.kind == AssetKind::Audio);

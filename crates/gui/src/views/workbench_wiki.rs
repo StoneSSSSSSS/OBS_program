@@ -78,6 +78,7 @@ const GUIDES: &[Guide] = &[
         steps: &["Add the picture first. Import your voiceover and music, then add each to its corresponding audio lane.",
         "Set the narration's timeline start for a short lead-in. Source start trims the beginning of the sound itself.",
         "Select the music, lower Gain in the Inspector and choose Apply Changes. Select the video to adjust its original sound separately.",
+        "To hear your mix and check the end of the movie, press Space. Allow playback to prepare after an edit. Click the Preview clock and choose Last frame to check the final picture. End holds that same picture at the exclusive endpoint.",
         "The Editor asks Windows for an unprocessed audio stream so you can monitor the mix directly. When the device supports only ordinary shared playback, its usual sound processing applies.",
         "For ducking, split the music at the start and end of the narration and lower the middle piece. Sound splits use the exact playhead time. Picture splits use the nearest project frame."] },
     Guide { section: "Sound", title: "Place repeated sound effects", terms: "foley knocks footsteps sound design cue effects sfx beats audio snip repeat delayed delay timing offset silent silence tail ending credits half volume quiet quieter loud level gain percentage",
@@ -104,7 +105,7 @@ const GUIDES: &[Guide] = &[
         steps: &["Select the shot in the timeline. For a video, choose Picture in the Inspector, then find Rotation.",
         "Choose a clockwise angle. For a left-to-right reflection after rotation, select Mirror Horizontally.",
         "Choose Apply Changes. Use Expand Preview to inspect the result and Restore Preview to return to editing."] },
-    Guide { section: "Sound", title: "Fade audio in or out", terms: "smooth volume soften ending ramp fade fades audio music click optional gain",
+    Guide { section: "Sound", title: "Fade audio in or out", terms: "smooth volume soften ending end ramp fade fades audio music click optional gain",
         intro: "A fade gradually changes volume while preserving your original recording.",
         steps: &["Select a sound occurrence or a video shot with audio. For a video, choose Camera audio in the Inspector. Set Fade in or Fade out in seconds.",
         "Choose Apply Changes and play across the boundary. Set a fade back to zero to remove it.",
@@ -157,18 +158,23 @@ const GUIDES: &[Guide] = &[
         steps: &["Open Select Item and choose the incoming video occurrence. The clock moves to that shot’s first frame.",
         "Pause and step back once with Previous Frame or comma. Step forward with Next Frame or period to compare both pictures. Play across the cut to check the audio.",
         "For an exported master, open the MP4 and check the same time and the two neighboring frames."] },
+    Guide { section: "Files", title: "Source color in an exported MP4", terms: "source color colour export broadcast BT.709 BT.601 SDR full limited range matrix signal metadata colour space",
+        intro: "A recording’s color declaration tells a player how to display its encoded pixels.",
+        steps: &["A clip cut that copies the picture stream keeps its source color declaration. ClipVault recordings carry a limited-range BT.709 declaration.",
+        "For an Editor sequence made of supported, tagged SDR camera shots with original framing, ClipVault asks Windows to convert them to limited-range BT.709 and labels that output accordingly.",
+        "Other compositions use the Windows renderer’s default color handling. For a color-critical delivery, inspect the finished MP4 in the intended player, especially for untagged or HDR footage."] },
     Guide { section: "Start here", title: "Cut a highlight and its replay", terms: "sports gameplay highlight replay two cameras angles archive recording boundary match cut exclusive source out frame units",
-        intro: "Cut the wide shot on the action, then show the same play from a second angle.",
+        intro: "Cut the wide shot on the action, then show the same play from a second angle. The Preview clock counts the edited sequence from frame 1. Source In and Source Out count offsets from the start of the imported file.",
         steps: &["In 24/7 Recordings, mark the play and save a selected clip. A range may cross adjacent recording files.",
         "Import the saved clip and a second camera angle into the Editor. Add the wide shot, then the replay.",
-        "Trim each shot to the useful action. Step through the cut and adjust the replay's source start.",
+        "For a 25 fps source with a burned-in counter starting at 000, choose Frames in the Inspector’s Seconds menu. In 50 and Out 100 keep source pictures 050 through 099. If that shot opens the sequence, those pictures are timeline frames 1 through 50. Step past the cut to check the replay’s first picture.",
         "Match the footage using the fps menu above Preview. Use Previous Frame and Next Frame, or comma and period, to check both sides of the cut. Balance each shot, save, then export."] },
 ];
 
 fn search_terms(query: &str) -> impl Iterator<Item = &str> {
     query.split(|c: char| !c.is_alphanumeric()).filter(|word| !matches!(*word,
         "" | "a" | "an" | "the" | "how" | "do" | "does" | "i" | "my" | "it" | "to" | "can" | "t" |
-        "what" | "where" | "is" | "with" | "for" | "of" | "and"))
+        "what" | "where" | "is" | "with" | "for" | "of" | "and" | "at"))
 }
 
 fn has_term(text: &str, word: &str) -> bool {
@@ -331,6 +337,9 @@ mod tests {
             ("conform", "Navigate a long sequence"),
             ("picture duration", "Navigate a long sequence"),
             ("exact frame", "Go to an exact frame"),
+            ("source color", "Source color in an exported MP4"),
+            ("How can I hear my mix and check the end of the movie?", "Mix narration and music"),
+            ("How do I fade the music out at the end?", "Fade audio in or out"),
             ("check a cut", "Check a cut between camera angles"),
             ("check camera change", "Check a cut between camera angles"),
             ("right-side detail", "Make a portrait or square montage"),

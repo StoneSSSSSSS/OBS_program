@@ -236,9 +236,8 @@ impl Workbench {
                 });
                 time_field(ui, "Start on Timeline", at, seconds(i64::MAX as u64));
                 gain_field(ui, gain);
-                let limit = seconds(asset.info.duration);
-                trim_fields(ui, input, output, limit, None);
                 fade_fields(ui, fade, *output - *input);
+                trim_fields(ui, input, output, seconds(asset.info.duration), None);
             }
         }
         ui.horizontal_wrapped(|ui| {
