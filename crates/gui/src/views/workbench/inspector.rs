@@ -57,7 +57,12 @@ impl Workbench {
             };
             let button = ui.button(label).on_hover_text("Apply edited fields. Enter also applies changes to a selected item.");
             if matches!(self.selected, Some(Selection::Shot(_))) {
-                ui.toggle_value(&mut state.frame_units, "Frames").on_hover_text(format!(
+                egui::ComboBox::from_id_salt("editor-trim-units").width(78.0)
+                    .selected_text(if state.frame_units { "Frames" } else { "Seconds" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.frame_units, false, "Seconds");
+                        ui.selectable_value(&mut state.frame_units, true, "Frames");
+                    }).response.on_hover_text(format!(
                     "Enter source trims or card duration in frames on the {} fps project clock. Source Out is the first excluded frame.",
                     self.history.project.canvas.fps));
             }

@@ -633,13 +633,19 @@ impl Workbench {
         let fps = project.canvas.fps;
         egui::Window::new("Go to time").open(&mut open).collapsible(false).resizable(false)
             .show(ctx, |ui| {
-                ui.label("Seconds or minutes:seconds");
-                let edit = ui.add(egui::TextEdit::singleline(text).hint_text("1.88 or 01:23.400").desired_width(180.0));
+                ui.label("Time or frame number");
+                let edit = ui.add(egui::TextEdit::singleline(text).hint_text("1.88, 01:23.400 or #48").desired_width(215.0));
                 if *first { edit.request_focus(); *first = false; }
-                let parsed = parse_time(text).map(ticks).filter(|&at| at <= duration);
+                let parsed = seek_position(text, duration, fps);
                 let go = ui.add_enabled(parsed.is_some(), egui::Button::new("Go"));
                 if go.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) { target = parsed; }
-                if !text.is_empty() && parsed.is_none() { ui.label(format!("Enter a time up to {}.", precise_clock(duration))); }
+                if !text.is_empty() && parsed.is_none() {
+                    if let Some(last) = last_frame(duration, fps) {
+                        ui.label(format!("Enter a time up to {} or a frame from #1 to #{}.", precise_clock(duration), last + 1));
+                    } else {
+                        ui.label("Add a picture or sound to start the timeline.");
+                    }
+                }
                 if let Some(last) = last_frame(duration, fps) {
                     ui.separator();
                     let last_at = frame_tick(last, fps);
@@ -1211,6 +1217,14 @@ fn card(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
         });
 }
 
+fn seek_position(text: &str, duration: u64, fps: u32) -> Option<u64> {
+    if let Some(number) = text.trim().strip_prefix('#') {
+        let index = number.trim().parse::<u64>().ok()?.checked_sub(1)?;
+        return (index <= last_frame(duration, fps)?).then(|| frame_tick(index, fps));
+    }
+    parse_time(text).map(ticks).filter(|&at| at <= duration)
+}
+
 fn parse_time(text: &str) -> Option<f64> {
     let text = text.trim().trim_end_matches('s').trim();
     let parts: Vec<_> = text.split(':').collect();
@@ -1394,6 +1408,22 @@ fn role_name(role: SoundRole) -> &'static str {
 #[cfg(test)]
 mod workbench_tests {
     use super::*;
+
+    #[test]
+    fn go_to_a_numbered_frame_uses_the_visible_one_based_clock() {
+        for fps in [24, 25, 30, 60] {
+            let duration = 3 * TICKS_PER_SECOND;
+            let last = 3 * u64::from(fps);
+            assert_eq!(seek_position("#1", duration, fps), Some(0));
+            assert_eq!(seek_position(&format!("#{last}"), duration, fps), Some(frame_tick(last - 1, fps)));
+            assert_eq!(seek_position(&format!("#{}", last + 1), duration, fps), None);
+            assert_eq!(seek_position("3.00", duration, fps), Some(duration));
+            for invalid in ["#0", "#1.5", "#", "#18446744073709551615"] {
+                assert_eq!(seek_position(invalid, duration, fps), None);
+            }
+        }
+        assert_eq!(seek_position("#1", 0, 30), None);
+    }
 
     #[test]
     fn accepts_seconds_and_clock_values() {
