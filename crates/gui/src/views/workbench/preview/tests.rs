@@ -170,3 +170,80 @@ fn native_repeated_steps_keep_exact_pixels_and_invalidate_on_edit_and_missing_me
     assert!(!Arc::ptr_eq(&recovered, &changed));
     Ok(())
 }
+
+#[test]
+fn opening_and_successor_segments_cover_the_timeline_without_overlap() {
+    let s = TICKS_PER_SECOND;
+    let total = 26 * s;
+    let mut segment = opening_span(total, 0, 25);
+    assert_eq!(segment, Span { start: 0, end: 4 * s });
+    for end in [12 * s, 24 * s, total] {
+        let previous_end = segment.end;
+        segment = successor_span(total, previous_end, 25).unwrap();
+        assert_eq!(segment, Span { start: previous_end, end });
+    }
+    assert!(successor_span(total, total, 25).is_none());
+
+    let segment = opening_span(total, 7 * s + s / 2, 30);
+    assert_eq!(segment, Span { start: 7 * s, end: 11 * s });
+    assert_eq!(successor_span(total, segment.end, 30), Some(Span { start: 11 * s, end: 23 * s }));
+    assert_eq!(opening_span(12 * s + s / 100, 10 * s, 30), Span { start: 0, end: 12 * s + s / 100 });
+    assert_eq!(successor_span(24 * s + s / 100, 12 * s, 30), Some(Span { start: 12 * s, end: 24 * s + s / 100 }));
+}
+
+#[test]
+fn edit_and_pause_keep_a_cancelled_render_in_its_slot_and_remove_late_output() -> Result<()> {
+    let ctx = egui::Context::default();
+    let mut project = Project::default();
+    let total = 26 * TICKS_PER_SECOND;
+    project.color([64; 3], total)?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("stale.mp4");
+    let (resume, release) = mpsc::channel();
+    let obsolete = Arc::new(EditorSegment { span: opening_span(total, 0, 30), render_start: 0, project_end: total, path: path.clone() });
+    let mut preview = Preview::default();
+    let worker = Worker::spawn(&ctx, "test-render-slot", move |_control| {
+        release.recv()?;
+        fs::write(&obsolete.path, b"late output")?;
+        Ok(obsolete)
+    })?;
+    let original = Arc::clone(&worker.control);
+    preview.task = Some(ProxyTask { revision: 1, cancelled: false, worker });
+
+    preview.invalidate(&ctx);
+    preview.start(&ctx, &project, 2, 13 * TICKS_PER_SECOND);
+    assert!(preview.task.as_ref().unwrap().cancelled);
+    assert!(Arc::ptr_eq(&preview.task.as_ref().unwrap().worker.control, &original));
+
+    preview.pause();
+    resume.send(())?;
+    let mut availability = Availability::default();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while preview.task.is_some() {
+        let mut at = 13 * TICKS_PER_SECOND;
+        preview.poll(&ctx, &project, 2, &mut at, &mut availability);
+        anyhow::ensure!(Instant::now() < deadline, "late render did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(preview.proxy.is_none());
+    assert!(preview.next_proxy.is_none());
+    assert!(!path.exists(), "an obsolete preview file was left behind");
+    Ok(())
+}
+
+#[test]
+fn render_handles_cover_both_sides_of_a_join_on_the_picture_grid() {
+    let total = 26 * TICKS_PER_SECOND;
+    for fps in [24, 25, 30, 50, 60] {
+        let left = opening_span(total, 0, fps);
+        let right = successor_span(total, left.end, fps).unwrap();
+        let rendered_left = render_span(left, total, fps);
+        let rendered_right = render_span(right, total, fps);
+        assert_eq!(rendered_left.start, 0);
+        assert!(rendered_left.end - left.end >= TICKS_PER_SECOND / 7);
+        assert!(right.start - rendered_right.start >= TICKS_PER_SECOND / 7);
+        assert_eq!(frame_tick(frame_number(rendered_right.start, fps), fps), rendered_right.start);
+        let tail = Span { start: 24 * TICKS_PER_SECOND, end: total };
+        assert_eq!(render_span(tail, total, fps).end, total);
+    }
+}

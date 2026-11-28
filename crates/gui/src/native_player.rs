@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
+use cv_core::editor::{Span, TICKS_PER_SECOND};
 use cv_core::mixer::{limit, GainCurve, MixSettings};
 use cv_core::model::AudioEdit;
 use cv_media::audioread::{TrackPcm, OUT_RATE};
@@ -57,6 +58,7 @@ pub struct NativeState {
     pub position: f64,
     pub duration: f64,
     pub ended: bool,
+    pub editor_segment_start: Option<u64>,
     pub first_frame: bool,
     pub last_frame: bool,
     pub next_frame_pos: Option<f64>,
@@ -73,8 +75,24 @@ pub struct VideoFrame {
     pub rgba: Vec<u8>,
 }
 
+/// Owns a disposable Editor render until the UI and playback worker release it.
+pub(crate) struct EditorSegment {
+    pub span: Span,
+    pub render_start: u64,
+    pub project_end: u64,
+    pub path: PathBuf,
+}
+
+impl Drop for EditorSegment {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 enum Command {
     Load(u64, PathBuf, f64, bool, bool),
+    LoadEditor(u64, Arc<EditorSegment>, f64, bool),
+    QueueEditor(u64, Arc<EditorSegment>),
     Seek(f64, bool),
     Step(bool),
     Latest,
@@ -134,6 +152,15 @@ impl NativePlayer {
 
     pub fn load(&self, path: PathBuf, start: f64, live: bool, paused: bool) {
         self.reset_and_send(paused, |generation| Command::Load(generation, path, start, live, paused));
+    }
+
+    pub(crate) fn load_editor_segment(&self, segment: Arc<EditorSegment>, at: f64, paused: bool) {
+        self.reset_and_send(paused, |generation| Command::LoadEditor(generation, segment, at, paused));
+    }
+
+    pub(crate) fn queue_editor_segment(&self, segment: Arc<EditorSegment>) {
+        let generation = self.view.lock().generation;
+        let _ = self.tx.send(Command::QueueEditor(generation, segment));
     }
 
     pub fn seek(&self, t: f64, exact: bool) {
@@ -310,6 +337,7 @@ struct Media {
     audio: Vec<AudioTrack>,
     curves: Vec<GainCurve>,
     mixed_editor_proxy: bool,
+    editor_segment: Option<Arc<EditorSegment>>,
     info: Arc<MediaInfo>,
     duration: f64,
     live: bool,
@@ -351,7 +379,7 @@ impl Media {
             frame_starts.last().copied()
         }.unwrap_or(first_frame);
         let mut media = Self {
-            reader, video, decoder, next_dts: 0, audio, curves: Vec::new(), mixed_editor_proxy: false, info, duration, live,
+            reader, video, decoder, next_dts: 0, audio, curves: Vec::new(), mixed_editor_proxy: false, editor_segment: None, info, duration, live,
             samples: VecDeque::new(), pictures: VecDeque::new(), drained: false,
             refreshed: Instant::now(), seek_picture: true,
             frame_starts, first_frame, last_frame, shown_frame: None,
@@ -359,6 +387,30 @@ impl Media {
         };
         media.update_curves(mix);
         Ok(media)
+    }
+
+    fn set_editor_segment(&mut self, segment: Option<Arc<EditorSegment>>) {
+        self.editor_segment = segment;
+    }
+
+    fn source_start_seconds(&self) -> f64 {
+        self.editor_segment.as_ref().map_or(0.0, |segment| segment.render_start as f64 / TICKS_PER_SECOND as f64)
+    }
+
+    fn start_seconds(&self) -> f64 {
+        self.editor_segment.as_ref().map_or(0.0, |segment| segment.span.start as f64 / TICKS_PER_SECOND as f64)
+    }
+
+    fn source_start_frames(&self) -> f64 {
+        (self.source_start_seconds() * RATE).round()
+    }
+
+    fn end_seconds(&self) -> f64 {
+        self.editor_segment.as_ref().map_or(self.duration, |segment| segment.span.end as f64 / TICKS_PER_SECOND as f64)
+    }
+
+    fn awaits_successor(&self) -> bool {
+        self.editor_segment.as_ref().is_some_and(|segment| segment.span.end < segment.project_end)
     }
 
     fn update_curves(&mut self, preview: &PreviewMix) {
@@ -600,6 +652,7 @@ struct Playback {
     generation: u64,
     state: NativeState,
     media: Option<Media>,
+    next_segment: Option<Media>,
     output: Option<AudioOutput>,
     editor_preview: bool,
     next_audio: f64,
@@ -616,7 +669,7 @@ impl Playback {
         Self {
             generation: 0,
             state: NativeState { paused: true, ..Default::default() },
-            media: None, output: None, editor_preview, next_audio: 0.0, last_tick: Instant::now(),
+            media: None, next_segment: None, output: None, editor_preview, next_audio: 0.0, last_tick: Instant::now(),
             output_retry: Instant::now(), speed: 1.0, volume: 1.0,
             mix: PreviewMix::default(), serial: 0,
         }
@@ -630,35 +683,62 @@ impl Playback {
         self.last_tick = Instant::now();
     }
 
+    fn open_media(&self, path: PathBuf, live: bool, segment: Option<Arc<EditorSegment>>) -> Result<Media> {
+        let mut media = Media::open(path, live, &self.mix)?;
+        // The Editor proxy already contains the same finished mix as an export.
+        media.mixed_editor_proxy = self.editor_preview && media.audio.len() == 1;
+        media.set_editor_segment(segment);
+        Ok(media)
+    }
+
+    fn load(&mut self, generation: u64, path: PathBuf, start: f64, live: bool, paused: bool, segment: Option<Arc<EditorSegment>>) -> Result<()> {
+        self.generation = generation;
+        self.media = None;
+        self.next_segment = None;
+        self.state = NativeState { paused, ..Default::default() };
+        self.reset_audio();
+        let mut media = self.open_media(path, live, segment)?;
+        let origin = media.source_start_seconds();
+        let start = if start == f64::MAX { media.frame_seconds(media.last_frame) } else { start - origin };
+        self.state.position = origin + media.seek(start, true)?;
+        self.state.duration = media.end_seconds();
+        self.state.editor_segment_start = media.editor_segment.as_ref().map(|segment| segment.span.start);
+        self.state.audio_tracks = media.audio.len();
+        self.state.info = Some(media.info.clone());
+        self.state.loaded = true;
+        self.media = Some(media);
+        self.reset_audio();
+        Ok(())
+    }
+
     fn command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
-            Command::Load(generation, path, start, live, paused) => {
-                self.generation = generation;
-                self.media = None;
-                self.state = NativeState { paused, ..Default::default() };
-                self.reset_audio();
-                let mut media = Media::open(path, live, &self.mix)?;
-                // The Editor proxy already contains the same finished mix as an export.
-                media.mixed_editor_proxy = self.editor_preview && media.audio.len() == 1;
-                let start = if start == f64::MAX { media.frame_seconds(media.last_frame) } else { start };
-                self.state.position = media.seek(start, true)?;
-                self.state.duration = media.duration;
-                self.state.audio_tracks = media.audio.len();
-                self.state.info = Some(media.info.clone());
-                self.state.loaded = true;
-                self.media = Some(media);
-                self.reset_audio();
+            Command::Load(generation, path, start, live, paused) => self.load(generation, path, start, live, paused, None)?,
+            Command::LoadEditor(generation, segment, start, paused) => {
+                self.load(generation, segment.path.clone(), start, false, paused, Some(segment))?;
+            }
+            Command::QueueEditor(generation, segment) => {
+                let current = self.media.as_ref().and_then(|media| media.editor_segment.as_ref());
+                if generation == self.generation
+                    && current.is_some_and(|current| current.span.end == segment.span.start)
+                {
+                    let mut media = self.open_media(segment.path.clone(), false, Some(segment))?;
+                    media.seek(media.start_seconds() - media.source_start_seconds(), true)?;
+                    self.next_segment = Some(media);
+                }
             }
             Command::Seek(position, exact) => {
                 if let Some(media) = &mut self.media {
-                    self.state.position = media.seek(position, exact)?;
+                    let origin = media.source_start_seconds();
+                    self.state.position = origin + media.seek(position - origin, exact)?;
                     self.state.ended = false;
                     self.reset_audio();
                 }
             }
             Command::Step(forward) => {
                 if let Some(media) = &mut self.media {
-                    self.state.position = media.step(self.state.position, forward)?;
+                    let origin = media.source_start_seconds();
+                    self.state.position = origin + media.step(self.state.position - origin, forward)?;
                     self.state.ended = false;
                     self.state.paused = true;
                     self.reset_audio();
@@ -670,7 +750,7 @@ impl Playback {
                         media.refreshed = Instant::now() - REFRESH;
                         media.refresh(&self.mix)?;
                     }
-                    self.state.position = media.seek(media.frame_seconds(media.last_frame), true)?;
+                    self.state.position = media.source_start_seconds() + media.seek(media.frame_seconds(media.last_frame), true)?;
                     self.state.ended = false;
                     self.reset_audio();
                 }
@@ -679,7 +759,8 @@ impl Playback {
                 if self.state.paused != paused {
                     if !paused && self.state.ended {
                         if let Some(media) = &mut self.media {
-                            self.state.position = media.seek(0.0, true)?;
+                            let origin = media.source_start_seconds();
+                            self.state.position = origin + media.seek(media.start_seconds() - origin, true)?;
                         }
                         self.state.ended = false;
                     }
@@ -688,7 +769,7 @@ impl Playback {
                         if let Some(media) = &mut self.media {
                             if let Some(shown) = media.shown_frame {
                                 let next = media.neighbor(shown, true)?;
-                                self.state.next_frame_pos = (next > shown).then(|| media.frame_seconds(next));
+                                self.state.next_frame_pos = (next > shown).then(|| media.source_start_seconds() + media.frame_seconds(next));
                             }
                         }
                     }
@@ -709,12 +790,16 @@ impl Playback {
                 if let Some(media) = &mut self.media {
                     media.update_curves(&self.mix);
                 }
+                if let Some(media) = &mut self.next_segment {
+                    media.update_curves(&self.mix);
+                }
                 self.reset_audio();
             }
             Command::Mix(_) => {}
             Command::Clear(generation) => {
                 self.generation = generation;
                 self.media = None;
+                self.next_segment = None;
                 self.state = NativeState { paused: true, ..Default::default() };
                 self.reset_audio();
             }
@@ -728,13 +813,16 @@ impl Playback {
         self.last_tick = now;
         let Some(media) = &mut self.media else { return Ok(None) };
         media.refresh(&self.mix)?;
-        self.state.duration = media.duration;
+        self.state.duration = media.end_seconds();
         self.state.info = Some(media.info.clone());
         if let Some(shown) = media.shown_frame {
             self.state.last_frame = shown >= media.last_frame;
         }
         let playing = !self.state.paused && !media.seek_picture;
-        if playing && !media.audio.is_empty() && self.output.is_none() && now >= self.output_retry {
+        let use_audio = !media.audio.is_empty()
+            || self.next_segment.as_ref().is_some_and(|next| !next.audio.is_empty())
+            || (media.editor_segment.is_some() && self.output.is_some());
+        if playing && use_audio && self.output.is_none() && now >= self.output_retry {
             self.output_retry = now + Duration::from_secs(2);
             match AudioOutput::open(self.editor_preview) {
                 Ok(output) => {
@@ -749,7 +837,7 @@ impl Playback {
         }
         if playing {
             let updated = if let Some(out) = &mut self.output {
-                if media.audio.is_empty() {
+                if !use_audio {
                     Ok(None)
                 } else {
                     (|| -> Result<Option<f64>> {
@@ -758,11 +846,23 @@ impl Playback {
                         // Editor proxies can take longer to decode between audio refills.
                         let queue_ms = if self.editor_preview { AUDIO_BUFFER_MS } else { PLAYER_QUEUE_MS };
                         let desired = out.capacity.min(OUT_RATE * queue_ms / 1_000);
-                        let remaining = ((media.duration * RATE - self.next_audio) / self.speed)
+                        let end = self.next_segment.as_ref().map_or_else(|| media.end_seconds(), Media::end_seconds);
+                        let remaining = ((end * RATE - self.next_audio) / self.speed)
                             .max(0.0).ceil() as u32;
                         let frames = desired.saturating_sub(padding).min(remaining);
                         if frames >= OUT_RATE / 200 || (frames > 0 && remaining == frames) {
-                            let pcm = media.pcm(self.next_audio, self.speed, frames as usize, self.volume)?;
+                            let until_boundary = ((media.end_seconds() * RATE - self.next_audio) / self.speed)
+                                .max(0.0).ceil() as u32;
+                            let first_frames = frames.min(until_boundary);
+                            let mut pcm = if first_frames > 0 {
+                                media.pcm(self.next_audio - media.source_start_frames(), self.speed, first_frames as usize, self.volume)?
+                            } else {
+                                Vec::new()
+                            };
+                            if let Some(next) = self.next_segment.as_mut().filter(|_| first_frames < frames) {
+                                let at = self.next_audio + f64::from(first_frames) * self.speed - next.source_start_frames();
+                                pcm.extend(next.pcm(at, self.speed, (frames - first_frames) as usize, self.volume)?);
+                            }
                             out.write(&pcm)?;
                             self.next_audio += frames as f64 * self.speed;
                         }
@@ -782,24 +882,34 @@ impl Playback {
                     self.state.position + elapsed * self.speed
                 }
             };
-            self.state.position = pos.clamp(self.state.position, media.duration.max(self.state.position));
-            if !media.live && self.state.position >= media.duration {
-                self.state.ended = true;
-                self.state.paused = true;
-                if let Some(out) = &mut self.output {
-                    out.reset();
+            let end = self.next_segment.as_ref().map_or_else(|| media.end_seconds(), Media::end_seconds);
+            self.state.position = pos.clamp(self.state.position, end.max(self.state.position));
+            if self.state.position >= media.end_seconds() {
+                if let Some(next) = self.next_segment.take() {
+                    // Audio for the successor can already be in the same WASAPI queue.
+                    *media = next;
+                    self.state.duration = media.end_seconds();
+                    self.state.editor_segment_start = media.editor_segment.as_ref().map(|segment| segment.span.start);
+                    self.state.audio_tracks = media.audio.len();
+                    self.state.info = Some(media.info.clone());
+                } else if !media.live && !media.awaits_successor() {
+                    self.state.ended = true;
+                    self.state.paused = true;
+                    if let Some(out) = &mut self.output {
+                        out.reset();
+                    }
                 }
             }
         }
         if !playing && !media.seek_picture {
             return Ok(None);
         }
-        let Some(frame) = media.picture(self.state.position)? else { return Ok(None) };
+        let Some(frame) = media.picture(self.state.position - media.source_start_seconds())? else { return Ok(None) };
         let pts = ((frame.pts_hns as f64 / VIDEO_CLOCK) * f64::from(media.reader.tracks[media.video].timescale)).round() as i64;
         media.shown_frame = Some(pts.max(0));
         self.state.next_frame_pos = if self.state.paused {
             let next = media.neighbor(pts.max(0), true)?;
-            (next > pts).then(|| media.frame_seconds(next))
+            (next > pts).then(|| media.source_start_seconds() + media.frame_seconds(next))
         } else {
             None
         };
@@ -809,7 +919,7 @@ impl Playback {
         let height = frame.height as usize;
         let rgba = rgba_from_nv12(&frame);
         self.serial += 1;
-        Ok(Some(VideoFrame { serial: self.serial, at_seconds: media.frame_seconds(pts), width, height, rgba }))
+        Ok(Some(VideoFrame { serial: self.serial, at_seconds: media.source_start_seconds() + media.frame_seconds(pts), width, height, rgba }))
     }
 }
 
@@ -887,6 +997,7 @@ fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context, editor
                 playback.state.paused = true;
                 playback.state.loaded = false;
                 playback.media = None;
+                playback.next_segment = None;
                 playback.reset_audio();
                 changed = true;
                 None

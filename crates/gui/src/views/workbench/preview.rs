@@ -1,6 +1,6 @@
 //! A composed preview and export worker. Both use the same renderer.
 use super::{availability::Availability, seconds, ticks};
-use crate::{native_player::NativePlayer, theme};
+use crate::{native_player::{EditorSegment, NativePlayer}, theme};
 use anyhow::{bail, Context as _, Result};
 use cv_core::editor::{frame_number, frame_tick, preview_frame, Id, Project, Source, Span, TICKS_PER_SECOND};
 use cv_media::editor::{self, RenderControl};
@@ -19,6 +19,8 @@ use std::{
 };
 
 const PROXY_LENGTH: u64 = 12 * TICKS_PER_SECOND;
+const OPENING_PROXY_LENGTH: u64 = 4 * TICKS_PER_SECOND;
+const PROXY_HANDLE_MS: u64 = 150;
 const THUMBNAIL_EDGE: usize = 640;
 const THUMBNAIL_CACHE_SIZE: usize = 4;
 const THUMBNAIL_SOURCE_LIMIT: usize = 8;
@@ -27,28 +29,25 @@ static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 mod tests;
 
-struct Worker {
+struct Worker<T> {
     control: Arc<RenderControl>,
-    result: Receiver<Result<PathBuf>>,
+    result: Receiver<Result<T>>,
 }
 
-impl Worker {
-    fn spawn(ctx: &egui::Context, name: &str, run: impl FnOnce(&RenderControl) -> Result<PathBuf> + Send + 'static, clean_abandoned: bool) -> Result<Self> {
+impl<T: Send + 'static> Worker<T> {
+    fn spawn(ctx: &egui::Context, name: &str, run: impl FnOnce(&RenderControl) -> Result<T> + Send + 'static) -> Result<Self> {
         let control = Arc::new(RenderControl::default());
         let worker_control = Arc::clone(&control);
         let (tx, result) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::Builder::new().name(name.into()).spawn(move || {
-            let completed = tx.send(run(&worker_control));
-            if clean_abandoned {
-                if let Err(mpsc::SendError(Ok(path))) = completed { let _ = fs::remove_file(path); }
-            }
+            let _ = tx.send(run(&worker_control));
             wake.request_repaint();
         })?;
         Ok(Self { control, result })
     }
 
-    fn result(&self) -> Option<Result<PathBuf>> {
+    fn result(&self) -> Option<Result<T>> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -57,30 +56,23 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+impl<T> Drop for Worker<T> {
     fn drop(&mut self) {
         self.control.cancel();
     }
 }
 
-struct Proxy {
-    span: Span,
-    path: PathBuf,
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.path); }
-}
-
 struct ProxyTask {
-    span: Span,
-    worker: Worker,
+    revision: u64,
+    cancelled: bool,
+    worker: Worker<Arc<EditorSegment>>,
 }
 
-impl Drop for ProxyTask {
-    fn drop(&mut self) {
+impl ProxyTask {
+    fn cancel(&mut self) {
+        if self.cancelled { return; }
+        self.cancelled = true;
         self.worker.control.cancel();
-        if let Some(Ok(path)) = self.worker.result() { let _ = fs::remove_file(path); }
     }
 }
 
@@ -162,7 +154,8 @@ pub(super) struct Preview {
     texture: Option<egui::TextureHandle>,
     serial: Option<u64>,
     displayed: Option<(u64, u64)>,
-    proxy: Option<Proxy>,
+    proxy: Option<Arc<EditorSegment>>,
+    next_proxy: Option<Arc<EditorSegment>>,
     task: Option<ProxyTask>,
     thumbnail: Option<ThumbnailTask>,
     thumbnail_cache: VecDeque<(ThumbnailKey, Arc<ThumbnailImage>)>,
@@ -170,7 +163,6 @@ pub(super) struct Preview {
     error: Option<String>,
     offline_source: Option<Id>,
     playing: bool,
-    pending_play: bool,
     wait_seek: Option<(u64, Instant)>,
     next_thumb: Option<Instant>,
 }
@@ -185,7 +177,7 @@ impl Preview {
 
     pub(super) fn pause(&mut self) {
         self.playing = false;
-        self.pending_play = false;
+        if let Some(task) = &mut self.task { task.cancel(); }
         if let Some(player) = &self.player { player.set_paused(true); }
     }
 
@@ -204,7 +196,7 @@ impl Preview {
         self.pause();
         if let Some(player) = &self.player { player.clear(); }
         self.proxy = None;
-        self.task = None;
+        self.next_proxy = None;
         self.texture = None;
         self.displayed = None;
         self.serial = None;
@@ -217,100 +209,121 @@ impl Preview {
         self.next_thumb = None;
     }
 
-    pub(super) fn start(&mut self, ctx: &egui::Context, project: &Project, _revision: u64, at: u64) {
+    fn promote_proxy(&mut self) {
+        if let Some((next, player)) = self.next_proxy.as_ref().zip(self.player.as_ref()) {
+            if player.state().editor_segment_start == Some(next.span.start) {
+                self.proxy = self.next_proxy.take();
+            }
+        }
+    }
+
+    fn load_proxy(&mut self, ctx: &egui::Context, proxy: Arc<EditorSegment>, at: u64, paused: bool) {
+        let player = self.player.get_or_insert_with(|| NativePlayer::for_editor(ctx.clone()));
+        player.load_editor_segment(proxy.clone(), seconds(at), paused);
+        self.proxy = Some(proxy);
+        self.next_proxy = None;
+        self.serial = None;
+        self.wait_seek = Some((at, Instant::now()));
+    }
+
+    pub(super) fn start(&mut self, ctx: &egui::Context, project: &Project, revision: u64, at: u64) {
         self.playing = true;
         self.error = None;
-        if self.proxy.as_ref().is_some_and(|proxy| in_span(proxy.span, at, project.duration())) {
-            if let Some(player) = &self.player {
-                let proxy = self.proxy.as_ref().unwrap();
-                player.seek(relative_time(proxy.span, at), true);
+        self.promote_proxy();
+        if let Some((proxy, player)) = self.proxy.as_ref().zip(self.player.as_ref()) {
+            if in_span(proxy.span, at, project.duration()) {
+                player.seek(seconds(at), true);
                 player.set_paused(false);
                 self.wait_seek = Some((at, Instant::now()));
+                return;
             }
+        }
+        if let Some(next) = self.next_proxy.take().filter(|segment| in_span(segment.span, at, project.duration())) {
+            self.load_proxy(ctx, next, at, false);
             return;
         }
-        self.pending_play = true;
-        self.ensure_proxy(ctx, project, at);
+        if let Some(task) = &mut self.task { task.cancel(); }
+        if let Some(player) = &self.player { player.clear(); }
+        self.proxy = None;
+        self.ensure_proxy(ctx, project, revision, at);
     }
 
     pub(super) fn seek(&mut self, ctx: &egui::Context, project: &Project, _revision: u64, at: u64) {
         self.pause();
         self.error = None;
+        self.promote_proxy();
         let target = preview_time(project, at);
         if let Some((proxy, player)) = self.proxy.as_ref().zip(self.player.as_ref()) {
             if in_span(proxy.span, target, project.duration()) {
-                player.seek(relative_time(proxy.span, target), true);
+                player.seek(seconds(target), true);
                 self.wait_seek = Some((target, Instant::now()));
                 return;
             }
         }
+        if let Some(next) = self.next_proxy.take().filter(|segment| in_span(segment.span, target, project.duration())) {
+            self.load_proxy(ctx, next, target, true);
+            return;
+        }
         if let Some(player) = &self.player { player.clear(); }
         self.proxy = None;
         self.serial = None;
-        self.task = None;
         self.next_thumb = Some(Instant::now());
         ctx.request_repaint();
     }
 
     pub(super) fn poll(&mut self, ctx: &egui::Context, project: &Project, revision: u64, at: &mut u64, availability: &mut Availability) {
         if self.offline_source.is_some_and(|id| !availability.missing(id)) { self.invalidate(ctx); }
-        if project.duration() == 0 { return; }
+        if let Some(task) = &mut self.task {
+            if task.revision != revision { task.cancel(); }
+        }
         if let Some(result) = self.task.as_ref().and_then(|task| task.worker.result()) {
             let task = self.task.take().unwrap();
-            match result {
-                Ok(path) => {
-                    self.proxy = Some(Proxy { span: task.span, path });
-                    let proxy = self.proxy.as_ref().unwrap();
-                    let player = self.player.get_or_insert_with(|| NativePlayer::for_editor(ctx.clone()));
-                    let should_play = self.playing && self.pending_play;
-                    let target = if should_play { *at } else { preview_time(project, *at) };
-                    player.load(proxy.path.clone(), relative_time(proxy.span, target), false, !should_play);
-                    self.pending_play = false;
-                    self.serial = None;
-                    self.wait_seek = Some((target, Instant::now()));
-                }
-                Err(error) => {
-                    self.playing = false;
-                    self.pending_play = false;
-                    self.report_error(project, &error, availability);
+            if !task.cancelled && self.playing {
+                match result {
+                    Ok(next) => {
+                        if let Some(player) = self.player.as_ref().filter(|_| self.proxy.is_some()) {
+                            player.queue_editor_segment(next.clone());
+                            self.next_proxy = Some(next);
+                        } else {
+                            self.load_proxy(ctx, next, *at, false);
+                        }
+                    }
+                    Err(error) => {
+                        self.pause();
+                        self.report_error(project, &error, availability);
+                    }
                 }
             }
         }
-
-        if let Some((_, player)) = self.proxy.as_ref().zip(self.player.as_ref()) {
+        if project.duration() == 0 { return; }
+        self.promote_proxy();
+        if let Some(player) = self.player.as_ref().filter(|_| self.proxy.is_some()) {
             let state = player.state();
             if let Some(error) = state.error {
-                self.playing = false;
+                self.pause();
                 self.error = Some(format!("Playback: {error}"));
                 return;
             }
             if let Some(frame) = player.frame().filter(|frame| self.serial != Some(frame.serial)) {
                 let image = egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.rgba);
                 self.serial = Some(frame.serial);
-                self.displayed = self.proxy.as_ref().map(|p| (revision, p.span.start.saturating_add(ticks(frame.at_seconds))));
+                self.displayed = Some((revision, ticks(frame.at_seconds)));
                 self.set_image(ctx, image);
             }
             if self.playing && state.loaded {
-                let span = self.proxy.as_ref().unwrap().span;
-                let current = span.start.saturating_add(ticks(state.position)).min(span.end);
+                let current = ticks(state.position).min(project.duration());
                 let waiting = self.wait_seek.is_some_and(|(target, since)| {
                     current.abs_diff(target) > TICKS_PER_SECOND / 5 && since.elapsed() < Duration::from_millis(380)
                 });
                 if !waiting {
                     self.wait_seek = None;
-                    if state.ended {
-                        *at = span.end;
-                        if *at < project.duration() {
-                            self.pending_play = true;
-                            self.ensure_proxy(ctx, project, *at);
-                        } else { self.pause(); }
-                    } else {
-                        *at = current;
-                    }
+                    *at = current;
+                    if state.ended { self.pause(); }
                 }
             }
         }
 
+        if self.playing { self.ensure_proxy(ctx, project, revision, *at); }
         if let Some(result) = self.thumbnail.as_ref().and_then(|task| match task.result.try_recv() {
             Ok(result) => Some(Some(result)),
             Err(TryRecvError::Empty) => None,
@@ -360,30 +373,33 @@ impl Preview {
         self.error = Some(format!("Preview failed: {details}"));
     }
 
-    fn ensure_proxy(&mut self, ctx: &egui::Context, project: &Project, at: u64) {
+    fn ensure_proxy(&mut self, ctx: &egui::Context, project: &Project, revision: u64, at: u64) {
         let total = project.duration();
-        if total == 0 { return; }
-        let span = playback_span(total, at, project.canvas.fps);
-        if self.task.as_ref().is_some_and(|task| task.span.start == span.start && task.span.end == span.end) { return; }
-        if let Some(player) = &self.player { player.clear(); }
-        self.proxy = None;
-        self.task = None;
+        if total == 0 || self.task.is_some() || self.next_proxy.is_some() { return; }
+        let fps = project.canvas.fps;
+        let span = if let Some(proxy) = &self.proxy {
+            let Some(next) = successor_span(total, proxy.span.end, fps) else { return; };
+            next
+        } else {
+            opening_span(total, at, fps)
+        };
+        let rendered = render_span(span, total, fps);
         let project = project.clone();
         let task = Worker::spawn(ctx, "clipvault-editor-preview", move |control| {
             let folder = cv_core::paths::data_dir().join("editor-preview");
             fs::create_dir_all(&folder)?;
-            let output = unique_output(&folder, "mp4");
-            let segment = if span.start == 0 && span.end == project.duration() { project } else { project.slice(span)? };
-            let result = editor::render(&segment, &output, control);
-            if result.is_err() { let _ = fs::remove_file(&output); }
-            result.map(|_| output)
-        }, true);
+            let proxy = Arc::new(EditorSegment {
+                span, render_start: rendered.start, project_end: total, path: unique_output(&folder, "mp4"),
+            });
+            let segment = if rendered.start == 0 && rendered.end == total { project } else { project.slice(rendered)? };
+            editor::render(&segment, &proxy.path, control)?;
+            Ok(proxy)
+        });
         match task {
-            Ok(worker) => self.task = Some(ProxyTask { span, worker }),
+            Ok(worker) => self.task = Some(ProxyTask { revision, cancelled: false, worker }),
             Err(error) => {
-                self.playing = false;
-                self.pending_play = false;
-                self.error = Some(format!("Could not start preview: {error:#}"));
+                self.pause();
+                self.error = Some(format!("Could not start preview: {error}"));
             }
         }
     }
@@ -441,7 +457,9 @@ impl Preview {
         }
         let message = if let Some(error) = &self.error {
             Some((error.clone(), theme::DANGER))
-        } else if let Some(task) = &self.task {
+        } else if let Some(task) = self.task.as_ref().filter(|task| {
+            self.playing && !task.cancelled && self.proxy.as_ref().is_none_or(|proxy| at >= proxy.span.end)
+        }) {
             Some((format!("Preparing playback… {:.0}%", task.worker.control.progress() * 100.0), accent))
         } else if project.duration() == 0 {
             Some(("Add media or a title".into(), theme::TEXT_DIM))
@@ -501,8 +519,40 @@ fn in_span(span: Span, at: u64, duration: u64) -> bool {
     at >= span.start && (at < span.end || at == duration && span.end == duration)
 }
 
-fn relative_time(span: Span, at: u64) -> f64 {
-    seconds(at.clamp(span.start, span.end.saturating_sub(1)) - span.start)
+fn opening_span(total: u64, at: u64, fps: u32) -> Span {
+    let frame = TICKS_PER_SECOND.div_ceil(u64::from(fps.max(1)));
+    if total < PROXY_LENGTH + frame { return Span { start: 0, end: total }; }
+    // Whole-second bounds are on the original picture grid at every supported frame rate.
+    let mut start = at.min(total.saturating_sub(1)) / TICKS_PER_SECOND * TICKS_PER_SECOND;
+    if total.saturating_sub(start) < frame { start = start.saturating_sub(TICKS_PER_SECOND); }
+    let limit = start.saturating_add(OPENING_PROXY_LENGTH);
+    let end = if total.saturating_sub(limit) < frame { total } else { limit };
+    Span { start, end }
+}
+
+fn successor_span(total: u64, start: u64, fps: u32) -> Option<Span> {
+    if start >= total { return None; }
+    let mut end = playback_span(total, start, fps).end;
+    if end < total && end.saturating_sub(start) < OPENING_PROXY_LENGTH {
+        // A short middle segment would leave too little time to render its successor.
+        let limit = start.saturating_add(PROXY_LENGTH);
+        let frame = TICKS_PER_SECOND.div_ceil(u64::from(fps.max(1)));
+        end = if total.saturating_sub(limit) < frame { total } else { limit };
+    }
+    Some(Span { start, end })
+}
+
+/// Decode through both sides of every internal join, away from AAC priming
+/// and padding. Keep the rendered picture on the project frame grid.
+fn render_span(span: Span, total: u64, fps: u32) -> Span {
+    let frames = (u64::from(fps.max(1)) * PROXY_HANDLE_MS).div_ceil(1_000);
+    let start = frame_tick(frame_number(span.start, fps).saturating_sub(frames), fps);
+    let end = if span.end == total {
+        total
+    } else {
+        frame_tick(frame_number(span.end, fps).saturating_add(frames), fps).min(total)
+    };
+    Span { start, end }
 }
 
 pub(super) enum ExportStatus {
@@ -513,7 +563,7 @@ pub(super) enum ExportStatus {
 
 #[derive(Default)]
 pub(super) struct Export {
-    task: Option<Worker>,
+    task: Option<Worker<PathBuf>>,
     completed: Option<Result<PathBuf>>,
     filename: String,
 }
@@ -532,7 +582,7 @@ impl Export {
         self.task = Some(Worker::spawn(ctx, "clipvault-editor-export", move |control| {
             editor::render(&project, &destination, control)?;
             Ok(destination)
-        }, false)?);
+        })?);
         Ok(())
     }
 

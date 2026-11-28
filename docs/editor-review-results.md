@@ -108,4 +108,8 @@ The native AAC reader previously placed all three cues 1,024 samples (21.33 ms) 
 
 On the two-angle edit, retaining the last four paused frames cut a repeated worker seek through texture upload from 93.55 ms median to 0.60 ms, and from 109.51 ms maximum to 1.14 ms. Every cached frame matched a fresh decode. Across eight actual keyboard inputs in the packaged ccdd34d GUI, the median time until the correct-angle screenshot was 193.5 ms. The first uncached seek took 327 ms and the repeated seeks took 155–204 ms, including input and PNG capture. The cache holds at most 6.25 MiB of pixels and discards old results after a project edit, relink or reset. File availability is checked again before reusing a frame.
 
+On a 26-second edit with a continuous synthetic soundtrack, process-only audio capture previously showed 620 ms and 610 ms of silence at preview render boundaries. With one segment prepared ahead, the same edit played continuously for 26.00 seconds. At the three joins, the captured audio matched the full export with zero measured sample lag and an RMS level difference below 0.001 dB. The test observed at most two completed preview files. A slow computer can still pause at a boundary if the next segment takes longer to render than the current segment takes to play.
+
+A 16-second stereo WAV produced 26,416 bytes of waveform data in 112 ms in an unoptimized build. Synthetic accents appeared at the expected times for WAV, MP3, M4A/AAC, FLAC, WMA and standalone AAC on this machine. One background worker handles visible sound assets. Leaving the Editor cancels analysis.
+
 [Editing briefs](editor-challenges.md) · [Editor features](editor-features.md)
