@@ -87,9 +87,9 @@ const GUIDES: &[Guide] = &[
         "For a music bed, select the audio file and the Music lane. The Add button shows the exact insertion time. Open its arrow and choose Start at 00:00 to lay the bed under the whole sequence.",
         "For a sound crossfade, overlap the end of one sound with the start of another. Set Fade out on the first and Fade in on the second to the overlap length, then Apply Changes on each. For a one-second crossfade ending at 6.00 s, start the incoming sound at 5.00 s.",
         "For a sharp hit, place a short effect on the Effects lane at the cut time. Play across the edit and check the exported MP4."] },
-    Guide { section: "Pictures", title: "Make a portrait or square montage", terms: "vertical portrait horizontal landscape aspect 9:16 16:9 square canvas resolution still photo montage social fit fill crop reframe zoom in focus subject keep right-side detail scoreboard left right top bottom edges framing letterbox letterboxing black bars pillarbox border",
+    Guide { section: "Pictures", title: "Make a portrait or square montage", terms: "vertical portrait horizontal landscape aspect 9:16 16:9 square canvas resolution still photo montage social fit fill crop reframe zoom in focus subject keep right-side detail scoreboard left right top bottom edges framing letterbox letterboxing black bars pillarbox border fps frame rate",
         intro: "Choose the output shape first so you can check how landscape footage and portrait stills fit inside it.",
-        steps: &["In Project Settings choose a portrait or square Canvas, then Apply Project Settings. The 1080 × 1920 portrait preset is full HD. Add pictures and videos in viewing order.",
+        steps: &["In Project Settings choose a portrait or square Canvas, then Apply Project Settings. The 1080 × 1920 portrait preset is full HD. To set the output frame rate, open the fps button above Preview and choose a rate, such as 24 fps. Add pictures and videos in viewing order.",
         "Select a still, click its Duration value in the Inspector, press Ctrl+A, type the exact length in seconds (for example 1.50), then press Enter to apply. For a video, choose Picture in the Inspector. Under Framing, Fit keeps the whole source visible and can leave black bars. Fill crops the picture to cover the canvas.",
         "With Fill selected, move Horizontal Focus toward the right to keep a right-side detail, such as a scoreboard or a speaker at the edge. Move it left to keep the opposite side. Vertical Focus moves the crop up or down. Choose Apply Changes. Drag the divider below Preview for a larger picture alongside the Inspector, or choose Expand Preview to check the whole composition. Each shot keeps its own framing.",
         "For an opener, choose + Title and select Beginning. Check text, framing and the final image in Preview.",
@@ -335,6 +335,17 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(GUIDES[state.topic].title, title, "search for {query}");
         }
+    }
+
+    #[test]
+    fn portrait_guide_contains_the_preview_frame_rate_shortcut() {
+        let ctx = egui::Context::default();
+        let mut state = Wiki { query: "portrait 24 fps".to_owned(), ..Wiki::default() };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, &mut state));
+        output.textures_delta.clear();
+        let guide = &GUIDES[state.topic];
+        assert_eq!(guide.title, "Make a portrait or square montage");
+        assert!(guide.steps.iter().any(|step| step.contains("fps button above Preview")));
     }
 
     #[test]

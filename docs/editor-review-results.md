@@ -7,10 +7,10 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | Editing job | Latest score | Last independently checked result |
 | --- | ---: | --- |
 | Single-frame correction | 100/100 | All 99 retained source numbers and timestamps matched. |
-| Media handoff and relink | 98/100 | Moved project, restored sources, export and original hashes passed. Wiki missed “publish”. |
+| Media handoff and relink | 97/100 | Both packaged cameras reopened using relative links. The 175-frame master and all hashes passed. The reviewer requested a relink receipt and guidance for redirecting a source that was still online. |
 | Client revision | 99/100 | Undo, alternate card duration, both cameras and audio passed. Wiki missed “move chapter card”. |
 | Location sound | 99/100 | All three onsets, half gain and the silent tail passed. Selecting Camera audio left Gain below the Inspector viewport. |
-| Portrait montage | 96/100 | All 234 frames and the exact final hold passed. Inspector scrolling and crop help caused friction. |
+| Portrait montage | 97/100 | All 270 frames matched in the 24 fps portrait master, including the scoreboard crop and 54-frame portrait hold. Inspector framing and rate controls and the portrait guide needed fewer steps. |
 | Long assembly | 99/100 | The 6,405-frame master passed inspection. Finding a late shot and stepping from the compact workspace required extra interaction. |
 | Accessible screening | 98/100 | All 225 bilingual caption frames matched the SRT. The held last picture and exclusive end needed clearer feedback. |
 | Narrated tutorial | 99/100 | Both versions aligned. The reviewer measured a startup difference against another AAC decoder. |

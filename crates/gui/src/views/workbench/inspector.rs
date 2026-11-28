@@ -28,6 +28,7 @@ pub(super) struct Inspector {
 
 impl Workbench {
     pub(super) fn inspector(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 3.0;
         let mut state = std::mem::take(&mut self.inspector);
         let selection_changed = state.selection != self.selected;
         let revision_changed = state.revision != Some(self.revision);
@@ -112,8 +113,6 @@ impl Workbench {
 
     fn project_properties(&mut self, ui: &mut Ui, state: &mut Inspector, show_apply: bool) {
         let Some(canvas) = &mut state.canvas else { return; };
-        ui.label("Project Name");
-        ui.add(egui::TextEdit::singleline(&mut state.name).desired_width(ui.available_width()));
         let sizes = [
             ("Landscape · 720p", (1280, 720)),
             ("Landscape · 1080p", (1920, 1080)),
@@ -123,15 +122,31 @@ impl Workbench {
         ];
         let mut size = (canvas.width, canvas.height);
         let size_label = sizes.iter().find(|(_, dims)| *dims == size).map(|(name, _)| *name).unwrap_or("Custom");
-        ui.label("Canvas");
-        egui::ComboBox::from_id_salt("editor-canvas").selected_text(size_label).show_ui(ui, |ui| {
-            for (name, dims) in sizes { ui.selectable_value(&mut size, dims, name); }
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Canvas");
+            egui::ComboBox::from_id_salt("editor-canvas")
+                .width(148.0)
+                .selected_text(size_label)
+                .show_ui(ui, |ui| {
+                    for (name, dims) in sizes { ui.selectable_value(&mut size, dims, name); }
+                })
+                .response
+                .labelled_by(label.id);
         });
         (canvas.width, canvas.height) = size;
-        ui.label("Frame Rate");
-        egui::ComboBox::from_id_salt("editor-fps").selected_text(format!("{} fps", canvas.fps)).show_ui(ui, |ui| {
-            for fps in [24, 25, 30, 60] { ui.selectable_value(&mut canvas.fps, fps, format!("{fps} fps")); }
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Frame Rate");
+            egui::ComboBox::from_id_salt("editor-fps")
+                .width(88.0)
+                .selected_text(format!("{} fps", canvas.fps))
+                .show_ui(ui, |ui| {
+                    for fps in [24, 25, 30, 60] { ui.selectable_value(&mut canvas.fps, fps, format!("{fps} fps")); }
+                })
+                .response
+                .labelled_by(label.id);
         });
+        ui.label("Project Name");
+        ui.add(egui::TextEdit::singleline(&mut state.name).desired_width(ui.available_width()));
         if show_apply && ui.button("Apply Project Settings").clicked() {
             self.apply_project_settings(ui.ctx(), state);
         }
@@ -196,10 +211,10 @@ impl Workbench {
                         *output = *input + duration;
                     }
                 }
-                ui.label(RichText::new(format!("Timeline start {}", clock(at))).small().color(theme::TEXT_DIM));
                 if matches!(source, Source::Asset(_)) && !(timed_video && state.camera_audio) {
                     visual_transform_fields(ui, visual_transform);
                 }
+                ui.label(RichText::new(format!("Timeline start {}", clock(at))).small().color(theme::TEXT_DIM));
             }
             Properties::Sound { role, at, input, output, gain, fade } => {
                 let Selection::Sound(id) = selection else { return; };
@@ -435,6 +450,7 @@ fn framing_fields(ui: &mut Ui, transform: &mut VisualTransform) {
         let mut fill = matches!(transform.framing, Framing::Fill { .. });
         let was_fill = fill;
         egui::ComboBox::from_id_salt("editor-shot-framing")
+            .width(88.0)
             .selected_text(if fill { "Fill" } else { "Fit" })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut fill, false, "Fit").on_hover_text("Show the whole picture");
@@ -451,17 +467,19 @@ fn framing_fields(ui: &mut Ui, transform: &mut VisualTransform) {
         }
     });
     if let Framing::Fill { horizontal, vertical } = &mut transform.framing {
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(30.0, 180.0);
-            for (label, value, hint) in [
-                ("Horizontal Focus", horizontal, "0% left · 50% center · 100% right"),
-                ("Vertical Focus", vertical, "0% top · 50% center · 100% bottom"),
-            ] {
+        let inline = ui.available_width() >= 204.0;
+        for (label, value, hint) in [
+            ("Horizontal Focus", horizontal, "0% left · 50% center · 100% right"),
+            ("Vertical Focus", vertical, "0% top · 50% center · 100% bottom"),
+        ] {
+            let field = |ui: &mut Ui| {
                 let axis = ui.label(label);
+                ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(30.0, 180.0);
                 ui.add(egui::Slider::new(value, 0..=100).suffix("%"))
                     .labelled_by(axis.id).on_hover_text(hint);
-            }
-        });
+            };
+            if inline { ui.horizontal(field); } else { ui.scope(field); }
+        }
     }
 }
 
@@ -489,7 +507,13 @@ mod tests {
         preview_y: f32,
         offset: f32,
         focus_y: Option<f32>,
-        gain_visible: bool,
+        visible_text: Vec<String>,
+    }
+
+    impl View {
+        fn shows(&self, label: &str) -> bool {
+            self.visible_text.iter().any(|text| text == label)
+        }
     }
 
     struct Fixture {
@@ -520,8 +544,11 @@ mod tests {
             for shot in &mut project.shots {
                 shot.visual_transform.framing = Framing::Fill { horizontal: 50, vertical: 50 };
             }
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            theme::apply(&ctx, theme::TEXT, 1.0);
             Self {
-                ctx: egui::Context::default(),
+                ctx,
                 editor,
                 second,
                 height: 176.0,
@@ -557,13 +584,16 @@ mod tests {
                 egui::Shape::Text(text) if text.galley.text() == "Horizontal Focus" => Some(text.pos.y),
                 _ => None,
             });
-            // DragValue paints its numeric value and unit separately.
-            let gain_visible = ["Gain", "100", "%"].iter().all(|label| output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.galley.text() == *label && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
-            }));
+            let visible_text = output.shapes.iter().filter_map(|shape| {
+                match &shape.shape {
+                    egui::Shape::Text(text) if shape.clip_rect.contains_rect(text.visual_bounding_rect()) => {
+                        Some(text.galley.text().to_owned())
+                    }
+                    _ => None,
+                }
+            }).collect();
             output.textures_delta.clear();
-            View { preview_y, offset, focus_y, gain_visible }
+            View { preview_y, offset, focus_y, visible_text }
         }
     }
 
@@ -633,7 +663,46 @@ mod tests {
             fixture.height = height;
             let view = fixture.frame(Vec::new());
             assert_eq!(view.offset, 0.0);
-            assert!(view.gain_visible, "Camera gain hidden at {width} by {height}");
+            // DragValue paints its numeric value and unit separately.
+            for label in ["Gain", "100", "%"] {
+                assert!(view.shows(label), "{label} hidden at {width} by {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn portrait_canvas_and_frame_rate_are_visible_without_scrolling() {
+        let mut fixture = Fixture::new();
+        fixture.height = 210.0;
+        fixture.editor.selected = None;
+        fixture.editor.history.project.canvas.width = 1080;
+        fixture.editor.history.project.canvas.height = 1920;
+        fixture.editor.history.project.canvas.fps = 24;
+
+        let view = fixture.frame(Vec::new());
+        assert_eq!(view.offset, 0.0);
+        for label in ["Canvas", "Portrait · 1080 × 1920", "Frame Rate", "24 fps"] {
+            assert!(view.shows(label), "{label} is clipped in Project Settings");
+        }
+    }
+
+    #[test]
+    fn portrait_picture_exposes_trim_and_both_fill_focus_controls_without_scrolling() {
+        let mut fixture = Fixture::new();
+        fixture.height = 258.0;
+        fixture.editor.history.project.shots[0].visual_transform.framing =
+            Framing::Fill { horizontal: 100, vertical: 50 };
+
+        let view = fixture.frame(Vec::new());
+        assert_eq!(view.offset, 0.0);
+        for label in ["Source In", "Source Out", "Framing", "Fill", "Horizontal Focus", "100"] {
+            assert!(view.shows(label), "{label} is clipped in compact Picture");
+        }
+        fixture.height = 300.0;
+        let view = fixture.frame(Vec::new());
+        assert_eq!(view.offset, 0.0);
+        for label in ["Vertical Focus", "50"] {
+            assert!(view.shows(label), "{label} is clipped in Picture");
         }
     }
 
