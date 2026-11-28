@@ -18,6 +18,7 @@ pub(super) fn video(
     reader: &Mp4Reader,
     index: usize,
     packets: &[Sample],
+    duplicate_order: Option<&[usize]>,
     path: &Path,
     fps: u32,
     frames: usize,
@@ -47,21 +48,69 @@ pub(super) fn video(
     };
     let edit = track.edit.map_or(0, |(start, _)| start);
     let scale = i128::from(track.timescale);
-    for packet in packets {
+    let source_time = |packet: &Sample| {
+        Ok(i64::try_from(((i128::from(packet.pts()) - i128::from(edit)) * i128::from(TICKS_PER_SECOND)
+            + scale / 2).div_euclid(scale))?)
+    };
+    let mut times = duplicate_order
+        .map(|order| DuplicateTimes::new(packets, order, fps, source_time)).transpose()?;
+    for (index, packet) in packets.iter().enumerate() {
         control.check()?;
         if packet.size == 0 {
             continue;
         }
-        let time = i64::try_from(((i128::from(packet.pts()) - i128::from(edit)) * i128::from(TICKS_PER_SECOND)
-            + scale / 2).div_euclid(scale))?;
-        for frame in decoder.decode(&reader.read(packet)?, time)? {
+        let decode_time = match &times {
+            Some(times) => times.input[index],
+            None => source_time(packet)?,
+        };
+        for mut frame in decoder.decode(&reader.read(packet)?, decode_time)? {
+            if let Some(times) = &mut times { times.restore(&mut frame)?; }
             encoder.accept(frame, control)?;
         }
     }
-    for frame in decoder.drain()? {
+    for mut frame in decoder.drain()? {
+        if let Some(times) = &mut times { times.restore(&mut frame)?; }
         encoder.accept(frame, control)?;
     }
+    if let Some(times) = times {
+        ensure!(times.next == times.presentation.len(), "The decoder omitted a native picture");
+    }
     encoder.finish(control)
+}
+
+// Media Foundation can synthesize a later timestamp when two compressed
+// pictures share a PTS. Decode with unique times in presentation order so
+// both pictures keep their actual container time for grid resampling.
+struct DuplicateTimes {
+    input: Vec<i64>,
+    presentation: Vec<i64>,
+    step: i64,
+    next: usize,
+}
+
+impl DuplicateTimes {
+    fn new(
+        packets: &[Sample], order: &[usize], fps: u32, source_time: impl Fn(&Sample) -> Result<i64>,
+    ) -> Result<Self> {
+        let step = TICKS_PER_SECOND.div_ceil(u64::from(fps)) as i64;
+        let mut input = vec![0; packets.len()];
+        let mut presentation = Vec::with_capacity(order.len());
+        for &index in order {
+            if packets[index].size == 0 { continue; }
+            input[index] = (presentation.len() as i64).checked_mul(step).context("Decoder time is too large")?;
+            presentation.push(source_time(&packets[index])?);
+        }
+        Ok(Self { input, presentation, step, next: 0 })
+    }
+
+    fn restore(&mut self, frame: &mut DecodedFrame) -> Result<()> {
+        let pts = self.presentation.get(self.next).context("The decoder returned an extra native picture")?;
+        let expected = self.next as i64 * self.step;
+        ensure!(frame.pts_hns.abs_diff(expected) <= 1, "The decoder retimed a unique native picture");
+        frame.pts_hns = *pts;
+        self.next += 1;
+        Ok(())
+    }
 }
 
 struct GridEncoder<'a> {

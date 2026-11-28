@@ -52,7 +52,8 @@ pub(super) fn normalize(
     // too far relative to audio. Sample actual frames at project times instead.
     if samples.len() != frame_count || duplicates || max_drift > half_frame + 1 {
         let picture = remuxed.with_file_name("video-frame-grid.mp4");
-        reframe::video(&reader, index, &samples, &picture, fps, frame_count, duration, control)
+        let duplicate_order = duplicates.then_some(presentation.as_slice());
+        reframe::video(&reader, index, &samples, duplicate_order, &picture, fps, frame_count, duration, control)
             .context("Re-sample the Windows pictures at the project frame rate")?;
         let video = Mp4Reader::open(&picture)?;
         let repaired_index = video.video().context("Frame grid repair produced no video")?;

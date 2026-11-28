@@ -149,3 +149,78 @@ fn exact_audio_presentation_preserves_native_stereo_fade_packets_and_picture_cut
     assert_eq!(fs::read(&document)?, document_bytes);
     Ok(())
 }
+
+
+fn cut_colors(image: &image::RgbImage) -> (usize, usize, usize) {
+    let (mut red, mut green, mut white) = (0, 0, 0);
+    for pixel in image.pixels() {
+        let [r, g, b] = pixel.0;
+        red += usize::from(r > g.saturating_add(30));
+        green += usize::from(g > r.saturating_add(30));
+        white += usize::from(r > 180 && g > 180 && b > 180);
+    }
+    (red, green, white)
+}
+
+fn decoded_cut(path: &Path, cut: u64) -> Result<Vec<(i64, (usize, usize, usize))>> {
+    use crate::{mf::h264dec::{nv12_to_rgb, VideoDecoder}, mp4::Codec};
+    let reader = Mp4Reader::open(path)?;
+    let video = reader.video().context("Missing video track")?;
+    let track = &reader.tracks[video];
+    let Codec::H264 { avcc } = &track.codec else { anyhow::bail!("Expected H.264") };
+    let mut decoder = VideoDecoder::new(avcc, None, false)?;
+    let mut pictures = Vec::new();
+    let offset = track.edit_start_ticks();
+    let scale = i128::from(track.timescale);
+    let mut read = |frames: Vec<crate::mf::h264dec::DecodedFrame>| {
+        for frame in frames {
+            if frame.pts_hns.abs_diff(cut as i64) < S / 9 {
+                pictures.push((frame.pts_hns, cut_colors(&nv12_to_rgb(&frame, 640))));
+            }
+        }
+    };
+    let samples = reader.samples(video, 0, u64::MAX)?;
+    for sample in samples {
+        if sample.size == 0 { continue; }
+        let time = ((i128::from(sample.pts() - offset) * i128::from(S) + scale / 2).div_euclid(scale)) as i64;
+        read(decoder.decode(&reader.read(&sample)?, time)?);
+    }
+    read(decoder.drain()?);
+    pictures.sort_by_key(|(pts, _)| *pts);
+    Ok(pictures)
+}
+
+#[test]
+#[ignore = "uses native Windows composition and a disposable Editor media profile"]
+fn published_duplicate_still_cuts_match_the_preview_picture_and_caption() -> Result<()> {
+    let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.clipvault-local/edge-dev").canonicalize()?;
+    let profile = cv_core::paths::data_dir().canonicalize()?;
+    ensure!(profile.starts_with(&local), "Use a disposable Editor test profile");
+    let work = tempfile::tempdir_in(&profile)?;
+    for cut in [4 * S, 55 * S / 10] {
+        let mut project = Project::default();
+        project.canvas = Canvas { width: 640, height: 360, fps: 30 };
+        let end = 6 * S;
+        project.color([16, 175, 32], cut)?;
+        project.color([170, 16, 32], end - cut)?;
+        project.caption("Cue starts on the cut".into(), Span { start: cut, end })?;
+        let published = work.path().join(format!("{cut}.mp4"));
+        render(&project, &published, &RenderControl::default())?;
+        let frames = decoded_cut(&published, cut)?;
+        let at_cut = cv_core::editor::frame_number(cut, 30);
+        for index in [at_cut - 1, at_cut, at_cut + 1] {
+            let at = cv_core::editor::frame_tick(index, 30);
+            let (_, (red, green, white)) = frames.iter().find(|&&(pts, _)| pts == at as i64)
+                .with_context(|| format!("Missing published frame at {at}"))?;
+            let thumb = super::thumbnail(&project, at, 640, 360)?;
+            let (preview_red, preview_green, preview_white) = cut_colors(&image::DynamicImage::ImageRgba8(thumb).to_rgb8());
+            let after = at >= cut;
+            assert_eq!(*red > *green, after, "Published picture at {at} ticks");
+            assert_eq!(preview_red > preview_green, after, "Paused picture at {at} ticks");
+            assert_eq!(*white > 100, after, "Published caption at {at} ticks");
+            assert_eq!(preview_white > 100, after, "Paused caption at {at} ticks");
+            eprintln!("{at} published red {red}, green {green}, white {white}; preview red {preview_red}, green {preview_green}, white {preview_white}");
+        }
+    }
+    Ok(())
+}
