@@ -1176,39 +1176,45 @@ impl Workbench {
         let mut accept = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("editor-generator")).show(ctx, |ui| {
-            ui.set_max_width(250.0);
-            match draft.kind {
-                Generated::Title => {
-                    ui.heading("Add Title");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.selectable_label(draft.overlay.is_none(), "Title card").clicked() { draft.overlay = None; }
-                        if ui.selectable_label(draft.overlay.is_some(), "Over footage").clicked() {
-                            draft.overlay.get_or_insert_with(Default::default);
+            ui.set_width((ctx.content_rect().width() - 40.0).clamp(150.0, 355.0));
+            egui::ScrollArea::vertical().id_salt("editor-generator-fields")
+                .max_height((ctx.content_rect().height() - 90.0).max(75.0))
+                .auto_shrink([false, true]).show(ui, |ui| {
+                    match draft.kind {
+                        Generated::Title => {
+                            ui.heading("Add Title");
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.selectable_label(draft.overlay.is_none(), "Title card").clicked() { draft.overlay = None; }
+                                if ui.selectable_label(draft.overlay.is_some(), "Over footage").clicked() {
+                                    draft.overlay.get_or_insert_with(Default::default);
+                                }
+                            });
+                            ui.add(egui::TextEdit::multiline(&mut draft.text).desired_width(f32::INFINITY).desired_rows(2).hint_text("Title text"));
                         }
+                        Generated::Color => {
+                            ui.heading("Add Color");
+                            ui.color_edit_button_srgb(&mut draft.rgb);
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Duration");
+                        ui.add(egui::DragValue::new(&mut draft.duration).range(0.04..=600.0).speed(0.1).suffix(" s"));
                     });
-                    ui.add(egui::TextEdit::multiline(&mut draft.text).desired_rows(2).hint_text("Title text"));
-                }
-                Generated::Color => {
-                    ui.heading("Add Color");
-                    ui.color_edit_button_srgb(&mut draft.rgb);
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.label("Duration");
-                ui.add(egui::DragValue::new(&mut draft.duration).range(0.04..=600.0).speed(0.1).suffix(" s"));
-            });
-            if let Some(style) = &mut draft.overlay {
-                ui.label(format!("Starts at playhead {}", precise_clock(self.playhead)));
-                captions::overlay_style(ui, style);
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label("Placement");
-                    ui.selectable_value(&mut draft.at_start, true, "Beginning");
-                    ui.selectable_value(&mut draft.at_start, false, "End");
+                    if let Some(style) = &mut draft.overlay {
+                        ui.label(format!("Starts at playhead {}", precise_clock(self.playhead)));
+                        captions::overlay_style(ui, style);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("Placement");
+                            ui.selectable_value(&mut draft.at_start, true, "Beginning");
+                            ui.selectable_value(&mut draft.at_start, false, "End");
+                        });
+                    }
                 });
-            }
             ui.horizontal(|ui| {
-                accept = ui.button("Add to Timeline").clicked();
+                let valid = matches!(draft.kind, Generated::Color) || !draft.text.trim().is_empty();
+                accept = ui.add_enabled(valid, egui::Button::new("Add to Timeline"))
+                    .on_disabled_hover_text("Enter the title text first.").clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
@@ -1623,6 +1629,58 @@ mod workbench_tests {
                     ), "Frame feedback clipped at {width} points and {scale} scale");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn title_dialog_keeps_style_choices_together_and_rejects_blank_text() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, theme::TEXT, 1.0);
+        let mut editor = Workbench::default();
+        editor.start_generator(Generated::Title);
+        let draft = editor.generator.as_mut().unwrap();
+        draft.overlay = Some(Default::default());
+        draft.text = "  ".into();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 690.0));
+        let frame = |editor: &mut Workbench, events| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ui| editor.generator_prompt(ui.ctx()));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        frame(&mut editor, Vec::new());
+        let shapes = frame(&mut editor, Vec::new());
+        let center = |label: &str| shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text()==label => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {label}"));
+        for (first, last) in [("Top", "Bottom"), ("Small", "Large")] {
+            assert!((center(first).y - center(last).y).abs() < 2.0, "{first} and {last} should share a row");
+        }
+        let target = center("Add to Timeline");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: target, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(target), click(true)]);
+        frame(&mut editor, vec![click(false)]);
+        assert!(editor.generator.is_some(), "a blank title must remain editable");
+        assert!(editor.history.project.captions.is_empty());
+
+        editor.generator.as_mut().unwrap().text = "Line of credits\n".repeat(40);
+        let compact = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(430.0, 295.0));
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(compact), ..Default::default() },
+                |ui| editor.generator_prompt(ui.ctx()));
+            out.textures_delta.clear();
+        }
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(compact), ..Default::default() },
+            |ui| editor.generator_prompt(ui.ctx()));
+        out.textures_delta.clear();
+        for label in ["Add to Timeline", "Cancel"] {
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == label && compact.intersect(shape.clip_rect).contains_rect(text.visual_bounding_rect()))),
+                "{label} must remain visible with a long title on a small display");
         }
     }
 
