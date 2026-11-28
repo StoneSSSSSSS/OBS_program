@@ -24,6 +24,10 @@ fn related_guides(title: &str) -> &'static [&'static str] {
         BEAT_CUT => &[MUSIC_CUE, TITLE_OVERLAY],
         MUSIC_CUE => &[BEAT_CUT, TITLE_OVERLAY],
         TITLE_OVERLAY => &[MUSIC_CUE, BEAT_CUT],
+        "Cut a highlight and its replay" => &[
+            "Set a custom canvas size", "Make a portrait or square montage",
+            "Keep or mute the original camera audio", "Save, reopen and move a project",
+        ],
         _ => &[],
     }
 }
@@ -205,10 +209,10 @@ const GUIDES: &[Guide] = &[
         "Other compositions use the Windows renderer’s default color handling. For a color-critical delivery, inspect the finished MP4 in the intended player, especially for untagged or HDR footage."] },
     Guide { section: "Start here", title: "Cut a highlight and its replay", terms: "sports gameplay highlight replay two cameras angles archive recording boundary match cut exclusive source out frame units",
         intro: "Cut the wide shot on the action, then show the same play from a second angle. The Preview clock counts the edited sequence from frame 1. Source In and Source Out count offsets from the start of the imported file.",
-        steps: &["In 24/7 Recordings, mark the play and save a selected clip. A range may cross adjacent recording files.",
-        "Import the saved clip and a second camera angle into the Editor. Add the wide shot, then the replay.",
+        steps: &["For two existing video files, choose Editor → Workbench → Import Media… and select both angles. If the play is still in 24/7 Recordings, mark it there, save the selected range as a clip, then import that clip with the second angle.",
+        "In the Media Bin, select the wide shot and choose Add to Timeline. Repeat with the replay. For an exact delivery size, open Project Settings in the Inspector, choose Canvas → Custom, enter the width and height, then apply the settings. Select each shot and use Inspector → Framing → Fit to keep its whole picture. Leave Camera audio at 100% to keep the original sound.",
         "For a 25 fps source with a burned-in counter starting at 000, choose Frames in the Inspector’s Seconds menu. In 50 and Out 100 keep source pictures 050 through 099. If that shot opens the sequence, those pictures are timeline frames 1 through 50. Step past the cut to check the replay’s first picture.",
-        "Match the footage using the fps menu above Preview. Use Previous Frame and Next Frame, or comma and period, to check both sides of the cut. Balance each shot, save, then export."] },
+        "Match the footage using the fps menu above Preview. Use Previous Frame and Next Frame, or comma and period, to check both sides of the cut. Under Project, choose Save Project As… to keep the editable cut. Reopen the .cvproj to check both angles, then export the finished MP4 from the Workbench."] },
 ];
 
 fn search_terms(query: &str) -> impl Iterator<Item = &str> {
@@ -432,6 +436,7 @@ mod tests {
             ("collect portable project", "Collect a portable project"),
             ("check a cut", "Check a cut between camera angles"),
             ("check camera change", "Check a cut between camera angles"),
+            ("highlight replay", "Cut a highlight and its replay"),
             ("right-side detail", "Make a portrait or square montage"),
             ("exact still duration 2.25 seconds", "Make a portrait or square montage"),
             ("how do I set a still to 7.83 seconds", "Make a portrait or square montage"),

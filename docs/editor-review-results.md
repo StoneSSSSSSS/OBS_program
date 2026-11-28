@@ -7,14 +7,14 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | Editing job | Latest score | Last independently checked result |
 | --- | ---: | --- |
 | Single-frame correction | 100/100 | All 99 retained source numbers and timestamps matched. |
-| Media handoff and relink | 98/100 | The recipient collected and moved both angles in ClipVault, then exported 175 frames with the donor unavailable. Both audio segments matched their source trims at zero measured offset. The previous collection receipt remained visible after reopening, and the Wiki omitted the unsaved-original prompt. |
+| Media handoff and relink | 99/100 | A receiving editor moved the collected project and reopened it with both original locations unavailable. All 175 frames decoded, both camera angles matched across the cut, and the donor hashes survived. The save prompt omitted the outgoing project’s filename and location. |
 | Client revision | 98/100 | A first-time editor added a 1.32-second opening copy and preserved the original cameras and closing card. All 346 exported pictures appeared in order. Identical title labels and the visible duration of the closing card at an off-grid cut cost points. |
 | Location sound | 99/100 | Three cue starts matched within a sample, the middle cue measured 50.03%, and the closing two seconds were digital silence. The selected file moved below the Media Bin controls. |
 | Portrait montage | 97/100 | All 216 exported frames were evenly spaced at 24 fps. The scoreboard, complete still borders and all three cuts matched. The operator wanted a larger expanded portrait monitor, clearer first-play status and easier access to project settings and Insert Title at 1130×760. |
 | Long assembly | 97/100 | Only shot 43 changed, by eight frames. All 6,417 frames and the stereo track decoded. A small default preview and clipped controls cost points at compact sizes. The Wiki omitted how title cards are numbered. |
 | Accessible screening | 98/100 | All 200 pictures and the UTF-8 subtitle file matched the requested eight-second screening. Clicking a cue ending at 5.500 seconds showed the previous picture at 5.480 seconds. |
 | Narrated tutorial | 97/100 | Both 12-second museum tutorials had 360 identical pictures. Narration began at 1.50046 seconds in both. The quieter music measured 6.02–6.03 dB lower. The operator wanted clearer exact-value entry and less scrolling in the side panels. |
-| Sports highlight | 83/100 | All 135 pictures, both audio segments and the 5.400-second duration matched. A new project offered no 640 × 360 canvas. The operator could deliver only a 1280 × 720 fallback. |
+| Sports highlight | 96/100 | A new 640 × 360 project delivered all 120 requested pictures and both original camera cues. The reviewer stepped from wide 099 to replay 050 after reopening the edit and preserved all ten files. They wanted more visible trim and frame controls and a direct Wiki workflow for two imported angles. |
 | Edge cases | 100/100 | Stacked notices, Unicode paths, rejected edits, source preservation and retry passed in the focused round. |
 
 The first square-teaser ideas review scored 84/100 on its own usability scale. A second operator scored 90/100 and verified an 8.5-second square MP4 with a picture cut on the 4-second music accent. They requested audio waveforms, simpler title overlays and visible fade controls. A third first-time operator scored 84/100. Their 270-frame arts announcement cut on the accent at 4.500 seconds, with a 1.50-second fade. They wanted to enlarge the waveform and see title wrapping before committing the edit.
@@ -120,7 +120,15 @@ The evening screening review scored **98/100**. All 200 pictures, including both
 
 The Local Update portrait grade was **97/100**. A new project exported 48 title, 72 court, 54 landscape and 42 portrait frames at 1080 × 1920. The scoreboard stayed visible on all 72 court pictures and every still border was present. The cold Play action took several seconds. The operator reported that even the expanded picture measured roughly 148 pixels across at 1130 × 760 and that the side-panel controls took effort to reach.
 
+The preceding sports test scored 83/100. Its 135-frame edit and original sound matched, but the operator could deliver only 1280 × 720. The preceding media handoff scored 98/100. Both sources and the full seven-second program survived the move, but the previous collection receipt stayed on screen and the help omitted the unsaved-original prompt.
+
 ## Native verification
+
+In a Windows Editor process whose search path contained only the Windows and System32 directories, a 12.500-second two-camera rough cut with a closing title opened and exported. Independent decoding read all 313 H.264 pictures at 640 × 360 and the 48 kHz stereo AAC track. The editor process loaded Windows Media Foundation and Direct3D. The separate tool used to verify the export ran after it completed.
+
+With a 1130 × 760 window at 125% scaling, the portrait picture grew from 148 × 263 pixels to 223 × 396 in the expanded editing view. Focus Preview displayed it at 360 × 641. Exit Focus restored the selected Inspector and timeline. At each of three UI scales the native sweep passed 1,662 rendered frames and pointer checks.
+
+In a 315-frame square title sequence, choosing No backing restored 48,828 underlying picture pixels on the sampled closing frame. The lettering remained visible. The two full decoded soundtracks matched sample for sample. On moving footage, native tests checked the lettering and original picture in both paused preview and MP4 export.
 
 On a 1475 × 925 Windows window, inserting the first overlay previously moved the Color button up by 78 physical pixels. After reserving room for a single text row where the preview remains readable, the exact button glyphs occupy the same rows before and after insertion. All four main tracks stayed visible. The three native scaling sweeps each passed 1,626 frames and their pointer tests.
 
