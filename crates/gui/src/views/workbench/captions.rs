@@ -1,6 +1,6 @@
 use super::{precise_clock, seconds, ticks, Workbench};
 use crate::qa_driver;
-use cv_core::editor::{Caption, CaptionPosition, CaptionRun, Id, Project, Span};
+use cv_core::editor::{Caption, CaptionPosition, CaptionRun, Id, OverlayStyle, Project, Span, TitlePosition, TitleSize};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -10,6 +10,7 @@ pub(super) struct Captions {
     was_open: bool,
     readout: Option<(u64, CaptionRun, String)>,
     selected: Option<Id>,
+    overlay: Option<OverlayStyle>,
     text: String,
     start: f64,
     end: f64,
@@ -42,6 +43,7 @@ impl Captions {
 
     fn select(&mut self, cue: &Caption) {
         self.selected = Some(cue.id);
+        self.overlay = cue.overlay;
         self.text.clone_from(&cue.text);
         self.start = seconds(cue.range.start);
         self.end = seconds(cue.range.end);
@@ -50,11 +52,27 @@ impl Captions {
 
     fn new_at(&mut self, tick: u64) {
         self.selected = None;
+        self.overlay = None;
         self.text.clear();
         self.start = seconds(tick);
         self.end = self.start + 2.0;
         self.message.clear();
     }
+}
+
+pub(super) fn overlay_style(ui: &mut egui::Ui, style: &mut OverlayStyle) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Title position");
+        for (value, label) in [(TitlePosition::Top, "Top"), (TitlePosition::Center, "Center"), (TitlePosition::Bottom, "Bottom")] {
+            ui.selectable_value(&mut style.position, value, label);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Type size");
+        for (value, label) in [(TitleSize::Small, "Small"), (TitleSize::Medium, "Medium"), (TitleSize::Large, "Large")] {
+            ui.selectable_value(&mut style.size, value, label);
+        }
+    });
 }
 
 fn exact_seconds(ui: &mut egui::Ui, value: &mut f64) {
@@ -83,7 +101,7 @@ impl Workbench {
         let mut action = None;
         let size = ctx.viewport_rect().size();
         let project = &self.history.project;
-        egui::Window::new("Captions").id(egui::Id::unique("editor-caption-window"))
+        egui::Window::new(if project.captions.iter().any(|cue| cue.overlay.is_some()) { "Captions and titles" } else { "Captions" }).id(egui::Id::unique("editor-caption-window"))
             .open(&mut open).collapsible(false).default_width(460.0_f32.min(size.x * 0.83))
             .default_height(495.0_f32.min((size.y - 60.0).max(170.0)))
             .max_width((size.x - 24.0).max(150.0)).max_height((size.y - 60.0).max(170.0))
@@ -94,24 +112,26 @@ impl Workbench {
                         if let Some(path) = qa_driver::pick_file(|| rfd::FileDialog::new().set_parent(frame)
                             .add_filter("SubRip subtitles", &["srt"]).pick_file()) { action = Some(Action::Import(path)); }
                     }
-                    if ui.add_enabled(!project.captions.is_empty(), egui::Button::new("Export SRT…")).clicked() {
+                    if ui.add_enabled(project.captions.iter().any(|cue| cue.overlay.is_none()), egui::Button::new("Export SRT…")).clicked() {
                         if let Some(path) = qa_driver::save_file(|| rfd::FileDialog::new().set_parent(frame)
                             .set_file_name("Subtitles.srt").add_filter("SubRip subtitles", &["srt"]).save_file()) { action = Some(Action::Export(path)); }
                     }
                 });
                 let valid = !state.text.trim().is_empty() && ticks(state.end) > ticks(state.start);
                 ui.horizontal_wrapped(|ui| {
-                    let label = if state.selected.is_some() { "Save Caption" } else { "Add Caption" };
+                    let label = if state.overlay.is_some() { "Save Title" } else if state.selected.is_some() { "Save Caption" } else { "Add Caption" };
                     if ui.add_enabled(valid, egui::Button::new(label)).clicked() { action = Some(Action::Apply); }
-                    if ui.add_enabled(state.selected.is_some(), egui::Button::new("Remove Caption")).clicked() { action = Some(Action::Remove); }
+                    if ui.add_enabled(state.selected.is_some(), egui::Button::new(if state.overlay.is_some() { "Remove Title" } else { "Remove Caption" })).clicked() { action = Some(Action::Remove); }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Caption position");
-                    for (position, label) in [(CaptionPosition::Bottom, "Bottom"), (CaptionPosition::Top, "Top")] {
-                        if ui.selectable_label(project.caption_position == position, label).clicked()
-                            && position != project.caption_position { action = Some(Action::Position(position)); }
-                    }
-                });
+                if state.overlay.is_none() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Caption position");
+                        for (position, label) in [(CaptionPosition::Bottom, "Bottom"), (CaptionPosition::Top, "Top")] {
+                            if ui.selectable_label(project.caption_position == position, label).clicked()
+                                && position != project.caption_position { action = Some(Action::Position(position)); }
+                        }
+                    });
+                }
                 egui::ScrollArea::vertical().id_salt("editor-caption-fields")
                     .auto_shrink([false, true]).show(ui, |ui| {
                         if !project.captions.is_empty() {
@@ -120,7 +140,8 @@ impl Workbench {
                                 let mut cues = project.captions.iter().collect::<Vec<_>>();
                                 cues.sort_by_key(|cue| (cue.range.start, cue.id));
                                 for cue in cues {
-                                    let name = format!("{}   {}", precise_clock(cue.range.start), cue.text.lines().next().unwrap_or(""));
+                                    let kind = if cue.overlay.is_some() { "Title · " } else { "" };
+                                    let name = format!("{}   {kind}{}", precise_clock(cue.range.start), cue.text.lines().next().unwrap_or(""));
                                     if ui.add(egui::Button::selectable(state.selected == Some(cue.id), name).truncate()).clicked() {
                                         state.select(cue);
                                         action = Some(Action::Go(cue.range.start));
@@ -129,7 +150,8 @@ impl Workbench {
                             });
                         }
                         ui.separator();
-                        ui.label("Caption text");
+                        if let Some(style) = &mut state.overlay { overlay_style(ui, style); }
+                        ui.label(if state.overlay.is_some() { "Title text" } else { "Caption text" });
                         ui.add(egui::TextEdit::multiline(&mut state.text).desired_width(f32::INFINITY).desired_rows(2));
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Start");
@@ -151,11 +173,12 @@ impl Workbench {
                         let cue = project.captions.iter_mut().find(|cue| cue.id == id).ok_or_else(|| anyhow::anyhow!("The selected cue was removed."))?;
                         cue.range = range;
                         cue.text = text;
+                        cue.overlay = state.overlay;
                         Ok(id)
                     } else { project.caption(text, range) }
                 });
                 match result {
-                    Ok(id) => { state.selected = Some(id); state.message = "Caption saved.".into(); self.changed(ctx); self.seek(range.start, ctx); }
+                    Ok(id) => { state.selected = Some(id); state.message = if state.overlay.is_some() { "Title saved." } else { "Caption saved." }.into(); self.changed(ctx); self.seek(range.start, ctx); }
                     Err(error) => state.message = format!("{error:#}"),
                 }
             }

@@ -1,10 +1,11 @@
 //! Timeline geometry and gestures calculated from the current frame's width.
+mod audio_wave;
 mod caption_lane;
 
 use super::{clock, filename, frame_number, frame_tick, precise_clock, role_name, Generated, Selection, Workbench};
 use crate::theme;
 use anyhow::Context as _;
-use cv_core::editor::{AssetKind, Id, Project, SoundRole, Source, Span, TICKS_PER_SECOND};
+use cv_core::editor::{AssetKind, AudioFade, Id, Project, SoundRole, Source, Span, TICKS_PER_SECOND};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 
 const TICK_HEIGHT: f32 = 28.0;
@@ -20,6 +21,22 @@ pub(super) struct Timeline {
     gesture: Option<Gesture>,
     caption_rows: caption_lane::CaptionRows,
     item_filter: Option<String>,
+    waves: audio_wave::Waves,
+}
+
+impl Timeline {
+    pub(super) fn suspend_waveforms(&mut self) {
+        self.waves.suspend();
+    }
+
+    pub(super) fn clear_waveforms(&mut self) {
+        self.waves.clear();
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.waves.clear();
+        *self = Self { waves: std::mem::take(&mut self.waves), ..Self::default() };
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +71,14 @@ struct Item {
     limit: u64,
     label: String,
     rgb: Color32,
+    audio: Option<AudioItem>,
+}
+
+#[derive(Clone, Copy)]
+struct AudioItem {
+    asset: Id,
+    gain: f32,
+    fade: Option<AudioFade>,
 }
 
 struct Lane {
@@ -228,6 +253,7 @@ impl Workbench {
     }
 
     fn board(&mut self, ui: &mut Ui, domain: u64, accent: Color32) {
+        self.timeline.waves.begin_frame();
         let lanes = lanes(&self.history.project);
         let total_rows: usize = lanes.iter().map(|lane| lane.rows.len()).sum();
         let window = Window::visible(self.timeline.window, domain);
@@ -321,7 +347,12 @@ impl Workbench {
                                     }
                                 }
                             }
-                            paint_item(ui, rect, &item, selected, clip.has_focus(), accent);
+                            let waveform = item.audio.filter(|_| rect.width() >= 4.0 && ui.clip_rect().intersects(rect))
+                                .and_then(|sound| self.history.project.asset(sound.asset))
+                                .filter(|asset| asset.info.kind == AssetKind::Audio && !self.availability.missing(asset.id))
+                                .and_then(|asset| self.timeline.waves.visible(&asset.path, asset.info.duration));
+                            paint_item(ui, rect, &item, selected, clip.has_focus(), accent,
+                                waveform.map(|wave| (wave, axis, window)));
                             clip.on_hover_text(format!("{}\n{} · {}", item.label, clock(item.at), clock(item.range.len())));
                         }
                         let x = window.x(axis, self.playhead);
@@ -341,6 +372,7 @@ impl Workbench {
                     }
                 }
             });
+        self.timeline.waves.schedule(ui.ctx());
         if let Some(selection) = select { self.selected = selection; }
         if let Some((id, at, role)) = drop { self.place_asset(id, Some(at), role, ui.ctx()); }
         if let Some((gesture, x)) = committed { self.commit_gesture(gesture, x, ui.ctx()); }
@@ -485,7 +517,7 @@ fn lanes(project: &Project) -> Vec<Lane> {
             Source::Title(_) => Color32::from_gray(91),
             Source::Asset(_) => Color32::from_gray(69),
         };
-        let item = Item { selection: Selection::Shot(shot.id), at, range: shot.range, limit, label: shot_name(project, &shot.source), rgb };
+        let item = Item { selection: Selection::Shot(shot.id), at, range: shot.range, limit, label: shot_name(project, &shot.source), rgb, audio: None };
         at += shot.range.len();
         item
     }).collect();
@@ -502,6 +534,7 @@ fn lanes(project: &Project) -> Vec<Lane> {
             rows[index].push(Item {
                 selection: Selection::Sound(sound.id), at: sound.at, range: sound.range, limit: asset.info.duration,
                 label: filename(&asset.path), rgb,
+                audio: Some(AudioItem { asset: sound.asset, gain: sound.gain as f32, fade: sound.audio_fade }),
             });
         }
         result.push(Lane { role: Some(role), rows });
@@ -562,10 +595,21 @@ fn paint_track(ui: &Ui, track: Rect, content: Rect, label: &str, row: usize, emp
     }
 }
 
-fn paint_item(ui: &Ui, rect: Rect, item: &Item, selected: bool, focused: bool, accent: Color32) {
+fn paint_item(
+    ui: &Ui,
+    rect: Rect,
+    item: &Item,
+    selected: bool,
+    focused: bool,
+    accent: Color32,
+    waveform: Option<(&cv_media::editor::waveform::AudioWaveform, Rect, Window)>,
+) {
     let painter = ui.painter_at(rect);
     let border = if focused { theme::TEXT } else if selected { accent } else { theme::BORDER_STRONG };
     painter.rect(rect, 4.0, item.rgb, Stroke::new(if selected || focused { 1.8 } else { 1.0 }, border), StrokeKind::Inside);
+    if let Some((waveform, axis, window)) = waveform {
+        audio_wave::paint(&painter, rect, axis, window, item, waveform, selected);
+    }
     if rect.width() >= 14.0 {
         let color = if theme::on_fill(item.rgb) == Color32::WHITE { Color32::WHITE } else { Color32::BLACK };
         let mut label = item.label.as_str();
@@ -580,7 +624,8 @@ fn paint_item(ui: &Ui, rect: Rect, item: &Item, selected: bool, focused: bool, a
         text.wrap.max_rows = 1;
         text.wrap.break_anywhere = true;
         let galley = painter.layout_job(text);
-        painter.galley(rect.left_center() + egui::vec2(padding, -galley.size().y * 0.5), galley, color);
+        let y = if waveform.is_some() { rect.top() + 1.0 } else { rect.center().y - galley.size().y * 0.5 };
+        painter.galley(Pos2::new(rect.left() + padding, y), galley, color);
         if selected && rect.width() >= 35.0 {
             for x in [rect.left() + 3.5, rect.right() - 3.5] {
                 painter.line_segment([Pos2::new(x, rect.center().y - 6.0), Pos2::new(x, rect.center().y + 6.0)], Stroke::new(2.5, accent));

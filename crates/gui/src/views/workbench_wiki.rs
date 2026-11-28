@@ -87,22 +87,23 @@ const GUIDES: &[Guide] = &[
         "Duplicate the cue for each additional entrance. In the Inspector set Start on Timeline, then choose Apply Changes or press Enter.",
         "Set Gain to 50% for half volume on an individual occurrence. Apply Changes, then preview. Source Out trims the cue itself before the credits.",
         "For a silent tail, keep the picture running after the last effect. Select the video and choose Camera audio in the Inspector to mute its Gain. Hover over a short effect to see its full filename and timing, or zoom in for a longer label. Preview the final seconds. Audio extending beyond the last picture adds time on a black background."] },
-    Guide { section: "Timeline", title: "Cut to a title on a beat or crossfade two sounds", terms: "transition transitions crossfade cross fade soundtrack beat drop hit dissolve music overlap still title timing sound bridge",
+    Guide { section: "Timeline", title: "Cut to a title on a beat or crossfade two sounds", terms: "transition transitions crossfade cross fade soundtrack beat drop hit dissolve music overlap still title timing sound bridge waveform amplitude peak accent drum",
         intro: "A picture cut changes from one shot to the next on a single frame. Two overlapping sound occurrences can fade into one another independently of that cut.",
         steps: &["Put the still and title next to each other on the Video lane. Click the title in Select Item to find the cut time. Step back and forward to check the two pictures.",
         "For a music bed, select the audio file and the Music lane. The Add button shows the exact insertion time. Open its arrow and choose Start at 00:00 to lay the bed under the whole sequence.",
         "For a sound crossfade, overlap the end of one sound with the start of another. Set Fade out on the first and Fade in on the second to the overlap length, then Apply Changes on each. For a one-second crossfade ending at 6.00 s, start the incoming sound at 5.00 s.",
+        "Look for a tall peak in the Music or Effects waveform. Zoom in around that peak, then place the picture cut or title there. Trims, gain and fades change the waveform you see.",
         "For a sharp hit, place a short effect on the Effects lane at the cut time. Play across the edit and check the exported MP4."] },
-    Guide { section: "Pictures", title: "Make a portrait or square montage", terms: "vertical portrait horizontal landscape aspect 9:16 16:9 square canvas resolution still photo montage social fit fill crop reframe zoom in focus subject keep right-side detail scoreboard left right top bottom edges framing letterbox letterboxing black bars pillarbox border fps frame rate",
+    Guide { section: "Pictures", title: "Make a portrait or square montage", terms: "vertical portrait horizontal landscape aspect 9:16 16:9 square canvas resolution still photo montage social fit fill crop reframe zoom in focus subject keep right-side detail scoreboard left right top bottom edges framing letterbox letterboxing black bars pillarbox border fps frame rate exact duration length seconds hold last timing image long",
         intro: "Choose the output shape first so you can check how landscape footage and portrait stills fit inside it.",
         steps: &["In Project Settings choose a portrait or square Canvas, then Apply Project Settings. The 1080 × 1920 portrait preset is full HD. To set the output frame rate, open the fps button above Preview and choose a rate, such as 24 fps. Add pictures and videos in viewing order.",
-        "Select a still, click its Duration value in the Inspector, press Ctrl+A, type the exact length in seconds (for example 1.50), then press Enter to apply. For a video, choose Picture in the Inspector. Under Framing, Fit keeps the whole source visible and can leave black bars. Fill crops the picture to cover the canvas.",
-        "With Fill selected, move Horizontal Focus toward the right to keep a right-side detail, such as a scoreboard or a speaker at the edge. Move it left to keep the opposite side. Vertical Focus moves the crop up or down. Choose Apply Changes. Drag the divider below Preview for a larger picture alongside the Inspector, or choose Expand Preview to check the whole composition. Each shot keeps its own framing.",
+        "Select a still and use Timing in the Inspector. Click Duration, press Ctrl+A, type the exact length in seconds (for example 2.25), then press Enter to apply. For a video, Timing shows Source In and Source Out.",
+        "Choose Framing at the top of the Inspector for a video or still. Fit keeps the whole source visible, including borders, and can leave black bars. Fill crops the picture to cover the canvas. Move Horizontal Focus toward the right to keep a scoreboard or another right-side detail. Vertical Focus moves the crop up or down. Choose Apply Changes, then check the composition with Expand Preview. Each shot keeps its own framing.",
         "For an opener, choose + Title and select Beginning. Check text, framing and the final image in Preview.",
         "Export MP4… creates a file using the selected canvas and frame rate."] },
     Guide { section: "Pictures", title: "Rotate or mirror a picture", terms: "sideways rotate rotation upside down flip horizontal mirror orientation photo video",
         intro: "An orientation change applies to the selected occurrence of a video or still.",
-        steps: &["Select the shot in the timeline. For a video, choose Picture in the Inspector, then find Rotation.",
+        steps: &["Select a video or still in the timeline, then choose Framing in the Inspector and find Rotation.",
         "Choose a clockwise angle. For a left-to-right reflection after rotation, select Mirror Horizontally.",
         "Choose Apply Changes. Use Expand Preview to inspect the result and Restore Preview to return to editing."] },
     Guide { section: "Sound", title: "Fade audio in or out", terms: "smooth volume soften ending end ramp fade fades audio music click optional gain",
@@ -126,6 +127,11 @@ const GUIDES: &[Guide] = &[
         steps: &["Choose Go to on the timeline, View → Go to time… in a small window, or click the playback clock. Type seconds or minutes:seconds and press Enter. Last frame jumps to the start of the final picture. End (exclusive) jumps to the instant after the movie while holding that same picture. Project frame numbers in the playback clock start at 1. Space plays or pauses. Comma steps back one frame and period steps forward. S splits the selected item and Delete removes it.",
         "Ctrl+Z undoes and Ctrl+Y redoes. Ctrl+I imports media. Ctrl+O opens a project, Ctrl+S saves, and Ctrl+Shift+S saves a new version.",
         "Choose Expand Preview above the picture for a larger monitor. The small thumbnail also expands when clicked. On a short window the expanded monitor keeps frame controls and the scrub bar visible together. Choose Restore Preview for the editing layout."] },
+    Guide { section: "Pictures", title: "Overlay a title on footage or a still", terms: "title overlay text over photo lower third superimpose typography large small center position headline opening text",
+        intro: "An overlay adds text for a chosen time while the picture and its sound continue underneath.",
+        steps: &["Seek to the first frame that needs the text. Choose + Title and select Over footage. Type the title and its duration, then choose the position and type size.",
+        "Choose Add to Timeline. Double-click the title in the Text lane to change its wording, start, exclusive end, size or position. Save Title applies those changes.",
+        "Export MP4 includes the title in the picture. Export SRT includes only subtitle cues. To give a title its own full-screen shot, choose Title card instead."] },
     Guide { section: "Pictures", title: "Add a title card or solid color", terms: "slate title text credit opening chapter intertitle black blank color matte",
         intro: "Title cards and color frames occupy time in the picture sequence.",
         steps: &["Choose + Title, enter the text and duration, then choose Beginning for an opener or End for credits. Add to Timeline inserts the card in one step.",
@@ -172,9 +178,14 @@ const GUIDES: &[Guide] = &[
 ];
 
 fn search_terms(query: &str) -> impl Iterator<Item = &str> {
-    query.split(|c: char| !c.is_alphanumeric()).filter(|word| !matches!(*word,
-        "" | "a" | "an" | "the" | "how" | "do" | "does" | "i" | "my" | "it" | "to" | "can" | "t" |
-        "what" | "where" | "is" | "with" | "for" | "of" | "and" | "at"))
+    let has_words = query.chars().any(char::is_alphabetic);
+    query.split(|c: char| !c.is_alphanumeric()).filter(move |word| {
+        // Example times and frame numbers should not outweigh the action in a question.
+        let number = word.strip_suffix("sec").or_else(|| word.strip_suffix("fps")).or_else(|| word.strip_suffix('s')).unwrap_or(word);
+        (!has_words || !number.chars().all(char::is_numeric)) && !matches!(*word,
+            "" | "a" | "an" | "the" | "how" | "do" | "does" | "i" | "my" | "it" | "to" | "can" | "t" |
+            "what" | "where" | "is" | "with" | "for" | "of" | "and" | "at")
+    })
 }
 
 fn has_term(text: &str, word: &str) -> bool {
@@ -339,11 +350,20 @@ mod tests {
             ("picture duration", "Navigate a long sequence"),
             ("exact frame", "Go to an exact frame"),
             ("source color", "Source color in an exported MP4"),
+            ("music waveform", "Cut to a title on a beat or crossfade two sounds"),
+            ("title over a photo", "Overlay a title on footage or a still"),
             ("How can I hear my mix and check the end of the movie?", "Mix narration and music"),
             ("How do I fade the music out at the end?", "Fade audio in or out"),
             ("check a cut", "Check a cut between camera angles"),
             ("check camera change", "Check a cut between camera angles"),
             ("right-side detail", "Make a portrait or square montage"),
+            ("exact still duration 2.25 seconds", "Make a portrait or square montage"),
+            ("how do I set a still to 7.83 seconds", "Make a portrait or square montage"),
+            ("how can I make the last still hold for 3.25 seconds?", "Make a portrait or square montage"),
+            ("make the last image 4.2s long", "Make a portrait or square montage"),
+            ("portrait 24fps", "Make a portrait or square montage"),
+            ("vertical video keep scoreboard visible", "Make a portrait or square montage"),
+            ("go to exact frame #48", "Go to an exact frame"),
             ("end of file", "Find the last frame and the end of the movie"),
         ] {
             state.query = query.to_owned();

@@ -17,14 +17,14 @@ use windows::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PcmFormat {
-    rate: u32,
+pub(super) struct PcmFormat {
+    pub(super) rate: u32,
     channels: u16,
     channel_mask: u32,
     bytes_per_sample: usize,
 }
 
-fn frames_at(tick: i64, rate: u32) -> i64 {
+pub(super) fn frames_at(tick: i64, rate: u32) -> i64 {
     let ticks = i128::from(TICKS_PER_SECOND);
     ((i128::from(tick) * i128::from(rate) + ticks / 2).div_euclid(ticks)) as i64
 }
@@ -188,6 +188,72 @@ fn pcm16(value: &[u8]) -> i16 {
     }
 }
 
+pub(super) struct NativePcm {
+    reader: IMFSourceReader,
+    stream: u32,
+    pub(super) format: PcmFormat,
+}
+
+pub(super) struct PcmPacket {
+    pub(super) at: i64,
+    pub(super) sample: Option<IMFSample>,
+    pub(super) eof: bool,
+    stream_tick: bool,
+}
+
+impl NativePcm {
+    pub(super) fn open(path: &Path, track_ordinal: usize, from: u64) -> Result<Option<Self>> {
+        let path = media_path(path)?;
+        let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(path.as_ptr()), None) }?;
+        let Some(stream) = audio_stream(&reader, track_ordinal)? else { return Ok(None) };
+        unsafe {
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(stream, true)?;
+            let pcm = mf::new_type(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
+            reader.SetCurrentMediaType(stream, None, &pcm)?;
+            let preroll = from.saturating_sub(TICKS_PER_SECOND / 4);
+            if preroll > 0 {
+                // Some decoders seek approximately. Timestamps define the exact trim.
+                let _ = reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(ticks(preroll)?.Duration));
+            }
+        }
+        let format = pcm_format(&reader, stream)?;
+        ensure!((1..=768_000).contains(&format.rate), "The source has an invalid sample rate");
+        Ok(Some(Self { reader, stream, format }))
+    }
+
+    pub(super) fn read(&self) -> Result<PcmPacket> {
+        let (mut flags, mut timestamp, mut sample) = (0, 0, None);
+        unsafe { self.reader.ReadSample(self.stream, 0, None, Some(&mut flags), Some(&mut timestamp), Some(&mut sample)) }?;
+        ensure!(flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0, "Windows reported an audio decode error");
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            ensure!(pcm_format(&self.reader, self.stream)? == self.format, "The source PCM format changed during decoding");
+        }
+        Ok(PcmPacket {
+            at: frames_at(timestamp, self.format.rate),
+            sample,
+            eof: flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0,
+            stream_tick: flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0,
+        })
+    }
+}
+
+impl PcmFormat {
+    pub(super) fn block(self) -> usize {
+        self.bytes_per_sample * usize::from(self.channels)
+    }
+
+    pub(super) fn bytes(self, sample: &IMFSample) -> Result<Vec<u8>> {
+        let data = mf::sample_bytes(sample)?;
+        ensure!(data.len() % self.block() == 0, "Windows returned an incomplete PCM frame");
+        Ok(data)
+    }
+
+    pub(super) fn samples(self, data: &[u8]) -> impl Iterator<Item = i16> + '_ {
+        data.chunks_exact(self.bytes_per_sample).map(pcm16)
+    }
+}
+
 fn create_native_wave(
     path: &Path,
     track_ordinal: usize,
@@ -196,56 +262,36 @@ fn create_native_wave(
     destination: &Path,
     control: &RenderControl,
 ) -> Result<bool> {
-    let path = media_path(path)?;
-    let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(path.as_ptr()), None) }?;
-    let Some(stream) = audio_stream(&reader, track_ordinal)? else { return Ok(false) };
-    unsafe {
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        reader.SetStreamSelection(stream, true)?;
-        let pcm = mf::new_type(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
-        reader.SetCurrentMediaType(stream, None, &pcm)?;
-        let preroll = range.start.saturating_sub(TICKS_PER_SECOND / 4);
-        if preroll > 0 {
-            // Some decoders seek approximately. Timestamps below define the exact trim.
-            let _ = reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(ticks(preroll)?.Duration));
-        }
-    }
-    let format = pcm_format(&reader, stream)?;
+    let Some(pcm) = NativePcm::open(path, track_ordinal, range.start)? else { return Ok(false) };
+    let format = pcm.format;
     let mut wave = FadedWave::start(destination, range, format, fade)?;
-    let block = format.bytes_per_sample * usize::from(format.channels);
+    let block = format.block();
     while wave.pos < wave.end {
         control.check()?;
-        let (mut flags, mut timestamp, mut sample) = (0, 0, None);
-        unsafe { reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut timestamp), Some(&mut sample)) }?;
-        ensure!(flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0, "Windows reported an audio decode error");
-        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-            ensure!(pcm_format(&reader, stream)? == format, "The source PCM format changed during the fade");
-        }
-        if let Some(sample) = sample {
-            let mut start = frames_at(timestamp, format.rate);
+        let packet = pcm.read()?;
+        if let Some(sample) = packet.sample {
+            let mut start = packet.at;
             if start.abs_diff(wave.pos) <= 1 {
                 start = wave.pos;
             }
             if start >= wave.end {
                 break;
             }
-            let data = mf::sample_bytes(&sample)?;
-            ensure!(data.len() % block == 0, "Windows returned an incomplete PCM frame");
+            let data = format.bytes(&sample)?;
             let decoded = (data.len() / block) as i64;
             let end = (start + decoded).min(wave.end);
             if end > wave.pos {
                 wave.silence_to(start, control)?;
                 let first = (wave.pos - start) as usize * block;
                 let last = (end - start) as usize * block;
-                let values = data[first..last].chunks_exact(format.bytes_per_sample).map(pcm16);
-                wave.samples((end - wave.pos) as usize, values)?;
+                wave.samples((end - wave.pos) as usize, format.samples(&data[first..last]))?;
             }
         }
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+        if packet.eof {
             break;
         }
-        if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
-            wave.silence_to(frames_at(timestamp, format.rate), control)?;
+        if packet.stream_tick {
+            wave.silence_to(packet.at, control)?;
         }
     }
     wave.finish(control)?;

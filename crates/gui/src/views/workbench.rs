@@ -68,6 +68,7 @@ enum Generated {
 
 struct Generator {
     kind: Generated,
+    overlay: Option<cv_core::editor::OverlayStyle>,
     at_start: bool,
     text: String,
     rgb: [u8; 3],
@@ -161,6 +162,11 @@ impl Workbench {
         self.preview.pause();
     }
 
+    pub fn leave(&mut self) {
+        self.pause();
+        self.timeline.suspend_waveforms();
+    }
+
     pub(crate) fn qa_view(&mut self, page: &str) {
         let mut project = Project::default();
         let id = project.title("Opening title".into(), 2 * TICKS_PER_SECOND).expect("fixture title");
@@ -219,24 +225,40 @@ impl Workbench {
         });
         ui.add_space(5.0);
         if self.tab == Tab::Wiki {
-            self.pause();
+            self.leave();
             workbench_wiki::show(ui, &mut self.wiki);
             return;
         }
 
-        if self.preview_expanded && ui.ctx().viewport_rect().height() < 500.0 {
-            let (stage, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-            region(ui, "editor-focus-preview", stage, |ui| self.stage_card(ui, ctx.accent));
+        let seek_bounds = ui.max_rect().intersect(ui.ctx().content_rect());
+        let short = ui.ctx().viewport_rect().height() < 500.0;
+        if self.preview_expanded && (short || !self.history.project.captions.is_empty()) {
+            self.focused_preview(ui, ctx.accent, !short);
         } else {
             self.editing_layout(ui, frame, ctx.accent);
         }
 
         if self.seek_input.is_none() { self.shortcuts(ui, frame); }
-        self.seek_dialog(ui.ctx());
+        self.seek_dialog(ui.ctx(), seek_bounds);
         self.details_window(ui.ctx());
         self.replace_prompt(ui.ctx(), frame);
         self.generator_prompt(ui.ctx());
         self.caption_window(ui.ctx(), frame);
+    }
+
+    fn focused_preview(&mut self, ui: &mut Ui, accent: Color32, caption_timeline: bool) {
+        let available = ui.available_size();
+        let height = if caption_timeline {
+            (available.y - 184.0 - ui.spacing().item_spacing.y).max(168.0)
+        } else { available.y };
+        let (stage, _) = ui.allocate_exact_size(egui::vec2(available.x, height), Sense::hover());
+        region(ui, "editor-focus-preview", stage, |ui| self.stage_card(ui, accent));
+        if caption_timeline {
+            egui::ScrollArea::vertical().id_salt("expanded-caption-timeline").auto_shrink([false, false])
+                .show(ui, |ui| self.timeline(ui, accent));
+        } else {
+            self.timeline.suspend_waveforms();
+        }
     }
 
     fn editing_layout(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
@@ -428,6 +450,7 @@ impl Workbench {
             resize_preview_grip(ui, height, 123.0, maximum, &mut self.compact_preview_height);
         }
         if self.dock_open {
+            self.timeline.suspend_waveforms();
             let (dock, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
             region(ui, "editor-compact-dock", dock, |ui| self.dock_card(ui, frame, false));
         } else {
@@ -478,11 +501,7 @@ impl Workbench {
     fn upper(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
         let width = ui.available_width();
         if self.preview_expanded {
-            let viewport = ui.clip_rect().height();
-            let mut height = (viewport * 0.80).clamp(220.0, 565.0);
-            if !self.dock_open && !self.history.project.captions.is_empty() {
-                height = height.min((viewport - 198.0).max(210.0));
-            }
+            let height = (ui.clip_rect().height() * 0.80).clamp(220.0, 565.0);
             let (stage, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
             region(ui, "editor-stage", stage, |ui| self.stage_card(ui, accent));
             if self.dock_open {
@@ -580,7 +599,7 @@ impl Workbench {
             let transport = if ui.available_width() < 340.0 { 57.0 } else { 33.0 };
             // Leave the full transport buttons and card margin inside the focused monitor.
             let scrub_height = if self.preview_expanded { 39.0 } else { 0.0 };
-            let transcript = !self.history.project.captions.is_empty() && ui.available_height() >= 154.0;
+            let transcript = ui.available_height() >= 154.0 && self.history.project.captions.iter().any(|cue| cue.overlay.is_none());
             let caption_height = if transcript { ui.spacing().interact_size.y + ui.spacing().item_spacing.y } else { 0.0 };
             let height = (ui.available_height() - transport - scrub_height - caption_height - 5.0).max(42.0);
             let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
@@ -647,14 +666,16 @@ impl Workbench {
         if button.on_hover_text(details).clicked() { self.seek_input = Some((String::new(), true)); }
     }
 
-    fn seek_dialog(&mut self, ctx: &egui::Context) {
+    fn seek_dialog(&mut self, ctx: &egui::Context, bounds: Rect) {
         let Some((text, first)) = &mut self.seek_input else { return };
         let mut open = true;
         let mut target = None;
         let project = &self.history.project;
         let duration = project.duration();
         let fps = project.canvas.fps;
-        egui::Window::new("Go to time").open(&mut open).collapsible(false).resizable(false)
+        egui::Window::new("Go to time").id(egui::Id::unique("editor-go-to-time"))
+            .open(&mut open).collapsible(false).resizable(false)
+            .constrain_to(bounds).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label("Time or frame number");
                 let edit = ui.add(egui::TextEdit::singleline(text).hint_text("1.88, 01:23.400 or #48").desired_width(215.0));
@@ -886,6 +907,7 @@ impl Workbench {
             Ok((path, info)) => {
                 let name = filename(&path);
                 if self.change(ctx, |project| project.relink(id, path, info)).is_some() {
+                    self.timeline.clear_waveforms();
                     self.notice = Some(Notice::Info(format!("Relinked {name}")));
                 }
             }
@@ -1046,7 +1068,7 @@ impl Workbench {
         self.generator = None;
         self.export.clear_result();
         self.last_export = None;
-        self.timeline = timeline::Timeline::default();
+        self.timeline.reset();
         self.notice = None;
         self.revision = self.revision.wrapping_add(1);
         self.preview.reset();
@@ -1146,7 +1168,7 @@ impl Workbench {
 
     fn start_generator(&mut self, kind: Generated) {
         self.pause();
-        self.generator = Some(Generator { kind, at_start: self.playhead == 0, text: "Title".into(), rgb: [38; 3], duration: 2.0 });
+        self.generator = Some(Generator { kind, overlay: None, at_start: self.playhead == 0, text: "Title".into(), rgb: [38; 3], duration: 2.0 });
     }
 
     fn generator_prompt(&mut self, ctx: &egui::Context) {
@@ -1158,7 +1180,13 @@ impl Workbench {
             match draft.kind {
                 Generated::Title => {
                     ui.heading("Add Title");
-                    ui.add(egui::TextEdit::singleline(&mut draft.text).hint_text("Title text"));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.selectable_label(draft.overlay.is_none(), "Title card").clicked() { draft.overlay = None; }
+                        if ui.selectable_label(draft.overlay.is_some(), "Over footage").clicked() {
+                            draft.overlay.get_or_insert_with(Default::default);
+                        }
+                    });
+                    ui.add(egui::TextEdit::multiline(&mut draft.text).desired_rows(2).hint_text("Title text"));
                 }
                 Generated::Color => {
                     ui.heading("Add Color");
@@ -1169,11 +1197,16 @@ impl Workbench {
                 ui.label("Duration");
                 ui.add(egui::DragValue::new(&mut draft.duration).range(0.04..=600.0).speed(0.1).suffix(" s"));
             });
-            ui.horizontal(|ui| {
-                ui.label("Placement");
-                ui.selectable_value(&mut draft.at_start, true, "Beginning");
-                ui.selectable_value(&mut draft.at_start, false, "End");
-            });
+            if let Some(style) = &mut draft.overlay {
+                ui.label(format!("Starts at playhead {}", precise_clock(self.playhead)));
+                captions::overlay_style(ui, style);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Placement");
+                    ui.selectable_value(&mut draft.at_start, true, "Beginning");
+                    ui.selectable_value(&mut draft.at_start, false, "End");
+                });
+            }
             ui.horizontal(|ui| {
                 accept = ui.button("Add to Timeline").clicked();
                 cancel = ui.button("Cancel").clicked();
@@ -1183,6 +1216,15 @@ impl Workbench {
         if accept {
             let Some(draft) = self.generator.take() else { return; };
             let duration = ticks(draft.duration);
+            if let Some(style) = draft.overlay {
+                let at = self.playhead;
+                let range = cv_core::editor::Span { start: at, end: at.saturating_add(duration) };
+                if self.change(ctx, |p| p.timed_text(draft.text, range, Some(style))).is_some() {
+                    self.seek(at, ctx);
+                    self.notice = Some(Notice::Info("Title added. Double-click it in the text lane to edit.".into()));
+                }
+                return;
+            }
             if let Some(id) = self.change(ctx, |project| {
                 let id = match draft.kind {
                     Generated::Title => project.title(draft.text, duration)?,
@@ -1443,6 +1485,36 @@ mod workbench_tests {
     use super::*;
 
     #[test]
+    fn seek_dialog_centers_on_the_work_surface_and_keeps_keyboard_focus() {
+        for (viewport, sidebar) in [(egui::vec2(705.0, 486.0), 62.0), (egui::vec2(1300.0, 740.0), 174.0)] {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            theme::apply(&ctx, theme::TEXT, 1.0);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, viewport);
+            let work_surface = Rect::from_min_max(egui::pos2(sidebar + 18.0, 48.0), screen.max - egui::vec2(18.0, 14.0));
+            let mut editor = Workbench::default();
+            editor.history.project.canvas.fps = 24;
+            editor.history.project.color([42; 3], 3 * TICKS_PER_SECOND).unwrap();
+            editor.seek_input = Some((String::new(), true));
+            let mut frame = |events| {
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| editor.seek_dialog(ui.ctx(), work_surface));
+                output.textures_delta.clear();
+            };
+            frame(Vec::new());
+            frame(vec![egui::Event::Text("#48".to_owned())]);
+            let rect = ctx.memory(|memory| memory.area_rect(egui::Id::unique("editor-go-to-time"))).unwrap();
+            assert!(work_surface.contains_rect(rect));
+            assert!(rect.center().distance(work_surface.center()) < 2.0, "{rect:?} is off-center in {work_surface:?}");
+            frame(vec![egui::Event::Key {
+                key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(editor.seek_input.is_none(), "the initially focused text field should accept Enter");
+            assert_eq!(editor.playhead, frame_tick(47, 24));
+        }
+    }
+
+    #[test]
     fn go_to_a_numbered_frame_uses_the_visible_one_based_clock() {
         for fps in [24, 25, 30, 60] {
             let duration = 3 * TICKS_PER_SECOND;
@@ -1550,6 +1622,45 @@ mod workbench_tests {
                         Rect::from_min_size(feedback.1.pos, feedback.1.galley.size())
                     ), "Frame feedback clipped at {width} points and {scale} scale");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_caption_monitor_enlarges_the_picture_and_keeps_the_lane_on_screen() {
+        let mut editor = Workbench::default();
+        let end = 3 * TICKS_PER_SECOND;
+        editor.history.project.color([40; 3], end).unwrap();
+        editor.history.project.caption("Opening cue".into(), cv_core::editor::Span { start: 0, end }).unwrap();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(980.0, 675.0));
+        let mut ordinary = 0.0;
+        for expanded in [false, true] {
+            editor.preview_expanded = expanded;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                if expanded {
+                    editor.focused_preview(ui, Color32::LIGHT_BLUE, true);
+                } else {
+                    let stage = Rect::from_min_size(ui.min_rect().min, egui::vec2(500.0, 305.0));
+                    region(ui, "regular-caption-monitor", stage, |ui| editor.stage_card(ui, Color32::LIGHT_BLUE));
+                }
+            });
+            output.textures_delta.clear();
+            let area = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == Color32::BLACK => Some(r.rect.intersect(shape.clip_rect).area()),
+                _ => None,
+            }).fold(0.0_f32, f32::max);
+            if expanded {
+                assert!(area > ordinary * 1.8, "expanded {area}, ordinary {ordinary}");
+                for required in ["Caption", "Captions", "Opening cue"] {
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.text() == required && s.clip_rect.contains_rect(t.visual_bounding_rect()))),
+                        "missing {required} in expanded review");
+                }
+            } else {
+                assert!(area > 0.0);
+                ordinary = area;
             }
         }
     }

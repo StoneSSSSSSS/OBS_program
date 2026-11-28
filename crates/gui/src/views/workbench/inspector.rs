@@ -11,6 +11,14 @@ enum Properties {
     Sound { role: SoundRole, at: f64, input: f64, output: f64, gain: f64, fade: [f64; 2] },
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ShotTab {
+    #[default]
+    Timing,
+    Framing,
+    CameraAudio,
+}
+
 #[derive(Default)]
 pub(super) struct Inspector {
     selection: Option<Selection>,
@@ -18,7 +26,7 @@ pub(super) struct Inspector {
     properties: Option<Properties>,
     original: Option<Properties>,
     validation_error: Option<String>,
-    camera_audio: bool,
+    shot_tab: ShotTab,
     frame_units: bool,
     name: String,
     canvas: Option<Canvas>,
@@ -38,6 +46,7 @@ impl Workbench {
             state.canvas = Some(self.history.project.canvas);
         }
         if selection_changed {
+            state.shot_tab = ShotTab::Timing;
             state.scroll_offset = 0.0;
         }
         if selection_changed || revision_changed {
@@ -55,21 +64,35 @@ impl Workbench {
             let pending = if self.selected.is_some() { state.properties != state.original } else {
                 state.name != self.history.project.name || state.canvas != Some(self.history.project.canvas)
             };
-            let button = ui.button(label).on_hover_text("Apply edited fields. Enter also applies changes to a selected item.");
-            if matches!(self.selected, Some(Selection::Shot(_))) {
-                egui::ComboBox::from_id_salt("editor-trim-units").width(78.0)
-                    .selected_text(if state.frame_units { "Frames" } else { "Seconds" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut state.frame_units, false, "Seconds");
-                        ui.selectable_value(&mut state.frame_units, true, "Frames");
-                    }).response.on_hover_text(format!(
-                    "Enter source trims or card duration in frames on the {} fps project clock. Source Out is the first excluded frame.",
-                    self.history.project.canvas.fps));
+            let mut button = egui::Button::new(label);
+            if pending {
+                button = button.stroke(egui::Stroke::new(1.0, theme::TEXT));
             }
-            // Keep the first edit from pushing the fields down while a control is held.
-            ui.add_visible(pending, egui::Label::new(theme::small("Unapplied edits")));
-            button.clicked()
+            ui.add(button).on_hover_text(if pending {
+                "Unapplied edits. Enter also applies changes to a selected item."
+            } else {
+                "Apply edited fields. Enter also applies changes to a selected item."
+            }).clicked()
         }).inner;
+        if let Some(Properties::Shot { source: Source::Asset(id), .. }) = &state.properties {
+            let video = self.history.project.asset(*id).is_some_and(|asset| asset.info.kind == AssetKind::Video);
+            let previous = state.shot_tab;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 5.0;
+                let compact = ui.available_width() < 235.0;
+                let tab_label = |label| if compact { RichText::new(label).small() } else { RichText::new(label) };
+                ui.selectable_value(&mut state.shot_tab, ShotTab::Timing, tab_label("Timing"));
+                ui.selectable_value(&mut state.shot_tab, ShotTab::Framing, tab_label("Framing"))
+                    .on_hover_text("Picture fit, crop focus, rotation and mirroring");
+                if video {
+                    ui.selectable_value(&mut state.shot_tab, ShotTab::CameraAudio, tab_label("Camera audio"));
+                }
+            });
+            if state.shot_tab != previous {
+                state.scroll_offset = 0.0;
+            }
+        }
         if let Some(error) = &state.validation_error {
             ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap());
         }
@@ -178,46 +201,55 @@ impl Workbench {
         };
         match values {
             Properties::Shot { source, input, output, gain, fade, visual_transform } => {
-                let limit = match source {
+                let fps = project.canvas.fps;
+                let still_limit = seconds(i64::MAX as u64);
+                match source {
                     Source::Asset(id) => {
                         let asset = project.asset(*id).unwrap();
-                        let label = filename(&asset.path);
-                        ui.add(egui::Label::new(&label).truncate()).on_hover_text(asset.path.display().to_string());
-                        if asset.info.kind == AssetKind::Video { seconds(asset.info.duration) } else { seconds(i64::MAX as u64) }
+                        let asset_name = |ui: &mut Ui| {
+                            ui.add(egui::Label::new(filename(&asset.path)).truncate())
+                                .on_hover_text(asset.path.display().to_string());
+                        };
+                        match state.shot_tab {
+                            ShotTab::Timing => {
+                                ui.horizontal(|ui| {
+                                    trim_units(ui, &mut state.frame_units, fps);
+                                    asset_name(ui);
+                                });
+                                let unit = state.frame_units.then_some(fps);
+                                if asset.info.kind == AssetKind::Video {
+                                    trim_fields(ui, input, output, seconds(asset.info.duration), unit);
+                                } else {
+                                    duration_field(ui, *input, output, still_limit, unit);
+                                }
+                            }
+                            ShotTab::Framing => {
+                                visual_transform_fields(ui, visual_transform);
+                                asset_name(ui);
+                            }
+                            ShotTab::CameraAudio => {
+                                gain_field(ui, gain);
+                                fade_fields(ui, fade, *output - *input);
+                                asset_name(ui);
+                            }
+                        }
                     }
                     Source::Title(title) => {
-                        ui.label("Title Text");
+                        ui.horizontal_wrapped(|ui| {
+                            trim_units(ui, &mut state.frame_units, fps);
+                            ui.label("Title Text");
+                        });
                         ui.add(egui::TextEdit::singleline(title).desired_width(ui.available_width()));
-                        seconds(i64::MAX as u64)
+                        duration_field(ui, *input, output, still_limit, state.frame_units.then_some(fps));
                     }
                     Source::Color(color) => {
-                        ui.label("Matte Color");
-                        ui.color_edit_button_srgb(color);
-                        seconds(i64::MAX as u64)
+                        ui.horizontal_wrapped(|ui| {
+                            trim_units(ui, &mut state.frame_units, fps);
+                            ui.label("Matte Color");
+                            ui.color_edit_button_srgb(color);
+                        });
+                        duration_field(ui, *input, output, still_limit, state.frame_units.then_some(fps));
                     }
-                };
-                let timed_video = matches!(source, Source::Asset(id) if project.asset(*id).is_some_and(|asset| asset.info.kind == AssetKind::Video));
-                if timed_video {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut state.camera_audio, false, "Picture");
-                        ui.selectable_value(&mut state.camera_audio, true, "Camera audio");
-                    });
-                    if state.camera_audio {
-                        gain_field(ui, gain);
-                        fade_fields(ui, fade, *output - *input);
-                    }
-                }
-                let unit = state.frame_units.then_some(project.canvas.fps);
-                if timed_video {
-                    trim_fields(ui, input, output, limit, unit);
-                } else {
-                    let mut duration = *output - *input;
-                    if unit_time_field(ui, "Duration", &mut duration, limit - *input, unit).changed() {
-                        *output = *input + duration;
-                    }
-                }
-                if matches!(source, Source::Asset(_)) && !(timed_video && state.camera_audio) {
-                    visual_transform_fields(ui, visual_transform);
                 }
                 ui.label(RichText::new(format!("Timeline start {}", clock(at))).small().color(theme::TEXT_DIM));
             }
@@ -366,6 +398,23 @@ fn unit_time_field(ui: &mut Ui, label: &str, value: &mut f64, limit: f64, fps: O
     }).inner
 }
 
+fn trim_units(ui: &mut Ui, frame_units: &mut bool, fps: u32) {
+    egui::ComboBox::from_id_salt("editor-trim-units").width(78.0)
+        .selected_text(if *frame_units { "Frames" } else { "Seconds" })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(frame_units, false, "Seconds");
+            ui.selectable_value(frame_units, true, "Frames");
+        }).response.on_hover_text(format!(
+        "Enter source trims or card duration in frames on the {fps} fps project clock. Source Out is the first excluded frame."));
+}
+
+fn duration_field(ui: &mut Ui, input: f64, output: &mut f64, limit: f64, fps: Option<u32>) {
+    let mut duration = *output - input;
+    if unit_time_field(ui, "Duration", &mut duration, limit - input, fps).changed() {
+        *output = input + duration;
+    }
+}
+
 fn trim_fields(ui: &mut Ui, input: &mut f64, output: &mut f64, limit: f64, fps: Option<u32>) {
     let inline = ui.available_width() >= 310.0;
     ui.columns(2, |columns| {
@@ -450,18 +499,13 @@ fn visual_transform_fields(ui: &mut Ui, transform: &mut VisualTransform) {
 
 fn framing_fields(ui: &mut Ui, transform: &mut VisualTransform) {
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label("Framing");
+        let label = ui.label("Mode");
         let mut fill = matches!(transform.framing, Framing::Fill { .. });
         let was_fill = fill;
-        egui::ComboBox::from_id_salt("editor-shot-framing")
-            .width(88.0)
-            .selected_text(if fill { "Fill" } else { "Fit" })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut fill, false, "Fit").on_hover_text("Show the whole picture");
-                ui.selectable_value(&mut fill, true, "Fill").on_hover_text("Crop to fill the canvas");
-            })
-            .response
-            .labelled_by(label.id);
+        ui.selectable_value(&mut fill, false, "Fit").labelled_by(label.id)
+            .on_hover_text("Show the whole picture");
+        ui.selectable_value(&mut fill, true, "Fill").labelled_by(label.id)
+            .on_hover_text("Crop to fill the canvas");
         if fill != was_fill {
             transform.framing = if fill {
                 Framing::Fill { horizontal: 50, vertical: 50 }
@@ -471,14 +515,19 @@ fn framing_fields(ui: &mut Ui, transform: &mut VisualTransform) {
         }
     });
     if let Framing::Fill { horizontal, vertical } = &mut transform.framing {
-        let inline = ui.available_width() >= 204.0;
+        let compact = ui.available_width() < 220.0;
+        let inline = ui.available_width() >= 174.0;
         for (label, value, hint) in [
             ("Horizontal Focus", horizontal, "0% left · 50% center · 100% right"),
             ("Vertical Focus", vertical, "0% top · 50% center · 100% bottom"),
         ] {
             let field = |ui: &mut Ui| {
-                let axis = ui.label(label);
-                ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(30.0, 180.0);
+                let axis = ui.label(if compact { RichText::new(label).small() } else { RichText::new(label) });
+                if compact {
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    ui.spacing_mut().button_padding.y = 4.0;
+                }
+                ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(26.0, 180.0);
                 ui.add(egui::Slider::new(value, 0..=100).suffix("%"))
                     .labelled_by(axis.id).on_hover_text(hint);
             };
@@ -504,19 +553,23 @@ mod tests {
     use super::*;
     use crate::views::editor_layout::region;
     use cv_core::editor::{AssetInfo, TICKS_PER_SECOND};
-    use egui::{pos2, vec2, Event, MouseWheelSource, MouseWheelUnit, Rect, Sense, TouchPhase};
+    use egui::{pos2, vec2, Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Rect, Sense, TouchPhase};
     use std::path::PathBuf;
 
     struct View {
         preview_y: f32,
         offset: f32,
         focus_y: Option<f32>,
-        visible_text: Vec<String>,
+        visible_text: Vec<(String, Rect)>,
     }
 
     impl View {
         fn shows(&self, label: &str) -> bool {
-            self.visible_text.iter().any(|text| text == label)
+            self.label_rect(label).is_some()
+        }
+
+        fn label_rect(&self, label: &str) -> Option<Rect> {
+            self.visible_text.iter().find_map(|(text, rect)| (text == label).then_some(*rect))
         }
     }
 
@@ -524,8 +577,10 @@ mod tests {
         ctx: egui::Context,
         editor: Workbench,
         second: Selection,
+        still: Selection,
         height: f32,
         width: f32,
+        native_scale: f32,
     }
 
     impl Fixture {
@@ -545,6 +600,10 @@ mod tests {
             let second = project.import(PathBuf::from("Synthetic close.mp4"), video).unwrap();
             editor.selected = Some(Selection::Shot(project.append(first).unwrap()));
             let second = Selection::Shot(project.append(second).unwrap());
+            let still = project.import(PathBuf::from("Synthetic portrait.png"), AssetInfo {
+                kind: AssetKind::Image, fps_milli: None, duration: 0, width: 720, height: 1280,
+            }).unwrap();
+            let still = Selection::Shot(project.append(still).unwrap());
             for shot in &mut project.shots {
                 shot.visual_transform.framing = Framing::Fill { horizontal: 50, vertical: 50 };
             }
@@ -555,19 +614,22 @@ mod tests {
                 ctx,
                 editor,
                 second,
+                still,
                 height: 176.0,
                 width: 226.0,
+                native_scale: 1.0,
             }
         }
 
         fn frame(&mut self, events: Vec<Event>) -> View {
             let mut preview_y = 0.0;
             let mut offset = 0.0;
-            let input = egui::RawInput {
+            let mut input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 500.0))),
                 events,
                 ..Default::default()
             };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(self.native_scale);
             let mut output = self.ctx.run_ui(input, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let (row, _) = ui.allocate_exact_size(vec2(610.0, self.height), Sense::hover());
@@ -591,13 +653,26 @@ mod tests {
             let visible_text = output.shapes.iter().filter_map(|shape| {
                 match &shape.shape {
                     egui::Shape::Text(text) if shape.clip_rect.contains_rect(text.visual_bounding_rect()) => {
-                        Some(text.galley.text().to_owned())
+                        Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
                     }
                     _ => None,
                 }
             }).collect();
             output.textures_delta.clear();
             View { preview_y, offset, focus_y, visible_text }
+        }
+
+        fn click(&mut self, label: &str) -> View {
+            let pos = self.frame(Vec::new()).label_rect(label)
+                .unwrap_or_else(|| panic!("{label} is clipped or missing"))
+                .center();
+            self.frame(vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+            }]);
+            self.frame(vec![Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+            }]);
+            self.frame(Vec::new())
         }
     }
 
@@ -614,6 +689,7 @@ mod tests {
     #[test]
     fn inspector_wheel_moves_once_and_does_not_scroll_preview() {
         let mut fixture = Fixture::new();
+        fixture.click("Framing");
         let inspector = Event::PointerMoved(pos2(400.0, 95.0));
         let preview = Event::PointerMoved(pos2(150.0, 95.0));
         let initial = fixture.frame(vec![inspector.clone()]);
@@ -640,6 +716,7 @@ mod tests {
     #[test]
     fn inspector_preserves_same_shot_scroll_and_resets_for_a_different_shot() {
         let mut fixture = Fixture::new();
+        fixture.click("Framing");
         fixture.frame(vec![Event::PointerMoved(pos2(400.0, 95.0))]);
         fixture.frame(vec![wheel(-1.0, MouseWheelUnit::Line)]);
         let offset = fixture.frame(Vec::new()).offset;
@@ -661,11 +738,11 @@ mod tests {
     #[test]
     fn camera_audio_shows_gain_and_value_without_scrolling() {
         let mut fixture = Fixture::new();
-        fixture.editor.inspector.camera_audio = true;
-        for (width, height) in [(226.0, 210.0), (259.0, 230.0)] {
+        for (width, height) in [(220.0, 176.0), (226.0, 210.0), (259.0, 230.0)] {
             fixture.width = width;
             fixture.height = height;
-            let view = fixture.frame(Vec::new());
+            fixture.click("Timing");
+            let view = fixture.click("Camera audio");
             assert_eq!(view.offset, 0.0);
             // DragValue paints its numeric value and unit separately.
             for label in ["Gain", "100", "%"] {
@@ -691,22 +768,42 @@ mod tests {
     }
 
     #[test]
-    fn portrait_picture_exposes_trim_and_both_fill_focus_controls_without_scrolling() {
-        let mut fixture = Fixture::new();
-        fixture.height = 258.0;
-        fixture.editor.history.project.shots[0].visual_transform.framing =
-            Framing::Fill { horizontal: 100, vertical: 50 };
+    fn portrait_shots_show_timing_by_default_and_both_fill_focus_controls_in_one_click() {
+        for (width, height, scale) in [(220.0, 176.0, 1.0), (226.0, 194.0, 1.25), (259.0, 230.0, 1.5)] {
+            let mut fixture = Fixture::new();
+            fixture.width = width;
+            fixture.height = height;
+            fixture.native_scale = scale;
+            fixture.editor.history.project.shots[0].visual_transform.framing = Framing::Fit;
 
-        let view = fixture.frame(Vec::new());
-        assert_eq!(view.offset, 0.0);
-        for label in ["Source In", "Source Out", "Framing", "Fill", "Horizontal Focus", "100"] {
-            assert!(view.shows(label), "{label} is clipped in compact Picture");
-        }
-        fixture.height = 300.0;
-        let view = fixture.frame(Vec::new());
-        assert_eq!(view.offset, 0.0);
-        for label in ["Vertical Focus", "50"] {
-            assert!(view.shows(label), "{label} is clipped in Picture");
+            let timing = fixture.frame(Vec::new());
+            assert_eq!(timing.offset, 0.0);
+            for label in ["Timing", "Framing", "Camera audio", "Source In", "Source Out"] {
+                assert!(timing.shows(label), "{label} is clipped at {width} by {height}");
+            }
+            let framing = fixture.click("Framing");
+            assert!(framing.shows("Fit"));
+            assert!(!framing.shows("Horizontal Focus"));
+            let framing = fixture.click("Fill");
+            assert_eq!(framing.offset, 0.0);
+            for label in ["Mode", "Fill", "Horizontal Focus", "Vertical Focus"] {
+                assert!(framing.shows(label), "{label} is clipped at {width} by {height}");
+            }
+            assert_eq!(framing.visible_text.iter().filter(|(label, _)| label == "50").count(), 2,
+                "both focus values should be visible at {width} by {height}");
+
+            fixture.editor.selected = Some(fixture.still);
+            let timing = fixture.frame(Vec::new());
+            assert_eq!(timing.offset, 0.0);
+            for label in ["Timing", "Framing", "Duration"] {
+                assert!(timing.shows(label), "{label} missing from still Timing");
+            }
+            assert!(!timing.shows("Camera audio"));
+            let framing = fixture.click("Framing");
+            assert_eq!(framing.offset, 0.0);
+            for label in ["Mode", "Fill", "Horizontal Focus", "Vertical Focus"] {
+                assert!(framing.shows(label), "{label} missing from still Framing");
+            }
         }
     }
 
@@ -714,16 +811,26 @@ mod tests {
     fn pending_edit_header_keeps_portrait_framing_controls_in_place() {
         let mut fixture = Fixture::new();
         fixture.height = 350.0;
-        for width in [210.0, 226.0, 250.0, 280.0, 315.0] {
+        for (width, horizontal) in [(210.0, 60), (226.0, 65), (250.0, 70), (280.0, 75), (315.0, 80)] {
             fixture.width = width;
-            let clean = fixture.frame(Vec::new()).focus_y.unwrap();
+            let clean = fixture.click("Framing").focus_y.unwrap();
+            let framing = Framing::Fill { horizontal, vertical: 50 };
             let Some(Properties::Shot { visual_transform, .. }) = &mut fixture.editor.inspector.properties else {
                 panic!("the selected shot should have editable framing");
             };
-            visual_transform.framing = Framing::Fill { horizontal: 60, vertical: 50 };
+            visual_transform.framing = framing;
             let pending = fixture.frame(Vec::new()).focus_y.unwrap();
             assert_eq!(pending, clean, "the pending edit moved the focus control at width {width}");
-            fixture.editor.inspector.properties = fixture.editor.inspector.original.clone();
+            fixture.click("Timing");
+            assert_eq!(fixture.click("Framing").focus_y.unwrap(), clean);
+            let Some(Properties::Shot { visual_transform, .. }) = &fixture.editor.inspector.properties else {
+                panic!("switching tabs should retain the selected shot");
+            };
+            assert_eq!(visual_transform.framing, framing);
+
+            let applied = fixture.click("Apply Changes");
+            assert_eq!(applied.focus_y.unwrap(), clean, "committing the edit moved the focus control at width {width}");
+            assert_eq!(fixture.editor.history.project.shots[0].visual_transform.framing, framing);
         }
     }
 }

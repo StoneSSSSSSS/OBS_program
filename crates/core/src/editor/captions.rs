@@ -9,11 +9,25 @@ use std::path::Path;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptionPosition { #[default] Bottom, Top }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TitlePosition { Top, #[default] Center, Bottom }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TitleSize { Small, #[default] Medium, Large }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayStyle {
+    pub position: TitlePosition,
+    pub size: TitleSize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Caption {
     pub id: Id,
     pub range: Span,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<OverlayStyle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +97,7 @@ impl Project {
     pub fn caption_run_at(&self, at: u64) -> CaptionRun {
         let mut range = Span { start: 0, end: u64::MAX };
         let mut text = String::new();
-        for cue in &self.captions {
+        for cue in self.captions.iter().filter(|cue| cue.overlay.is_none()) {
             if at < cue.range.start {
                 range.end = range.end.min(cue.range.start);
             } else if at >= cue.range.end {
@@ -99,10 +113,14 @@ impl Project {
     }
 
     pub fn caption(&mut self, text: String, range: Span) -> Result<Id> {
+        self.timed_text(text, range, None)
+    }
+
+    pub fn timed_text(&mut self, text: String, range: Span, overlay: Option<OverlayStyle>) -> Result<Id> {
         ensure!(!text.trim().is_empty(), "Enter the caption text.");
         range.check(i64::MAX as u64)?;
         let id = self.allocate_id()?;
-        self.captions.push(Caption { id, range, text });
+        self.captions.push(Caption { id, range, text, overlay });
         Ok(id)
     }
 
@@ -120,10 +138,10 @@ impl Project {
 
     pub fn export_srt(&self, path: &Path) -> Result<()> {
         ensure!(path.extension().and_then(|x| x.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("srt")), "Use the .srt extension.");
-        if self.captions.is_empty() { bail!("Add a caption before exporting subtitles."); }
+        let mut cues: Vec<_> = self.captions.iter().filter(|cue| cue.overlay.is_none()).collect();
+        if cues.is_empty() { bail!("Add a subtitle before exporting an SRT."); }
         let path = std::path::absolute(path)?;
         let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Choose an output folder.")?)?;
-        let mut cues: Vec<_> = self.captions.iter().collect();
         cues.sort_by_key(|cue| (cue.range.start, cue.id));
         for (i, cue) in cues.into_iter().enumerate() {
             let a = cue.range.start / 10_000;
@@ -138,7 +156,7 @@ impl Project {
     /// Make non-overlapping display intervals, joining simultaneous subtitles on separate lines.
     pub fn caption_runs(&self) -> Vec<CaptionRun> {
         let mut changes: BTreeMap<u64, Vec<(usize, bool)>> = BTreeMap::new();
-        for (i, cue) in self.captions.iter().enumerate() {
+        for (i, cue) in self.captions.iter().enumerate().filter(|(_, cue)| cue.overlay.is_none()) {
             changes.entry(cue.range.start).or_default().push((i, true));
             changes.entry(cue.range.end).or_default().push((i, false));
         }
@@ -163,6 +181,32 @@ impl Project {
 mod tests {
     use super::*;
     use crate::editor::TICKS_PER_SECOND as S;
+
+    #[test]
+    fn overlay_titles_preserve_the_picture_timeline_and_stay_out_of_subtitles() -> Result<()> {
+        let mut p = Project::default();
+        p.color([70; 3], 4 * S)?;
+        let range = Span { start: S, end: 3 * S };
+        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large };
+        p.timed_text("Opening title".into(), range, Some(style))?;
+        p.caption("Sous-titre".into(), range)?;
+        assert_eq!(p.shots.len(), 1);
+        assert_eq!(p.duration(), 4 * S);
+        assert_eq!(p.caption_run_at(S).text, "Sous-titre");
+        assert_eq!(p.caption_runs(), [CaptionRun { range, text: "Sous-titre".into() }]);
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("subtitles.srt");
+        p.export_srt(&file)?;
+        let srt = std::fs::read_to_string(file)?;
+        assert!(srt.contains("Sous-titre") && !srt.contains("Opening title"));
+        let part = p.slice(Span { start: 2 * S, end: 4 * S })?;
+        assert_eq!(part.captions[0].range, Span { start: 0, end: S });
+        assert_eq!(part.captions[0].overlay, Some(style));
+        let saved = dir.path().join("edit.cvproj");
+        p.save(&saved)?;
+        assert_eq!(Project::load(&saved)?.captions, p.captions);
+        Ok(())
+    }
 
     #[test]
     fn captions_slice_join_and_round_trip_across_windows_text_formats() -> Result<()> {

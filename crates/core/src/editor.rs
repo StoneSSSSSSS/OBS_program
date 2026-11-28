@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 mod captions;
 mod storage;
-pub use captions::{Caption, CaptionPosition, CaptionRun};
+pub use captions::{Caption, CaptionPosition, CaptionRun, OverlayStyle, TitlePosition, TitleSize};
 #[cfg(test)]
 mod tests;
 

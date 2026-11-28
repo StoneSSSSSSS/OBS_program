@@ -47,7 +47,7 @@ impl Workbench {
                     let painter = ui.painter_at(track);
                     painter.rect_filled(track, 3.0, theme::SIDEBAR);
                     painter.text(track.left_center() + egui::vec2(6.0, 0.0), Align2::LEFT_CENTER,
-                        "Captions", FontId::proportional(12.0), theme::TEXT_DIM);
+                        if cues.iter().any(|cue| cue.overlay.is_some()) { "Text" } else { "Captions" }, FontId::proportional(12.0), theme::TEXT_DIM);
                     let first = row.partition_point(|&i| cues[i].range.end <= window.start);
                     for &i in &row[first..] {
                         let cue = &cues[i];
@@ -59,8 +59,9 @@ impl Workbench {
                         if !clip.is_positive() { continue; }
                         let response = ui.interact(clip, ui.make_persistent_id(("caption-span", cue.id)), Sense::click());
                         let first_line = cue.text.lines().next().unwrap_or("");
+                        let kind = if cue.overlay.is_some() { "Title" } else { "Caption" };
                         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true,
-                            format!("Caption {first_line}, {} to {} (exclusive)", precise_clock(cue.range.start), precise_clock(cue.range.end))));
+                            format!("{kind} {first_line}, {} to {} (exclusive)", precise_clock(cue.range.start), precise_clock(cue.range.end))));
                         let border = if response.hovered() || response.has_focus() { theme::TEXT } else { theme::BORDER_STRONG };
                         painter.rect(clip, 2.0, theme::SURFACE2, Stroke::new(1.0, border), StrokeKind::Inside);
                         if clip.width() > 18.0 {
@@ -103,7 +104,7 @@ mod tests {
     #[test]
     fn touching_and_overlapping_cues_stay_individually_selectable() {
         let cues = [(5, 12), (0, 5), (1, 8), (8, 9)].into_iter().enumerate()
-            .map(|(i, (start, end))| Caption { id: i as u64 + 1, range: Span { start, end }, text: String::new() })
+            .map(|(i, (start, end))| Caption { id: i as u64 + 1, range: Span { start, end }, text: String::new(), overlay: None })
             .collect::<Vec<_>>();
         let mut cache = CaptionRows::default();
         cache.update(1, &cues);

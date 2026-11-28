@@ -198,7 +198,7 @@ impl App {
         if matches!(self.page, Page::Recordings | Page::Clips) {
             self.c.player.set_paused(true);
         }
-        if self.page == Page::Editor { self.editor.pause(); }
+        if self.page == Page::Editor { self.editor.leave(); }
         self.page = page;
     }
 

@@ -8,16 +8,16 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | --- | ---: | --- |
 | Single-frame correction | 100/100 | All 99 retained source numbers and timestamps matched. |
 | Media handoff and relink | 97/100 | Both packaged cameras reopened using relative links. The 175-frame master and all hashes passed. The reviewer requested a relink receipt and guidance for redirecting a source that was still online. |
-| Client revision | 99/100 | Undo, alternate card duration, both cameras and audio passed. Wiki missed “move chapter card”. |
-| Location sound | 99/100 | All three onsets, half gain and the silent tail passed. Selecting Camera audio left Gain below the Inspector viewport. |
-| Portrait montage | 97/100 | All 270 frames matched in the 24 fps portrait master, including the scoreboard crop and 54-frame portrait hold. Inspector framing and rate controls and the portrait guide needed fewer steps. |
-| Long assembly | 99/100 | The 6,405-frame master passed inspection. Finding a late shot and stepping from the compact workspace required extra interaction. |
-| Accessible screening | 98/100 | All 225 bilingual caption frames matched the SRT. The held last picture and exclusive end needed clearer feedback. |
-| Narrated tutorial | 99/100 | Both versions aligned. The reviewer measured a startup difference against another AAC decoder. |
-| Sports highlight | 99/100 | All 95 pictures and the selected audio matched. Color information was missing from the export. |
+| Client revision | 98/100 | All 353 rendered pictures and camera audio matched. Seconds and frames were easy to confuse. The search for an exact frame opened the removal guide. |
+| Location sound | 99/100 | Three cue starts matched within a sample, the middle cue measured 50.03%, and the closing two seconds were digital silence. The selected file moved below the Media Bin controls. |
+| Portrait montage | 96/100 | All 222 frames of a 9.25-second portrait trailer matched. Focus controls needed a taller Inspector, and the Wiki search for an exact still duration ranked another guide first. |
+| Long assembly | 97/100 | A 6,395-frame master preserved all other shots and closing audio. The compact thumbnail lacked an expansion label, and the Wiki missed “broadcast master”. |
+| Accessible screening | 98/100 | All 279 pictures matched, including 54 frames with captions over black. The standard preview made accents hard to read, and expanding it hid the caption lane. |
+| Narrated tutorial | 95/100 | The 12-second mixes had identical picture and a 7.96 dB bed difference in both preview and MP4. The reviewer deducted for missing listening evidence, delay before playback, an offscreen fade control and help search. |
+| Sports highlight | 97/100 | Two 110-frame exports matched on decoded video, audio, timing and color. The reviewer wanted an explanation of source counters, project frame numbering and output color. |
 | Edge cases | 100/100 | Stacked notices, Unicode paths, rejected edits, source preservation and retry passed in the focused round. |
 
-The separate square-teaser ideas review scored 84/100 on its own usability scale. It requested clearer soundtrack placement and guidance on hard cuts and audio crossfades. A fresh review keeps the original score in place until another operator uses the changes.
+The first square-teaser ideas review scored 84/100 on its own usability scale. A second operator scored 90/100 and verified an 8.5-second square MP4 with a picture cut on the 4-second music accent. They requested audio waveforms, simpler title overlays and visible fade controls.
 
 ## First deliveries
 

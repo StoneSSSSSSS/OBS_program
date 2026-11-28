@@ -12,6 +12,8 @@ mod stills;
 mod title;
 mod visual_transforms;
 
+pub mod waveform;
+
 use anyhow::{bail, ensure, Context, Result};
 use cv_core::editor::{AssetInfo, AssetKind, Canvas, Project, Source, Span, TICKS_PER_SECOND};
 use image::RgbaImage;

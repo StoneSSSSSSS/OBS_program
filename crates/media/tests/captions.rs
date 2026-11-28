@@ -6,6 +6,48 @@ use std::path::PathBuf;
 
 #[test]
 #[ignore = "requires a local Windows media profile and native encoders"]
+fn styled_titles_overlay_the_same_shot_and_coexist_with_subtitles() -> Result<()> {
+    use cv_core::editor::{frame_tick, OverlayStyle, TitlePosition, TitleSize};
+    let base = PathBuf::from(std::env::var_os("CLIPVAULT_DATA_DIR").context("choose a test profile")?);
+    std::fs::create_dir_all(&base)?;
+    let out = tempfile::Builder::new().prefix("overlay-check-").tempdir_in(&base)?;
+    let mut project = Project::default();
+    project.canvas = Canvas { width: 640, height: 360, fps: 25 };
+    project.color([33, 120, 60], 4 * S)?;
+    for (start, end, position, size) in [(25, 75, TitlePosition::Top, TitleSize::Large),
+        (40, 65, TitlePosition::Center, TitleSize::Small)] {
+        let span = Span { start: frame_tick(start, 25), end: frame_tick(end, 25) };
+        project.timed_text("EXHIBIT".into(), span, Some(OverlayStyle { position, size }))?;
+    }
+    project.caption("Sous-titre".into(), Span { start: 2 * S, end: 3 * S + S / 2 })?;
+    let output = out.path().join("styled-titles.mp4");
+    render(&project, &output, &RenderControl::default())?;
+    let reader = Mp4Reader::open(&output)?;
+    let video = reader.video().context("Missing published video")?;
+    for index in [0, 24, 25, 39, 40, 49, 50, 64, 65, 74, 75, 87, 88, 99] {
+        let at = frame_tick(index, 25);
+        let paused = image::DynamicImage::ImageRgba8(thumbnail(&project, at, 640, 360)?).to_rgb8();
+        let (frame, _) = frame_at_time(&reader, video, at as f64 / S as f64 + 0.000001)?;
+        for (label, img) in [("preview", paused), ("MP4", nv12_to_rgb(&frame, 640))] {
+            let mut ink = [0; 3];
+            for (_, y, pixel) in img.enumerate_pixels() {
+                if pixel.0.iter().all(|&value| value > 180) {
+                    ink[(y / 120).min(2) as usize] += 1;
+                }
+            }
+            let actual = ink.map(|count| count > 20);
+            assert_eq!(actual, [(25..75).contains(&index), (40..65).contains(&index), (50..88).contains(&index)],
+                "{label} zones at frame {index}: {ink:?}");
+            if index == 50 { assert!(ink[0] > 2 * ink[1], "{label} must preserve title size"); }
+            let [red, green, blue] = img.get_pixel(5, 5).0;
+            assert!(green > red + 20 && green > blue + 20, "{label} lost its underlying picture");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local Windows media profile and native encoders"]
 fn caption_panel_and_text_exist_only_during_cue_in_preview_and_export() -> Result<()> {
     let base = PathBuf::from(std::env::var_os("CLIPVAULT_DATA_DIR").context("choose a test profile")?);
     std::fs::create_dir_all(&base)?;
