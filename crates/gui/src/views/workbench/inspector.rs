@@ -177,6 +177,16 @@ impl Workbench {
                     }
                 };
                 let timed_video = matches!(source, Source::Asset(id) if project.asset(*id).is_some_and(|asset| asset.info.kind == AssetKind::Video));
+                if timed_video {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut state.camera_audio, false, "Picture");
+                        ui.selectable_value(&mut state.camera_audio, true, "Camera audio");
+                    });
+                    if state.camera_audio {
+                        gain_field(ui, gain);
+                        fade_fields(ui, fade, *output - *input);
+                    }
+                }
                 let unit = state.frame_units.then_some(project.canvas.fps);
                 if timed_video {
                     trim_fields(ui, input, output, limit, unit);
@@ -187,19 +197,8 @@ impl Workbench {
                     }
                 }
                 ui.label(RichText::new(format!("Timeline start {}", clock(at))).small().color(theme::TEXT_DIM));
-                if matches!(source, Source::Asset(_)) {
-                    if timed_video {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut state.camera_audio, false, "Picture");
-                            ui.selectable_value(&mut state.camera_audio, true, "Camera audio");
-                        });
-                    }
-                    if timed_video && state.camera_audio {
-                        gain_field(ui, gain);
-                        fade_fields(ui, fade, *output - *input);
-                    } else {
-                        visual_transform_fields(ui, visual_transform);
-                    }
+                if matches!(source, Source::Asset(_)) && !(timed_video && state.camera_audio) {
+                    visual_transform_fields(ui, visual_transform);
                 }
             }
             Properties::Sound { role, at, input, output, gain, fade } => {
@@ -490,6 +489,7 @@ mod tests {
         preview_y: f32,
         offset: f32,
         focus_y: Option<f32>,
+        gain_visible: bool,
     }
 
     struct Fixture {
@@ -557,8 +557,13 @@ mod tests {
                 egui::Shape::Text(text) if text.galley.text() == "Horizontal Focus" => Some(text.pos.y),
                 _ => None,
             });
+            // DragValue paints its numeric value and unit separately.
+            let gain_visible = ["Gain", "100", "%"].iter().all(|label| output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == *label && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
+            }));
             output.textures_delta.clear();
-            View { preview_y, offset, focus_y }
+            View { preview_y, offset, focus_y, gain_visible }
         }
     }
 
@@ -617,6 +622,19 @@ mod tests {
         fixture.editor.selected = first;
         fixture.height = 176.0;
         assert_eq!(fixture.frame(Vec::new()).offset, 0.0, "the original shot kept stale scroll across resize");
+    }
+
+    #[test]
+    fn camera_audio_shows_gain_and_value_without_scrolling() {
+        let mut fixture = Fixture::new();
+        fixture.editor.inspector.camera_audio = true;
+        for (width, height) in [(226.0, 210.0), (259.0, 230.0)] {
+            fixture.width = width;
+            fixture.height = height;
+            let view = fixture.frame(Vec::new());
+            assert_eq!(view.offset, 0.0);
+            assert!(view.gain_visible, "Camera gain hidden at {width} by {height}");
+        }
     }
 
     #[test]

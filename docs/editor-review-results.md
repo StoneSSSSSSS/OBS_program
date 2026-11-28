@@ -2,6 +2,25 @@
 
 Each first-time tester receives one editing brief, a separate running Windows app, private synthetic inputs and the in-app Wiki. The review awards 40 points for completing the edit, 25 for the published result, 15 for saving and preserving sources, 10 for controls and 10 for help. Keep each first result and its later retest separate. The local screenshots, editable projects and exported media live under the ignored `.clipvault-local/qa/editor-reviews` folder.
 
+## Latest independent results
+
+| Editing job | Latest score | Last independently checked result |
+| --- | ---: | --- |
+| Single-frame correction | 100/100 | All 99 retained source numbers and timestamps matched. |
+| Media handoff and relink | 98/100 | Moved project, restored sources, export and original hashes passed. Wiki missed “publish”. |
+| Client revision | 99/100 | Undo, alternate card duration, both cameras and audio passed. Wiki missed “move chapter card”. |
+| Location sound | 99/100 | All three onsets, half gain and the silent tail passed. Selecting Camera audio left Gain below the Inspector viewport. |
+| Portrait montage | 96/100 | All 234 frames and the exact final hold passed. Inspector scrolling and crop help caused friction. |
+| Long assembly | 99/100 | The 6,405-frame master passed inspection. Finding a late shot and stepping from the compact workspace required extra interaction. |
+| Accessible screening | 98/100 | All 225 bilingual caption frames matched the SRT. The held last picture and exclusive end needed clearer feedback. |
+| Narrated tutorial | 99/100 | Both versions aligned. The reviewer measured a startup difference against another AAC decoder. |
+| Sports highlight | 99/100 | All 95 pictures and the selected audio matched. Color information was missing from the export. |
+| Edge cases | 100/100 | Stacked notices, Unicode paths, rejected edits, source preservation and retry passed in the focused round. |
+
+The separate square-teaser ideas review scored 84/100 on its own usability scale. It requested clearer soundtrack placement and guidance on hard cuts and audio crossfades. A fresh review keeps the original score in place until another operator uses the changes.
+
+## First deliveries
+
 | Brief | First score | Evidence from the first delivery |
 | --- | ---: | --- |
 | Single-frame correction | 98 | Decoded all 99 numbered frames at 25 fps. The movie contains 000–046 and 048–099. The source hash matched. The frame-rate setting was hard to reach, and a new timestamp could appear over an older image. |
@@ -70,6 +89,8 @@ A separate ideas reviewer scored the square event teaser **84/100 for usability*
 The fifth edge review confirmed that all Media Bin actions and filenames remained accessible under a Unicode export receipt. Locked project saves, export name collisions, two complete outputs and original hashes passed. The reviewer again scored **99/100** because a project save confirmation stacked beneath the export receipt and reduced the file list to part of a row.
 
 A fourth long-assembly reviewer scored **97/100**. Only video 43 changed from 6.00 to 4.40 seconds. The first 6,200 pictures and 248 seconds of PCM matched a separately exported original exactly. The 110 retained replay frames, the three-second closing card and all ten source hashes survived. At 660 × 480, expanding the preview placed the frame controls below the visible area. The Wiki searches “conform” and “picture duration” missed the workflow. In a subsequent 660 × 480 run, expanding the monitor kept the numbered picture, scrub bar and both frame buttons visible together. Two mouse clicks advanced two project frames without scrolling.
+
+A fifth sound reviewer scored **99/100**. Three independent cue placements at 1.00, 3.75 and 6.50 seconds matched the source effect with zero-sample offset. The middle RMS was 50.02% of the first, and all 72,000 samples per channel were zero between 7.50 and 9.00 seconds. The original files and saved edit survived. The remaining issue was scrolling to see Gain after switching to Camera audio.
 
 A fifth screening reviewer scored **98/100**. The reopened preview, UTF-8 SRT and all 225 exported frames agreed on the bilingual cues, including the 5.500-second change to closing credits. The remaining deductions concerned the clock precision and the description of the held last picture at the exclusive endpoint. A follow-up in the packaged Windows app showed the preceding subtitle on project frame 165 at 5.499 seconds and the closing credit on frame 166 at 5.500. The End button displayed 7.500 with the last frame held. Stepping back displayed the same frame 225 at its start, 7.4666667.
 
