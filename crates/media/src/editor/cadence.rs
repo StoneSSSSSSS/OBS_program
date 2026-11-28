@@ -6,13 +6,14 @@ mod tests;
 
 use super::{reframe, RenderControl};
 use crate::mp4::{
-    flat::FlatWriter,
+    flat::{FlatWriter, TrackTiming},
+    presentation,
     reader::{Mp4Reader, Sample, TrackKind},
     SampleRef, TrackSpec,
 };
 use anyhow::{ensure, Context, Result};
 use cv_core::editor::TICKS_PER_SECOND;
-use std::{fs::OpenOptions, io::{Seek, SeekFrom, Write}, path::Path};
+use std::path::Path;
 
 /// The native encoder may assign a short interior sample at an off-grid trim.
 /// Repair the staging file in place when possible. Return a compressed-packet
@@ -29,8 +30,9 @@ pub(super) fn normalize(
     let track = &reader.tracks[index];
     let mut samples = reader.samples(index, 0, u64::MAX)?;
     let original_count = samples.len();
-    let end = (u128::from(duration) * u128::from(track.timescale)).div_ceil(u128::from(TICKS_PER_SECOND)) as i64;
-    while samples.last().is_some_and(|sample| sample.duration == 0 && sample.pts() >= end) {
+    let end = presentation::duration_ceil(duration, track.timescale)?;
+    let exact_end = u128::from(duration) * u128::from(track.timescale) % u128::from(TICKS_PER_SECOND) == 0;
+    while samples.last().is_some_and(|sample| sample.duration == 0 && sample.pts() >= end as i64) {
         samples.pop();
     }
     let removed_empty_tail = samples.len() != original_count;
@@ -41,7 +43,18 @@ pub(super) fn normalize(
         let expected = ((i as u128 * u128::from(track.timescale) + u128::from(fps / 2)) / u128::from(fps)) as i64;
         (samples[sample].pts() - track_start).abs_diff(expected)
     }).max().unwrap_or(0);
-    if max_drift <= 1 && samples.len() == frame_count && !removed_empty_tail {
+    // Allow one tick only when the media clock cannot represent every
+    // project frame exactly. Check the final sample even on a perfect grid.
+    let grid_tolerance = u64::from(track.timescale % fps != 0);
+    let (track_end, movie_scale) = reader.declared_track_end(index);
+    let correct_end = exact_end
+        && track_end == presentation::duration_ceil(duration, movie_scale)?
+        && presentation.last().is_some_and(|&i| {
+            samples[i].pts() - track_start + i64::from(samples[i].duration) == end as i64
+        })
+        && samples.last().is_some_and(|sample| sample.end() == track.header_duration)
+        && track.edit.map_or(track.header_duration == end, |(_, duration)| duration == 0 || duration == end);
+    if max_drift <= grid_tolerance && samples.len() == frame_count && !removed_empty_tail && correct_end {
         return Ok(false);
     }
 
@@ -61,22 +74,16 @@ pub(super) fn normalize(
         copy_with_grid(&video, repaired_index, packets, &reader, remuxed, fps, duration, control)?;
         return Ok(true);
     }
-    if !removed_empty_tail && track_start == 0 && track.timescale % fps == 0 && samples.iter().all(|sample| sample.cts == 0) {
+    if !removed_empty_tail && exact_end && track.edit.is_none() && !reader.is_fragmented()
+        && track.timescale % fps == 0 && samples.iter().all(|sample| sample.cts == 0)
+    {
         let step = track.timescale / fps;
-        let trailing = samples.last().context("Windows rendered no video samples")?.end()
-            .saturating_sub((samples.len() as u64 - 1) * u64::from(step));
-        // Leave the original track/movie duration and every chunk offset alone.
-        if (1..=u64::from(step)).contains(&trailing) {
-            if let Some((offset, mut table)) = reader.video_decode_timing_table(track.id)? {
-                if align_decode_table(&mut table, samples.len(), step, trailing as u32)? {
-                    drop(reader);
-                    control.check()?;
-                    let mut file = OpenOptions::new().write(true).open(path)?;
-                    file.seek(SeekFrom::Start(offset))?;
-                    file.write_all(&table)?;
-                    return Ok(false);
-                }
-            }
+        let tail = end - (samples.len() as u64 - 1) * u64::from(step);
+        if presentation::repair_video_decode_timing(path, &reader, track.id, duration, end, |table| {
+            align_decode_table(table, samples.len(), step, u32::try_from(tail)?)
+        })? {
+            control.check()?;
+            return Ok(false);
         }
     }
 
@@ -113,12 +120,12 @@ fn presentation_order(samples: &[Sample]) -> Vec<usize> {
 }
 
 pub(super) fn step_and_tail(fps: u32, count: usize, duration: u64) -> Result<(u32, u32)> {
-    let step = 1000u32;
-    let total = (u128::from(duration) * u128::from(fps * step)).div_ceil(u128::from(TICKS_PER_SECOND));
+    let (scale, total) = presentation::exact_duration(fps * 1000, duration)?;
+    let step = scale / fps;
     let starts_before_end = count.checked_sub(1).context("The output has no video frames")?;
-    let tail = total.checked_sub(starts_before_end as u128 * u128::from(step))
+    let tail = total.checked_sub(starts_before_end as u64 * u64::from(step))
         .context("Frame timestamps exceed the timeline")?;
-    ensure!((1..=u128::from(step)).contains(&tail), "The last frame extends beyond the timeline");
+    ensure!((1..=u64::from(step)).contains(&tail), "The last frame extends beyond the timeline");
     Ok((step, u32::try_from(tail)?))
 }
 
@@ -137,6 +144,8 @@ fn copy_with_grid(
     let audio = audio_reader.tracks.iter().enumerate().filter(|(_, track)| track.kind == TrackKind::Audio);
     let tracks: Vec<_> = std::iter::once((video_reader, video, &video_reader.tracks[video]))
         .chain(audio.map(|(i, track)| (audio_reader, i, track))).collect();
+    let audio_ids: Vec<_> = tracks[1..].iter().map(|(_, _, track)| track.id).collect();
+    let (movie_scale, audio_timing) = presentation::read_track_timings(audio_reader, &audio_ids)?;
     let specs: Vec<_> = tracks.iter().enumerate().map(|(i, (_, _, track))| TrackSpec {
         id: i as u32 + 1,
         timescale: if i == 0 { fps * step } else { track.timescale },
@@ -159,11 +168,21 @@ fn copy_with_grid(
     let mut positions = vec![0; tracks.len()];
     let mut writer = FlatWriter::new(destination, &specs, 0)?;
     writer.reserve_presentation_edit_space();
+    writer.set_movie_timescale(movie_scale);
+    writer.set_track_timing(0, TrackTiming {
+        movie_duration: presentation::duration_ceil(duration, movie_scale)?,
+        media_duration: (video_count as u64 - 1) * u64::from(step) + u64::from(tail),
+        edit: None,
+    });
+    for (i, timing) in audio_timing.into_iter().enumerate() {
+        writer.set_track_timing(i + 1, timing);
+    }
+    let mut video_dts = 0;
     loop {
         control.check()?;
         let next = packet_tracks.iter().enumerate().filter_map(|(i, packets)| {
             packets.get(positions[i]).map(|sample| {
-                let dts = if i == 0 { positions[i] as u64 * u64::from(step) } else { sample.dts };
+                let dts = if i == 0 { video_dts } else { sample.dts };
                 (i, dts as u128 * u128::from(TICKS_PER_SECOND) / u128::from(specs[i].timescale))
             })
         }).min_by_key(|&(_, pts)| pts);
@@ -172,18 +191,17 @@ fn copy_with_grid(
         let sample = &packet_tracks[track][i];
         let data = tracks[track].0.read(sample)?;
         let (duration, cts) = if track == 0 {
-            let duration = if i + 1 == video_count { tail } else { step };
-            (duration, i32::try_from((ranks[i] - i as i64) * i64::from(step))?)
+            let rank = ranks[i];
+            // A B picture may decode after the final presentation picture.
+            let duration = if rank + 1 == video_count as i64 { tail } else { step };
+            let cts = i32::try_from(rank * i64::from(step) - i64::try_from(video_dts)?)?;
+            video_dts += u64::from(duration);
+            (duration, cts)
         } else {
             (sample.duration, sample.cts)
         };
         writer.add(track, &SampleRef { data: &data, duration, sync: sample.sync, cts })?;
         positions[track] += 1;
-    }
-    for (i, (_, _, track)) in tracks.iter().enumerate().skip(1) {
-        if let Some((start, duration)) = track.edit {
-            writer.set_edit(i, start.max(0) as u64, duration);
-        }
     }
     writer.finish(destination, None)?;
     Ok(())

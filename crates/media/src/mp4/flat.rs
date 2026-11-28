@@ -17,6 +17,13 @@ struct Entry {
     cts: i32,
 }
 
+/// Original track timing in the writer's movie clock and this track's media clock.
+pub(crate) struct TrackTiming {
+    pub movie_duration: u64,
+    pub media_duration: u64,
+    pub edit: Option<Vec<u8>>,
+}
+
 struct Track {
     spec: TrackSpec,
     samples: Vec<Entry>,
@@ -24,6 +31,7 @@ struct Track {
     chunks: Vec<(u64, u32)>,
     /// (media time where presentation starts, presented duration in track ticks).
     edit: Option<(u64, u64)>,
+    preserved_timing: Option<TrackTiming>,
 }
 
 pub struct FlatWriter {
@@ -34,6 +42,7 @@ pub struct FlatWriter {
     last_track: Option<usize>,
     created: u64,
     movie_padding: u64,
+    movie_timescale: u32,
 }
 
 impl FlatWriter {
@@ -45,16 +54,26 @@ impl FlatWriter {
             tmp_path,
             tmp,
             data_len: 0,
-            tracks: tracks.iter().map(|s| Track { spec: s.clone(), samples: Vec::new(), chunks: Vec::new(), edit: None }).collect(),
+            tracks: tracks.iter().map(|s| Track { spec: s.clone(), samples: Vec::new(), chunks: Vec::new(), edit: None, preserved_timing: None }).collect(),
             last_track: None,
             created: created_unix_s + MP4_EPOCH_OFFSET,
             movie_padding: 0,
+            movie_timescale: 1000,
         })
     }
 
     /// Keep the fast-start layout when appending an editor presentation edit.
     pub(crate) fn reserve_presentation_edit_space(&mut self) {
         self.movie_padding = 1024;
+    }
+
+    /// Keep the source movie clock when copying compressed samples and edits.
+    pub(crate) fn set_movie_timescale(&mut self, timescale: u32) {
+        self.movie_timescale = timescale;
+    }
+
+    pub(crate) fn set_track_timing(&mut self, idx: usize, timing: TrackTiming) {
+        self.tracks[idx].preserved_timing = Some(timing);
     }
 
     /// Index of the track with this id.
@@ -107,14 +126,14 @@ impl FlatWriter {
         let mdat_hdr = if large_mdat { 16 } else { 8 };
         // moov size doesn't depend on the chunk offsets' values, only on
         // whether they need 64 bits: build once to measure, once for real.
-        let probe = build_moov(&self.tracks, self.created, 0, false);
+        let probe = build_moov(&self.tracks, self.created, self.movie_timescale, 0, false);
         let mut base = ftyp_len + probe.len() as u64 + meta_len + self.movie_padding + mdat_hdr;
         let co64 = base + self.data_len > u32::MAX as u64;
         if co64 {
-            let probe = build_moov(&self.tracks, self.created, 0, true);
+            let probe = build_moov(&self.tracks, self.created, self.movie_timescale, 0, true);
             base = ftyp_len + probe.len() as u64 + meta_len + self.movie_padding + mdat_hdr;
         }
-        let moov = build_moov(&self.tracks, self.created, base, co64);
+        let moov = build_moov(&self.tracks, self.created, self.movie_timescale, base, co64);
         head.bytes(&moov.0);
         if self.movie_padding != 0 {
             let free = head.begin(b"free");
@@ -164,33 +183,44 @@ impl FlatWriter {
     }
 }
 
-fn movie_ticks(ticks: u64, timescale: u32) -> u64 {
-    (ticks as u128 * 1000 / timescale.max(1) as u128) as u64
+fn movie_ticks(ticks: u64, timescale: u32, movie_timescale: u32) -> u64 {
+    (u128::from(ticks) * u128::from(movie_timescale) / u128::from(timescale.max(1))) as u64
 }
 
-fn presented_ticks(t: &Track) -> u64 {
-    match t.edit {
-        Some((_, d)) => d,
-        None => t.samples.iter().map(|e| e.duration as u64).sum(),
+fn track_movie_ticks(track: &Track, movie_timescale: u32) -> u64 {
+    if let Some(timing) = &track.preserved_timing {
+        return timing.movie_duration;
     }
+    let presented = track.edit.map_or_else(
+        || track.samples.iter().map(|sample| u64::from(sample.duration)).sum(),
+        |(_, duration)| duration,
+    );
+    movie_ticks(presented, track.spec.timescale, movie_timescale)
 }
 
-fn build_moov(tracks: &[Track], created: u64, data_base: u64, co64: bool) -> Buf {
+fn build_moov(tracks: &[Track], created: u64, movie_timescale: u32, data_base: u64, co64: bool) -> Buf {
     let mut b = Buf::default();
     let moov = b.begin(b"moov");
-    let movie_dur = tracks.iter().map(|t| movie_ticks(presented_ticks(t), t.spec.timescale)).max().unwrap_or(0);
+    let movie_dur = tracks.iter().map(|track| track_movie_ticks(track, movie_timescale)).max().unwrap_or(0);
     let next = tracks.iter().map(|t| t.spec.id).max().unwrap_or(0) + 1;
-    write_mvhd(&mut b, created, 1000, movie_dur, next);
+    write_mvhd(&mut b, created, movie_timescale, movie_dur, next);
     for t in tracks {
         let video = t.spec.codec.is_video();
-        let media_dur: u64 = t.samples.iter().map(|e| e.duration as u64).sum();
+        let media_dur = t.preserved_timing.as_ref()
+            .map_or_else(|| t.samples.iter().map(|sample| u64::from(sample.duration)).sum(), |timing| timing.media_duration);
         let trak = b.begin(b"trak");
-        write_tkhd(&mut b, &t.spec, created, movie_ticks(presented_ticks(t), t.spec.timescale));
-        if let Some((start, dur)) = t.edit {
+        write_tkhd(&mut b, &t.spec, created, track_movie_ticks(t, movie_timescale));
+        if let Some(timing) = &t.preserved_timing {
+            if let Some(body) = &timing.edit {
+                let edts = b.begin(b"edts");
+                b.bytes(body);
+                b.end(edts);
+            }
+        } else if let Some((start, dur)) = t.edit {
             let edts = b.begin(b"edts");
             let elst = b.begin_full(b"elst", 1, 0);
             b.u32(1);
-            b.u64(movie_ticks(dur, t.spec.timescale));
+            b.u64(movie_ticks(dur, t.spec.timescale, movie_timescale));
             b.u64(start);
             b.u16(1);
             b.u16(0);

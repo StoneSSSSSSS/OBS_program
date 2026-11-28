@@ -36,6 +36,7 @@ pub struct TrackInfo {
     pub edit: Option<(i64, u64)>,
     /// Total edit-list duration, including explicit empty edits, in movie ticks.
     movie_edit_duration: Option<u64>,
+    movie_duration: u64,
     editor_scrub_layout: bool,
     pub(crate) stable_avc_config: bool,
     /// Media duration in ticks from the header (0 for fragmented files).
@@ -246,7 +247,7 @@ pub(super) fn children(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
     out
 }
 
-fn child<'a>(b: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
+pub(super) fn child<'a>(b: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
     children(b).into_iter().find(|(t, _)| t == typ).map(|(_, v)| v)
 }
 
@@ -353,34 +354,39 @@ impl Mp4Reader {
         Ok(changed)
     }
 
-    /// (type, header length, total size) of the box at `pos`, if its header is complete.
-    /// Locate the decode-time table of a flat movie's specified video track.
-    pub(crate) fn video_decode_timing_table(&self, id: u32) -> Result<Option<(u64, Vec<u8>)>> {
+    /// Absolute offset and contents of the movie box, excluding its header.
+    pub(crate) fn movie_metadata(&self) -> Result<Option<(u64, Vec<u8>)>> {
         let len = self.file.metadata()?.len();
         let mut offset = 0;
         while let Some((kind, header, size)) = self.box_header(offset, len)? {
-            if size > len - offset { return Ok(None); }
-            let payload = offset + header;
-            if &kind == b"moov" {
-                let mut movie = vec![0; usize::try_from(size - header)?];
-                read_at(&self.file, payload, &mut movie)?;
-                for (_, track) in children(&movie).into_iter().filter(|(kind, _)| kind == b"trak") {
-                    let Some(tkhd) = child(track, b"tkhd") else { continue };
-                    let mut header = Rd::new(tkhd);
-                    let (version, _) = header.full()?;
-                    header.skip(if version == 1 { 16 } else { 8 })?;
-                    if header.u32()? != id {
-                        continue;
-                    }
-                    let table = child(track, b"mdia").and_then(|media| child(media, b"minf"))
-                        .and_then(|media| child(media, b"stbl")).and_then(|table| child(table, b"stts"))
-                        .context("The rendered video has no sample timing table")?;
-                    let relative = table.as_ptr() as usize - movie.as_ptr() as usize;
-                    return Ok(Some((payload + relative as u64, table.to_owned())));
-                }
+            if size > len - offset {
                 return Ok(None);
             }
+            if &kind == b"moov" {
+                let payload = offset + header;
+                return Ok(Some((payload, self.read_vec(payload, usize::try_from(size - header)?)?)));
+            }
             offset += size;
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn video_decode_timing_table(&self, id: u32) -> Result<Option<(u64, Vec<u8>)>> {
+        let Some((payload, movie)) = self.movie_metadata()? else { return Ok(None) };
+        for (_, track) in children(&movie).into_iter().filter(|(kind, _)| kind == b"trak") {
+            let Some(tkhd) = child(track, b"tkhd") else { continue };
+            let mut header = Rd::new(tkhd);
+            let (version, _) = header.full()?;
+            header.skip(if version == 1 { 16 } else { 8 })?;
+            if header.u32()? != id {
+                continue;
+            }
+            let table = child(track, b"mdia").and_then(|media| child(media, b"minf"))
+                .and_then(|media| child(media, b"stbl")).and_then(|table| child(table, b"stts"))
+                .context("The rendered video has no sample timing table")?;
+            let relative = table.as_ptr() as usize - movie.as_ptr() as usize;
+            return Ok(Some((payload + relative as u64, table.to_owned())));
         }
         Ok(None)
     }
@@ -485,6 +491,8 @@ impl Mp4Reader {
             r.skip(8)?;
         }
         let id = r.u32()?;
+        r.skip(4)?;
+        let movie_duration = if v == 1 { r.u64()? } else { u64::from(r.u32()?) };
         let matrix_at = if v == 1 { 52 } else { 40 };
         let mdia = child(trak, b"mdia").context("mdia")?;
         let mdhd = child(mdia, b"mdhd").context("mdhd")?;
@@ -542,6 +550,7 @@ impl Mp4Reader {
                 edit,
                 header_duration: duration,
                 movie_edit_duration,
+                movie_duration,
                 editor_scrub_layout,
                 stable_avc_config,
             },
@@ -742,6 +751,11 @@ impl Mp4Reader {
     /// Audio tracks we can decode, in file order.
     pub fn audio(&self) -> Vec<usize> {
         (0..self.tracks.len()).filter(|i| self.tracks[*i].kind == TrackKind::Audio && self.tracks[*i].codec.is_audio()).collect()
+    }
+
+    /// Declared presentation end of a track, in the movie clock.
+    pub(crate) fn declared_track_end(&self, idx: usize) -> (u64, u32) {
+        (self.tracks[idx].movie_duration, self.movie_timescale)
     }
 
     /// End of the last sample of a track, in ticks.

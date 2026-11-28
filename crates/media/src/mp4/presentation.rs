@@ -1,6 +1,10 @@
 //! Set the editor movie's presentation end without changing compressed samples.
 
-use super::{reader::children, Buf};
+use super::{
+    flat::TrackTiming,
+    reader::{child, children, Mp4Reader},
+    Buf,
+};
 use anyhow::{ensure, Context, Result};
 use cv_core::editor::TICKS_PER_SECOND;
 use std::{fs::{File, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::Path};
@@ -93,6 +97,94 @@ pub(crate) fn limit(path: &Path, duration: u64) -> Result<()> {
     Ok(())
 }
 
+fn track_by_id(movie: &[u8], id: u32) -> Result<(&[u8], &[u8])> {
+    for (_, track) in children(movie).into_iter().filter(|(kind, _)| kind == b"trak") {
+        let header = child(track, b"tkhd").context("Missing MP4 track header")?;
+        if read32(header, time_fields(header)?)? == id {
+            return Ok((track, header));
+        }
+    }
+    anyhow::bail!("Missing MP4 track {id}")
+}
+
+pub(crate) fn duration_ceil(duration: u64, timescale: u32) -> Result<u64> {
+    Ok(u64::try_from(
+        (u128::from(duration) * u128::from(timescale)).div_ceil(u128::from(TICKS_PER_SECOND)),
+    )?)
+}
+
+/// Copy the source clock and edit payloads for compressed tracks without
+/// rounding edit durations or dropping empty or subsequent edit entries.
+pub(crate) fn read_track_timings(reader: &Mp4Reader, ids: &[u32]) -> Result<(u32, Vec<TrackTiming>)> {
+    let (_, movie) = reader.movie_metadata()?.context("Missing MP4 movie metadata")?;
+    let header = child(&movie, b"mvhd").context("Missing MP4 movie header")?;
+    let scale = read32(header, time_fields(header)?)?;
+    ensure!(scale > 0, "Invalid MP4 movie timescale");
+    let timings = ids.iter().map(|&id| {
+        let (track, header) = track_by_id(&movie, id)?;
+        let media = child(track, b"mdia").and_then(|mdia| child(mdia, b"mdhd"))
+            .context("Missing MP4 media header")?;
+        Ok(TrackTiming {
+            movie_duration: duration_field(header, time_fields(header)? + 8)?,
+            media_duration: duration_field(media, time_fields(media)? + 4)?,
+            edit: child(track, b"edts").map(<[u8]>::to_vec),
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    Ok((scale, timings))
+}
+
+/// Rewrite a flat, unedited video's sample timing and duration headers
+/// together when every box can keep its size and absolute file position.
+pub(crate) fn repair_video_decode_timing(
+    path: &Path,
+    reader: &Mp4Reader,
+    id: u32,
+    duration: u64,
+    media_end: u64,
+    align_table: impl FnOnce(&mut [u8]) -> Result<bool>,
+) -> Result<bool> {
+    let Some((offset, mut movie)) = reader.movie_metadata()? else { return Ok(false) };
+    let movie_header = child(&movie, b"mvhd").context("Missing MP4 movie header")?;
+    let (track, track_header) = track_by_id(&movie, id)?;
+    if child(track, b"edts").is_some() {
+        return Ok(false);
+    }
+    let media = child(track, b"mdia").context("Missing MP4 media box")?;
+    let media_header = child(media, b"mdhd").context("Missing MP4 media header")?;
+    let table = child(media, b"minf")
+        .and_then(|info| child(info, b"stbl"))
+        .and_then(|samples| child(samples, b"stts"))
+        .context("Missing MP4 decode timing table")?;
+    let mut aligned = table.to_vec();
+    if !align_table(&mut aligned)? {
+        return Ok(false);
+    }
+
+    let movie_fields = time_fields(movie_header)?;
+    let movie_scale = read32(movie_header, movie_fields)?;
+    let media_scale = read32(media_header, time_fields(media_header)?)?;
+    ensure!(movie_scale > 0 && media_scale > 0, "Invalid MP4 timescale");
+    let track_end = duration_ceil(duration, movie_scale)?;
+    let movie_end = duration_field(movie_header, movie_fields + 4)?.max(track_end);
+    let updates = [
+        (movie_header, patch_header(movie_header, true, movie_scale, movie_end)?),
+        (track_header, patch_header(track_header, false, 0, track_end)?),
+        (media_header, patch_header(media_header, true, media_scale, media_end)?),
+        (table, aligned),
+    ];
+    if updates.iter().any(|(old, new)| old.len() != new.len()) {
+        return Ok(false);
+    }
+    let updates = updates.map(|(old, new)| (old.as_ptr() as usize - movie.as_ptr() as usize, new));
+    for (start, bytes) in updates {
+        movie[start..start + bytes.len()].copy_from_slice(&bytes);
+    }
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&movie)?;
+    Ok(true)
+}
+
 fn capped_movie(movie: &[u8], duration: u64) -> Result<Option<Vec<u8>>> {
     let movie_boxes = children(movie);
     let movie_header = movie_boxes.iter().find(|(kind, _)| kind == b"mvhd").context("Missing MP4 movie duration")?.1;
@@ -100,7 +192,7 @@ fn capped_movie(movie: &[u8], duration: u64) -> Result<Option<Vec<u8>>> {
     let old_scale = read32(movie_header, time_fields)?;
     ensure!(old_scale != 0 && duration != 0, "Invalid MP4 movie timescale or presentation duration");
     let old_duration = duration_field(movie_header, time_fields + 4)?;
-    let (new_scale, end) = movie_end(old_scale, duration)?;
+    let (new_scale, end) = exact_duration(old_scale, duration)?;
     let multiplier = u64::from(new_scale / old_scale);
 
     let mut changed = old_scale != new_scale || old_duration != end;
@@ -121,7 +213,7 @@ fn capped_movie(movie: &[u8], duration: u64) -> Result<Option<Vec<u8>>> {
     Ok(changed.then_some(output.0))
 }
 
-fn movie_end(old_scale: u32, duration: u64) -> Result<(u32, u64)> {
+pub(crate) fn exact_duration(old_scale: u32, duration: u64) -> Result<(u32, u64)> {
     let ticks = u128::from(duration) * u128::from(old_scale);
     let clock = u128::from(TICKS_PER_SECOND);
     if ticks % clock == 0 {
@@ -312,7 +404,7 @@ mod tests {
         let capped = capped_movie(&movie.0, expected)?.context("Expected a modified movie")?;
         let entries = children(&capped[8..]);
         let header = entries.iter().find(|(k, _)| k == b"mvhd").unwrap().1;
-        let (scale, end) = movie_end(48_000, expected)?;
+        let (scale, end) = exact_duration(48_000, expected)?;
         assert_eq!(scale, 30_000_000);
         assert_eq!(read32(header, 20)?, scale);
         assert_eq!(read64(header, 24)?, end);
