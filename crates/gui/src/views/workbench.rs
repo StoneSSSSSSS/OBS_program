@@ -8,7 +8,7 @@ mod preview;
 mod timeline;
 mod title_monitor;
 
-use super::{editor_layout::region, workbench_wiki::{self, Wiki}};
+use super::{editor_layout::{region, remember_interaction_rect}, workbench_wiki::{self, Wiki}};
 use crate::{app::Ctx, qa_driver, theme};
 use anyhow::{bail, Context as _, Result};
 use cv_core::editor::{frame_number, frame_tick, last_frame, preview_frame, Asset, AssetInfo, AssetKind, History, Id, Project, SoundRole, TICKS_PER_SECOND};
@@ -19,6 +19,42 @@ use std::{
 };
 
 const PROJECT_EXTENSION: &str = "cvproj";
+const COMPACT_WIDTH: f32 = 600.0;
+const PREVIEW_DIVIDER_HEIGHT: f32 = 13.0;
+
+struct PreviewHeight {
+    visible: f32,
+    minimum: f32,
+    maximum: f32,
+}
+
+impl PreviewHeight {
+    fn for_workspace(
+        ui: &Ui, compact: bool, dock_open: bool, portrait: bool, captions: bool, preference: Option<f32>,
+    ) -> Option<Self> {
+        let available = ui.available_height();
+        let divider = PREVIEW_DIVIDER_HEIGHT + 2.0 * ui.spacing().item_spacing.y;
+        let controls = if compact && dock_open { 144.0 } else { timeline::height_for_tracks(ui, portrait, captions, 1) };
+        let minimum = if compact { 122.0 } else { 188.0 };
+        let room = available - divider - controls;
+        if compact && room < minimum {
+            return None;
+        }
+
+        let maximum = room.clamp(minimum, 900.0);
+        let default = if compact {
+            (available * 0.60).min((maximum - 18.0).max(minimum))
+        } else {
+            let comfortable = if portrait { (available * 0.66).min(625.0) }
+                else if captions { (available * 0.56).min(398.0) }
+                else { (available * 0.54).min(328.0) };
+            let fit_tracks = available - divider - timeline::height_for_tracks(ui, portrait, captions, 4);
+            // Fit the four main tracks when there is room for a usable preview as well.
+            comfortable.min(fit_tracks.max(minimum))
+        };
+        Some(Self { visible: preference.unwrap_or(default).clamp(minimum, maximum), minimum, maximum })
+    }
+}
 const MIN_WINDOW: Vec2 = egui::vec2(360.0, 500.0);
 pub(crate) const STANDARD_MIN_WINDOW: Vec2 = egui::vec2(690.0, 500.0);
 
@@ -230,6 +266,9 @@ impl Workbench {
         let mut project = Project::default();
         let id = project.title("Opening title".into(), 2 * TICKS_PER_SECOND).expect("fixture title");
         project.color([62; 3], 3 * TICKS_PER_SECOND).expect("fixture color");
+        if page == "workbench_portrait" {
+            project.canvas = cv_core::editor::Canvas { width: 1080, height: 1920, fps: 25 };
+        }
         *self = Self::default();
         self.saved = project.clone();
         self.history = History::new(project);
@@ -246,6 +285,9 @@ impl Workbench {
             } else {
                 self.notice = Some(Notice::Error("Imported 1 file · Skipped 2 · Unsupported media".into()));
             }
+        } else if page == "workbench_compact_status" {
+            self.notice = Some(Notice::Info("Saved a revised highlight.cvproj".into()));
+            self.export.qa_saved(PathBuf::from("An exported film with a long descriptive filename.mp4"));
         } else if page == "workbench_short_captions" {
             self.history.project.caption("Opening cue".into(), cv_core::editor::Span { start: 0, end: TICKS_PER_SECOND }).expect("fixture cue");
         }
@@ -326,8 +368,8 @@ impl Workbench {
 
     fn editing_layout(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
         self.commands(ui, frame);
-        let compact = ui.available_width() < 600.0 || self.preview_expanded;
-        if compact {
+        let compact = ui.available_width() < COMPACT_WIDTH;
+        if compact || self.preview_expanded {
             ui.horizontal_wrapped(|ui| {
                 if ui.selectable_label(!self.dock_open, "Timeline").clicked() { self.dock_open = false; }
                 self.dock_button(ui, Dock::Media, "Media Bin");
@@ -339,17 +381,25 @@ impl Workbench {
         }
         self.output_status(ui, frame);
         ui.add_space(6.0);
-        if ui.available_width() < 600.0 && !self.preview_expanded {
-            self.compact_workspace(ui, frame, accent);
+        let project = &self.history.project;
+        let portrait = project.canvas.height > project.canvas.width;
+        let height = PreviewHeight::for_workspace(ui, compact, self.dock_open, portrait,
+            !project.captions.is_empty(), if compact { self.compact_preview_height } else { self.wide_preview_height });
+        if compact && !self.preview_expanded {
+            self.compact_workspace(ui, frame, accent, height);
         } else {
             egui::ScrollArea::vertical()
-            .id_salt("editor-workbench")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.upper(ui, frame, accent);
-                ui.add_space(10.0);
-                self.timeline(ui, accent);
-            });
+                .id_salt("editor-workbench")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.preview_expanded {
+                        self.expanded_workspace(ui, frame, accent);
+                        ui.add_space(10.0);
+                    } else if let Some(height) = height {
+                        self.upper(ui, frame, accent, height);
+                    }
+                    self.timeline(ui, accent);
+                });
         }
     }
 
@@ -508,21 +558,13 @@ impl Workbench {
         }
     }
 
-    fn compact_workspace(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
-        let width = ui.available_width();
-        let available = ui.available_height();
-        let has_captions = !self.history.project.captions.is_empty();
-        if available < if has_captions { 320.0 } else { 265.0 } {
-            if !self.dock_open || (self.history.project.duration() > 0 && ui.ctx().viewport_rect().height() >= 430.0) {
-                self.compact_preview_transport(ui, accent);
-            }
-        } else {
-            let maximum = (available - if has_captions { 188.0 } else { 138.0 }).max(123.0);
-            let preferred = self.compact_preview_height.unwrap_or(available * 0.40);
-            let height = preferred.clamp(123.0, maximum);
-            let (stage, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
-            region(ui, "editor-stage", stage, |ui| self.stage_card(ui, accent));
-            resize_preview_grip(ui, height, 123.0, maximum, &mut self.compact_preview_height);
+    fn compact_workspace(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32, height: Option<PreviewHeight>) {
+        if let Some(height) = height {
+            let (stage, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height.visible), Sense::hover());
+            region(ui, "editor-stage", stage, |ui| self.compact_stage_card(ui, accent));
+            resize_preview_grip(ui, height, &mut self.compact_preview_height);
+        } else if !self.dock_open || (self.history.project.duration() > 0 && ui.ctx().viewport_rect().height() >= 430.0) {
+            self.compact_preview_transport(ui, accent);
         }
         if self.dock_open {
             self.timeline.suspend_waveforms();
@@ -573,27 +615,21 @@ impl Workbench {
         }
     }
 
-    fn upper(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
+    fn expanded_workspace(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
         let width = ui.available_width();
-        if self.preview_expanded {
-            let height = (ui.clip_rect().height() * 0.80).clamp(220.0, 565.0);
-            let (stage, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
-            region(ui, "editor-stage", stage, |ui| self.stage_card(ui, accent));
-            if self.dock_open {
-                ui.add_space(6.0);
-                let (dock, _) = ui.allocate_exact_size(egui::vec2(width, 230.0), Sense::hover());
-                region(ui, "editor-compact-dock", dock, |ui| self.dock_card(ui, frame, false));
-            }
-            return;
+        let height = (ui.clip_rect().height() * 0.80).clamp(220.0, 565.0);
+        let (stage, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+        region(ui, "editor-stage", stage, |ui| self.stage_card(ui, accent));
+        if self.dock_open {
+            ui.add_space(6.0);
+            let (dock, _) = ui.allocate_exact_size(egui::vec2(width, 230.0), Sense::hover());
+            region(ui, "editor-compact-dock", dock, |ui| self.dock_card(ui, frame, false));
         }
+    }
 
-        let viewport = ui.clip_rect().height();
-        let maximum = (viewport - 135.0).clamp(222.0, 900.0);
-        let canvas = self.history.project.canvas;
-        let default = if canvas.height > canvas.width { (viewport * 0.66).clamp(260.0, 625.0) }
-            else if !self.history.project.captions.is_empty() { (viewport * 0.53).clamp(248.0, 398.0) }
-            else { (viewport * 0.43).clamp(222.0, 328.0) };
-        let height = self.wide_preview_height.unwrap_or(default).clamp(222.0, maximum);
+    fn upper(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32, preview: PreviewHeight) {
+        let width = ui.available_width();
+        let height = preview.visible;
         let (row, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
         let gap = 9.0;
         if width >= 900.0 {
@@ -612,7 +648,7 @@ impl Workbench {
             region(ui, "editor-stage", stage, |ui| self.stage_card(ui, accent));
             region(ui, "editor-dock", dock, |ui| self.dock_card(ui, frame, true));
         }
-        resize_preview_grip(ui, height, 222.0, maximum, &mut self.wide_preview_height);
+        resize_preview_grip(ui, preview, &mut self.wide_preview_height);
     }
 
     fn dock_card(&mut self, ui: &mut Ui, frame: &eframe::Frame, show_switcher: bool) {
@@ -631,6 +667,26 @@ impl Workbench {
         });
     }
 
+    fn compact_stage_card(&mut self, ui: &mut Ui, accent: Color32) {
+        card(ui, |ui| {
+            let transport_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            let transcript = self.history.project.captions.iter().any(|cue| cue.overlay.is_none())
+                && ui.available_height() >= 150.0;
+            let height = (ui.available_height() - transport_height * if transcript { 2.0 } else { 1.0 }).max(42.0);
+            self.preview_picture(ui, accent, height);
+            if transcript { self.caption_readout(ui); }
+            ui.horizontal(|ui| {
+                if ui.available_width() < 360.0 { ui.spacing_mut().button_padding.x = 7.0; }
+                let duration = self.history.project.duration();
+                self.play_button(ui, duration);
+                self.frame_buttons(ui, duration);
+                if ui.button("Expand").on_hover_text("Expand Preview").clicked() { self.preview_expanded = true; }
+                if ui.available_width() >= 175.0 { self.frame_rate_menu(ui); }
+                self.transport_time(ui, true);
+            });
+        });
+    }
+
     fn stage_card(&mut self, ui: &mut Ui, accent: Color32) {
         card(ui, |ui| {
             let duration = self.history.project.duration();
@@ -645,28 +701,9 @@ impl Workbench {
                     let button = ui.button(label);
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, action));
                     if button.on_hover_text(action).clicked() { self.preview_expanded = !self.preview_expanded; }
-                    let canvas = self.history.project.canvas;
-                    let mut fps = canvas.fps;
-                    let source_rate = self.selected_asset.and_then(|id| self.history.project.asset(id))
-                        .and_then(|asset| asset.info.fps_milli);
-                    ui.menu_button(format!("{fps} fps"), |ui| {
-                        ui.label("Project frame rate");
-                        if let Some(rate) = source_rate {
-                            if [24_000, 25_000, 30_000, 60_000].contains(&rate) {
-                                if ui.button(format!("Match selected source · {} fps", rate / 1000)).clicked() {
-                                    fps = rate / 1000;
-                                    ui.close();
-                                }
-                            } else { ui.label(format!("Selected source: {} fps", format_fps(rate))); }
-                        }
-                        for value in [24, 25, 30, 60] {
-                            if ui.selectable_value(&mut fps, value, format!("{value} fps")).clicked() { ui.close(); }
-                        }
-                    }).response.on_hover_text("Change project frame rate");
-                    if fps != canvas.fps {
-                        self.change(ui.ctx(), |p| { p.canvas.fps = fps; Ok(()) });
-                    }
+                    self.frame_rate_menu(ui);
                     if ui.available_width() >= 68.0 {
+                        let canvas = self.history.project.canvas;
                         ui.label(theme::small(format!("{}×{}", canvas.width, canvas.height)));
                     }
                 });
@@ -677,17 +714,8 @@ impl Workbench {
             let transcript = ui.available_height() >= 154.0 && self.history.project.captions.iter().any(|cue| cue.overlay.is_none());
             let caption_height = if transcript { ui.spacing().interact_size.y + ui.spacing().item_spacing.y } else { 0.0 };
             let height = (ui.available_height() - transport - scrub_height - caption_height - 5.0).max(42.0);
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, duration > 0, "Toggle preview playback"));
-            self.preview.picture(ui, rect, &self.history.project, accent, self.revision, self.playhead);
-            if response.clicked() { self.toggle_play(ui.ctx()); }
-            if transcript {
-                let project = &self.history.project;
-                let fps = project.canvas.fps;
-                let at = self.preview.playing_frame_time(self.revision).unwrap_or(self.playhead);
-                let visible = preview_frame(at, duration, fps).map_or(0, |frame| frame_tick(frame, fps));
-                self.captions.readout(ui, project, self.revision, visible);
-            }
+            self.preview_picture(ui, accent, height);
+            if transcript { self.caption_readout(ui); }
             if self.preview_expanded {
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = ui.available_width();
@@ -699,16 +727,58 @@ impl Workbench {
                 });
             }
             ui.horizontal_wrapped(|ui| {
-                let playing = self.preview.playing();
-                if ui.add_enabled(duration > 0, egui::Button::new(if playing { "Pause" } else { "Play" }))
-                    .on_hover_text("Space").clicked()
-                {
-                    self.toggle_play(ui.ctx());
-                }
+                self.play_button(ui, duration);
                 self.frame_buttons(ui, duration);
                 self.transport_time(ui, false);
             });
         });
+    }
+
+    fn preview_picture(&mut self, ui: &mut Ui, accent: Color32, height: f32) {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+        let has_picture = self.history.project.duration() > 0;
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, has_picture, "Toggle preview playback"));
+        self.preview.picture(ui, rect, &self.history.project, accent, self.revision, self.playhead);
+        if response.clicked() { self.toggle_play(ui.ctx()); }
+    }
+
+    fn caption_readout(&mut self, ui: &mut Ui) {
+        let project = &self.history.project;
+        let fps = project.canvas.fps;
+        let at = self.preview.playing_frame_time(self.revision).unwrap_or(self.playhead);
+        let visible = preview_frame(at, project.duration(), fps).map_or(0, |frame| frame_tick(frame, fps));
+        self.captions.readout(ui, project, self.revision, visible);
+    }
+
+    fn play_button(&mut self, ui: &mut Ui, duration: u64) {
+        let label = if self.preview.playing() { "Pause" } else { "Play" };
+        if ui.add_enabled(duration > 0, egui::Button::new(label)).on_hover_text("Space").clicked() {
+            self.toggle_play(ui.ctx());
+        }
+    }
+
+    fn frame_rate_menu(&mut self, ui: &mut Ui) {
+        let original = self.history.project.canvas.fps;
+        let mut fps = original;
+        let source_rate = self.selected_asset.and_then(|id| self.history.project.asset(id))
+            .and_then(|asset| asset.info.fps_milli);
+        ui.menu_button(format!("{fps} fps"), |ui| {
+            ui.label("Project frame rate");
+            if let Some(rate) = source_rate {
+                if [24_000, 25_000, 30_000, 60_000].contains(&rate) {
+                    if ui.button(format!("Match selected source · {} fps", rate / 1000)).clicked() {
+                        fps = rate / 1000;
+                        ui.close();
+                    }
+                } else { ui.label(format!("Selected source: {} fps", format_fps(rate))); }
+            }
+            for value in [24, 25, 30, 60] {
+                if ui.selectable_value(&mut fps, value, format!("{value} fps")).clicked() { ui.close(); }
+            }
+        }).response.on_hover_text("Change project frame rate");
+        if fps != original {
+            self.change(ui.ctx(), |p| { p.canvas.fps = fps; Ok(()) });
+        }
     }
 
     fn transport_time(&mut self, ui: &mut Ui, compact: bool) {
@@ -1403,15 +1473,18 @@ fn format_fps(milli: u32) -> String {
     format!("{:.3}", f64::from(milli) / 1000.0).trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-fn resize_preview_grip(ui: &mut Ui, height: f32, minimum: f32, maximum: f32, preference: &mut Option<f32>) {
-    let (grip, drag) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 13.0), Sense::click_and_drag());
+fn resize_preview_grip(ui: &mut Ui, height: PreviewHeight, preference: &mut Option<f32>) {
+    let (grip, drag) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PREVIEW_DIVIDER_HEIGHT), Sense::click_and_drag());
+    remember_interaction_rect(ui, "workbench_preview_divider", grip);
     let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical)
         .on_hover_text("Drag to resize the preview. Double-click to reset.");
     ui.painter().hline(grip.x_range(), grip.center().y, egui::Stroke::new(1.0, theme::BORDER));
     let handle = egui::Rect::from_center_size(grip.center(), egui::vec2(38.0, 3.0));
     ui.painter().rect_filled(handle, 2.0, if drag.hovered() || drag.dragged() { theme::TEXT } else { theme::TEXT_FAINT });
     if drag.double_clicked() { *preference = None; }
-    else if drag.dragged() { *preference = Some((height + drag.drag_delta().y).clamp(minimum, maximum)); }
+    else if drag.dragged() {
+        *preference = Some((height.visible + drag.drag_delta().y).clamp(height.minimum, height.maximum));
+    }
 }
 
 fn media_row(ui: &mut Ui, asset: &Asset, selected: bool, missing: bool) -> egui::Response {
@@ -1566,6 +1639,52 @@ fn role_name(role: SoundRole) -> &'static str {
 #[cfg(test)]
 mod workbench_tests {
     use super::*;
+
+    #[test]
+    fn preview_budget_reserves_tracks_and_keeps_a_manual_height_across_resize() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, theme::TEXT, 1.0);
+        let mut budget = None;
+        let mut measure = |viewport: Vec2, body: Vec2, compact, captions, preference| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, viewport);
+            let body = Rect::from_min_size(egui::pos2(90.0, viewport.y - body.y - 16.0), body);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                region(ui, "preview-budget", body, |ui| {
+                    budget = PreviewHeight::for_workspace(ui, compact, false, !compact, captions, preference);
+                    if let Some(height) = &budget {
+                        let tracks = if compact || preference.is_some() { 1 } else { 4 };
+                        assert!(height.visible + PREVIEW_DIVIDER_HEIGHT + 2.0 * ui.spacing().item_spacing.y
+                            + timeline::height_for_tracks(ui, !compact, captions, tracks) <= ui.available_height());
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            budget.take()
+        };
+
+        let viewport = egui::vec2(1048.0, 680.0);
+        let body = egui::vec2(838.0, 542.0);
+        let portrait = measure(viewport, body, false, false, None).expect("portrait preview");
+        assert!(portrait.visible >= 250.0);
+        let wider = measure(egui::vec2(1250.0, 680.0), egui::vec2(1040.0, 542.0), false, false, None).unwrap();
+        assert_eq!(wider.visible, portrait.visible, "the portrait toolbar should still fit in one row");
+        let enlarged = measure(viewport, body, false, false, Some(portrait.visible + 30.0)).unwrap();
+        assert!(enlarged.visible > portrait.visible);
+
+        let narrow = egui::vec2(608.0, 520.0);
+        let body = egui::vec2(510.0, 315.0);
+        let full = measure(narrow, body, true, false, Some(155.0)).expect("full compact preview");
+        assert_eq!(full.visible, 155.0);
+        let clipped = measure(narrow, egui::vec2(510.0, 280.0), true, false, Some(155.0)).unwrap();
+        assert_eq!(clipped.visible, clipped.maximum);
+        assert!(clipped.visible < full.visible, "a banner uses preview space, rather than covering the timeline");
+        let restored = measure(narrow, body, true, false, Some(155.0)).unwrap();
+        assert_eq!(restored.visible, full.visible);
+
+        let short = egui::vec2(500.0, 384.0);
+        assert!(measure(short, egui::vec2(402.0, 230.0), true, true, Some(155.0)).is_none());
+    }
 
     #[test]
     fn seek_dialog_centers_on_the_work_surface_and_keeps_keyboard_focus() {

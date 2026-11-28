@@ -23,6 +23,8 @@ const PAGES: &[(&str, &str)] = &[
     ("editor_export", "Export to share"),
     ("workbench", "Workbench"),
     ("workbench_preview", "Workbench"),
+    ("workbench_portrait", "Video"),
+    ("workbench_compact_status", "Video"),
     ("workbench_wiki", "Editor Wiki"),
     ("workbench_short_timeline", "Video"),
     ("workbench_short_preview", "Preview"),
@@ -53,6 +55,13 @@ const WORKBENCH_WIDTHS: &[f32] = &[
     360., 420., 530., 590., 598., 600., 602., 618., 620., 622., 690., 780., 838., 840.,
     842., 898., 900., 902., 990., 1048., 1050., 1052., 1120., 1180., 1250., 1300.,
 ];
+
+const PORTRAIT_WIDTHS: &[f32] = &[780., 899., 900., 1048., 1180., 1250.];
+const COMPACT_STATUS_WIDTHS: &[f32] = &[500., 552., 608., 640., 670.];
+
+fn workbench_fit_fixture(page: &str) -> bool {
+    matches!(page, "workbench_portrait" | "workbench_compact_status")
+}
 
 struct Line {
     label: String,
@@ -176,6 +185,23 @@ fn require_visible(
     issues.insert(format!("{issue}: {}", expected.trim_end()));
 }
 
+fn require_preview_geometry(ctx: &Context, min_width: f32, min_height: f32, issues: &mut BTreeSet<String>) {
+    let pass = ctx.cumulative_pass_nr();
+    for (name, width, height) in [
+        ("workbench_picture", min_width, min_height),
+        ("workbench_preview_divider", 100.0, 10.0),
+    ] {
+        let current = ctx.data(|data| {
+            let paint_pass = data.get_temp::<u64>(egui::Id::unique(("clipvault-interaction-pass", name)))?;
+            if paint_pass != pass { return None; }
+            data.get_temp::<Rect>(egui::Id::unique(("clipvault-interaction-target", name)))
+        });
+        if !current.is_some_and(|rect| rect.width() >= width && rect.height() >= height) {
+            issues.insert(format!("{name} too small or clipped: {current:?}; expected at least {width}×{height} pt"));
+        }
+    }
+}
+
 fn inspect(
     ctx: &Context,
     page: &str,
@@ -222,6 +248,31 @@ fn inspect(
         };
         for expected in pinned {
             require_visible(&lines, &opaque, expected, &mut issues);
+        }
+        if page == "workbench_portrait" && rect.width() >= 1047.0 {
+            for expected in ["Play", "‹│", "│›", "Time", "Music", "Voice", "Effects"] {
+                require_visible(&lines, &opaque, expected, &mut issues);
+            }
+            require_preview_geometry(ctx, 85.0, 150.0, &mut issues);
+            if rect.width() < 1100.0 || rect.height() < 720.0 {
+                let toolbar = ["Edit", "Place Shot", "View"];
+                for expected in toolbar {
+                    require_visible(&lines, &opaque, expected, &mut issues);
+                }
+                let mut rows = lines.iter().filter(|line| toolbar.contains(&line.label.trim()))
+                    .map(|line| line.bounds.center().y);
+                if let Some(first) = rows.next() {
+                    if rows.any(|y| (y - first).abs() > 3.0) {
+                        issues.insert("portrait timeline toolbar wrapped".into());
+                    }
+                }
+            }
+        }
+        if page == "workbench_compact_status" && rect.width() >= 607.0 {
+            for expected in ["Dismiss", "Saved a revised highlight.cvproj", "Play", "‹│", "│›", "Edit", "Place Shot", "View", "Time"] {
+                require_visible(&lines, &opaque, expected, &mut issues);
+            }
+            require_preview_geometry(ctx, 105.0, 60.0, &mut issues);
         }
         if page == "workbench_short_timeline" {
             // The picker shows the selected title. Its second occurrence is inside the track.
@@ -413,6 +464,9 @@ impl Sweep {
             return;
         }
         if self.setup_started.is_none() {
+            if workbench_fit_fixture(PAGES[self.page].0) {
+                ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipvault-interaction-check"), true));
+            }
             self.enter_page(app);
             self.setup_started = Some(Instant::now());
             return;
@@ -439,8 +493,13 @@ impl Sweep {
 
         let page = PAGES[self.page].0;
         let short_editor = page.starts_with("workbench_short");
-        let widths: &[f32] = if short_editor { &[500., 528., 576., 620.] }
-            else if page.starts_with("workbench") { WORKBENCH_WIDTHS } else { WIDTHS };
+        let widths: &[f32] = match page {
+            "workbench_portrait" => PORTRAIT_WIDTHS,
+            "workbench_compact_status" => COMPACT_STATUS_WIDTHS,
+            _ if short_editor => &[500., 528., 576., 620.],
+            _ if page.starts_with("workbench") => WORKBENCH_WIDTHS,
+            _ => WIDTHS,
+        };
         let size = ctx.viewport_rect().size();
         if let Some((wanted, since)) = self.requested {
             let (page, label) = PAGES[self.page];
@@ -478,7 +537,9 @@ impl Sweep {
                 self.scroll_passes_remaining -= 1;
                 return;
             }
-            let capture = if matches!(
+            let capture = if workbench_fit_fixture(page) {
+                true
+            } else if matches!(
                 page,
                 "editor" | "recordings" | "editor_trim" | "editor_export" | "workbench" | "workbench_preview" | "workbench_wiki"
             ) || short_editor {
@@ -524,6 +585,9 @@ impl Sweep {
             }
             self.step += 1;
             if self.step == widths.len() * 2 {
+                if workbench_fit_fixture(page) {
+                    ctx.data_mut(|data| data.remove::<bool>(egui::Id::unique("clipvault-interaction-check")));
+                }
                 self.page += 1;
                 self.step = 0;
                 if self.page == PAGES.len() {
@@ -540,7 +604,11 @@ impl Sweep {
             self.step - widths.len()
         };
         let width = widths[index];
-        let height = if short_editor {
+        let height = if page == "workbench_portrait" {
+            if self.step < widths.len() { 680.0 } else { 760.0 }
+        } else if page == "workbench_compact_status" {
+            if self.step < widths.len() { 520.0 } else { 560.0 }
+        } else if short_editor {
             if self.step < widths.len() { 384. } else { 480. }
         } else if self.step < widths.len() {
             671.

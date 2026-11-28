@@ -449,6 +449,7 @@ impl Preview {
         let source = Vec2::new(project.canvas.width.max(1) as f32, project.canvas.height.max(1) as f32);
         let scale = (rect.width() / source.x).min(rect.height() / source.y);
         let picture = Rect::from_center_size(rect.center(), source * scale);
+        super::remember_interaction_rect(ui, "workbench_picture", picture);
         painter.rect_filled(picture, 2.0, Color32::BLACK);
         if let Some(texture) = self.texture.as_ref().filter(|_| project.duration() > 0 && self.error.is_none()) {
             let dimensions = texture.size_vec2();

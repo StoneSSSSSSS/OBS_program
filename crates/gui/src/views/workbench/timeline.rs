@@ -10,6 +10,29 @@ use cv_core::editor::{Asset, AssetKind, AudioFade, Id, Project, Sound, SoundRole
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 
 const TICK_HEIGHT: f32 = 28.0;
+const CARD_MARGIN: i8 = 8;
+
+fn compact_toolbar(ui: &Ui, width: f32, portrait: bool) -> bool {
+    let height = ui.ctx().viewport_rect().height();
+    width < 880.0 || height < 590.0 || (portrait && height < 720.0)
+}
+
+fn ruler_height(ui: &Ui) -> f32 {
+    if ui.ctx().viewport_rect().height() < 410.0 { 23.0 } else { TICK_HEIGHT }
+}
+
+/// Space for the ruler and a usable set of tracks, including the toolbar and margins.
+pub(super) fn height_for_tracks(ui: &Ui, portrait: bool, captions: bool, tracks: usize) -> f32 {
+    let width = ui.available_width() - 2.0 * f32::from(CARD_MARGIN);
+    let compact = compact_toolbar(ui, width, portrait);
+    let rows = if compact && width >= 320.0 { 1.0 } else { 2.0 };
+    let spacing = ui.spacing().item_spacing.y;
+    let toolbar = rows * (ui.spacing().interact_size.y + spacing);
+    let lanes = tracks as f32 * LANE_HEIGHT + tracks.saturating_sub(1) as f32 * spacing;
+    let captions = if captions { 2.0 * (23.0 + spacing) } else { 0.0 };
+    2.0 * f32::from(CARD_MARGIN) + toolbar + ruler_height(ui) + spacing + lanes
+        + captions + if compact { 1.0 } else { 5.0 }
+}
 const LANE_HEIGHT: f32 = 35.0;
 const ROLES: [SoundRole; 3] = [SoundRole::Music, SoundRole::Voice, SoundRole::Effect];
 
@@ -131,13 +154,14 @@ struct Gesture {
 impl Workbench {
     pub(super) fn timeline(&mut self, ui: &mut Ui, accent: Color32) {
         egui::Frame::NONE.fill(theme::SURFACE).stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(7).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            .corner_radius(7).inner_margin(egui::Margin::same(CARD_MARGIN)).show(ui, |ui| {
                 let width = ui.available_width();
                 ui.set_min_width(width);
-                let short = ui.ctx().viewport_rect().height() < 590.0 && width < 600.0;
+                let canvas = self.history.project.canvas;
+                let compact = compact_toolbar(ui, width, canvas.height > canvas.width);
                 let duration = self.history.project.duration();
                 let domain = duration.max(2 * TICKS_PER_SECOND);
-                if short {
+                if compact {
                     ui.horizontal_wrapped(|ui| {
                         ui.menu_button("Edit", |ui| self.edit_actions(ui));
                         self.shot_placement_menu(ui);
@@ -160,7 +184,7 @@ impl Workbench {
                         self.navigation_actions(ui, domain, false);
                     });
                 }
-                ui.add_space(if short { 1.0 } else { 5.0 });
+                ui.add_space(if compact { 1.0 } else { 5.0 });
                 self.board(ui, domain, accent);
             });
     }
@@ -330,8 +354,7 @@ impl Workbench {
         let window = Window::visible(self.timeline.window, domain);
         let width = ui.available_width();
         let labels = (width * 0.22).clamp(54.0, 92.0);
-        let ruler_height = if ui.ctx().viewport_rect().height() < 410.0 { 23.0 } else { TICK_HEIGHT };
-        let (ruler, _) = ui.allocate_exact_size(egui::vec2(width, ruler_height), Sense::hover());
+        let (ruler, _) = ui.allocate_exact_size(egui::vec2(width, ruler_height(ui)), Sense::hover());
         let axis = Rect::from_min_max(ruler.left_top() + egui::vec2(labels, 0.0), ruler.right_bottom() - egui::vec2(9.0, 0.0));
         let response = ui.interact(axis, ui.make_persistent_id("editor-ruler"), Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Scrub Timeline"));
