@@ -451,7 +451,16 @@ impl Workbench {
             if ui.available_width() > 205.0 {
                 self.frame_buttons(ui, duration);
             }
-            if !narrow && ui.available_width() > 260.0 && ui.small_button("Expand").clicked() { self.preview_expanded = true; }
+            if !narrow && ui.available_width() > 260.0 {
+                if ui.small_button("Expand").clicked() { self.preview_expanded = true; }
+            } else {
+                let painter = ui.painter_at(picture);
+                let text = painter.layout_no_wrap("Expand".into(), egui::FontId::proportional(10.0), Color32::WHITE);
+                let corner = picture.right_bottom() - egui::vec2(2.0, 1.0);
+                let badge = egui::Align2::RIGHT_BOTTOM.anchor_size(corner, text.size());
+                painter.rect_filled(badge.expand2(egui::vec2(2.0, 0.0)), 2.0, Color32::from_black_alpha(200));
+                painter.galley(badge.min, text, Color32::WHITE);
+            }
             self.transport_time(ui, narrow);
         });
     }
