@@ -47,6 +47,8 @@ A fourth bilingual screening reviewer scored **97/100**. The new timeline gestur
 
 A fourth client reviewer scored **98/100**. The revised cards ran 2.00 and 1.50 seconds. All 350 frames decoded and both camera audio sections correlated above 0.99998 with their original tracks at zero measured lag. The rough cut and all source hashes matched. The reviewer wanted wider trim handles and help describing the immediate Enter-to-apply behavior.
 
+A fifth client revision reviewer scored **99/100**. The 1.00-second trial and Undo restored the duplicate to two seconds. The delivered 1.25-second alternative reopened with the original camera gains, and independent decoding measured zero audio lag on both shots. Ten source hashes and the original project matched. Searching “move chapter card” returned the title creation guide and missed the revision procedure.
+
 A third long-assembly reviewer scored **98/100**. At 660 × 480 the operator shortened only video 43 from 6.00 to 4.80 seconds. All 6,270 numbered source frames matched the intended sequence, the 125 title frames stayed in place, and all source hashes matched. The narrow Inspector needed scrolling to see the trim values, and a topic search retained the narrow Wiki’s previous article offset.
 
 A fourth sound reviewer scored **97/100**. The same three effect peaks were measured in the live application's audio session and decoded MP4. In the finished file, the middle RMS was 50.00% of the outer cues and the last two seconds were digitally silent. The Wiki recognized “sound effects” but missed “foley.” The original camera gain was below other picture controls and short effects truncated their names.

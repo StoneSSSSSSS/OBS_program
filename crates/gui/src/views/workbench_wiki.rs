@@ -52,10 +52,10 @@ const GUIDES: &[Guide] = &[
         steps: &["Click the playback clock or choose Go to time. Last frame goes to the start of the final picture. End (exclusive) goes to the instant the movie finishes. For a 30 fps cut at 5.500 seconds, 5.499 still shows the preceding picture.",
         "At End, the preview holds the final picture. A 7.500-second movie at 30 fps contains 225 frames. Frame 225 starts at 7.4666667 seconds and stays on screen until 7.500 seconds.",
         "From End, press comma to return to the start of the last frame. Press period to reach End again. For a subtitle, the End value is the instant the cue leaves the movie."] },
-    Guide { section: "Timeline", title: "Reorder shots and revise a cut", terms: "move shot to beginning end front first last earlier later reorder rearrange duplicate copy undo redo client revision version save as",
+    Guide { section: "Timeline", title: "Reorder shots and revise a cut", terms: "move chapter card title card shot to beginning end front first last earlier later reorder rearrange duplicate copy undo redo client revision version save as",
         intro: "Each timeline occurrence has its own trims and volume, even when two shots use the same source.",
         steps: &["Use Project → Save Project As… to start a named revision of an existing edit.",
-        "Select the closing shot or title and choose Move Earlier until it reaches the front. Move Later sends a shot toward the end. Duplicate inserts a second occurrence immediately after the selection.",
+        "Select the closing chapter card, title or shot and choose Move Earlier until it reaches the front. Move Later sends a shot toward the end. Duplicate inserts a second occurrence immediately after the selection.",
         "Drag the duplicate’s right trim handle left to try a shorter version. For an exact change, enter Duration for a title, color or still, or Source Out for a video. Press Enter to apply the typed value immediately, or click Apply Changes after leaving the field. Undo restores the previous length.",
         "Save the revision and reopen it to check the order before exporting."] },
     Guide { section: "Timeline", title: "Navigate a long sequence", terms: "zoom pan scroll horizontal scrub fit overview navigate playhead long timeline seek",
@@ -286,10 +286,27 @@ fn article(ui: &mut Ui, topic: usize) {
 mod tests {
     use super::*;
     #[test]
+    fn opens_the_relevant_article_for_common_editing_requests() {
+        let ctx = egui::Context::default();
+        let mut state = Wiki::default();
+        for (query, title) in [
+            ("move chapter card", "Reorder shots and revise a cut"),
+            ("publish", "Export, cancel and find the result"),
+            ("right-side detail", "Make a portrait or square montage"),
+            ("end of file", "Find the last frame and the end of the movie"),
+        ] {
+            state.query = query.to_owned();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, &mut state));
+            output.textures_delta.clear();
+            assert_eq!(GUIDES[state.topic].title, title, "search for {query}");
+        }
+    }
+
+    #[test]
     fn search_finds_workflows_by_user_vocabulary() {
         for (query, expected) in [("black after video", "closing credits"), ("caption boundaries", "captions"), ("missing file", "relink"), ("frame counter", "one frame"), ("how do I nudge a frame", "one frame"),
             ("voiceover music", "narration"), ("camera audio", "camera audio"), ("portrait montage", "portrait"), ("penultimate shot", "long sequence"), ("publish", "Export, cancel"), ("publish movie", "Export, cancel"), ("cancel export", "Export"), ("export a second version", "second version"),
-            ("move shot to beginning", "Reorder"), ("move title to front", "Reorder"), ("move closing chaptercard to front", "Reorder"), ("save as revision", "revise"), ("transition", "crossfade"), ("crossfade", "crossfade"), ("foley", "effects"), ("effects cue", "effects"), ("silent tail", "effects"), ("half volume", "effects"), ("last frame", "last frame"), ("end of file", "last frame"), ("timecode", "last frame"), ("right-side detail", "portrait"), ("letterbox", "portrait"), ("crop fill focus", "portrait")] {
+            ("move shot to beginning", "Reorder"), ("move title to front", "Reorder"), ("move chapter card", "Reorder"), ("move closing chaptercard to front", "Reorder"), ("save as revision", "revise"), ("transition", "crossfade"), ("crossfade", "crossfade"), ("foley", "effects"), ("effects cue", "effects"), ("silent tail", "effects"), ("half volume", "effects"), ("last frame", "last frame"), ("end of file", "last frame"), ("timecode", "last frame"), ("right-side detail", "portrait"), ("letterbox", "portrait"), ("crop fill focus", "portrait")] {
             assert!(GUIDES.iter().any(|g| g.title.to_lowercase().contains(&expected.to_lowercase()) && rank(g, query).is_some()), "{query}");
         }
         assert!(GUIDES.iter().all(|g| rank(g, "unfindable0001").is_none()));
