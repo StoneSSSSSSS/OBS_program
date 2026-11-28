@@ -132,6 +132,12 @@ enum Notice {
 
 type Probed = Vec<(PathBuf, Result<AssetInfo>)>;
 
+struct RelinkTask {
+    id: Id,
+    original: PathBuf,
+    result: Receiver<Result<(PathBuf, AssetInfo)>>,
+}
+
 pub struct Workbench {
     history: History,
     file: Option<PathBuf>,
@@ -159,7 +165,7 @@ pub struct Workbench {
     last_export: Option<PathBuf>,
     imports: Option<Receiver<Probed>>,
     availability: availability::Availability,
-    relink_task: Option<(Id, Receiver<Result<(PathBuf, AssetInfo)>>)>,
+    relink_task: Option<RelinkTask>,
     replace: Option<Replace>,
     close_confirmed: bool,
     generator: Option<Generator>,
@@ -391,7 +397,9 @@ impl Workbench {
             }
             if let Some((id, count)) = self.availability.missing_summary {
                 let label = format!("Relink {count} missing {}", if count == 1 { "file" } else { "files" });
-                if ui.button(label).on_hover_text("Locate a missing source used in this project").clicked() {
+                if ui.add_enabled(self.relink_task.is_none(), egui::Button::new(label))
+                    .on_hover_text("Locate a missing source used in this project").clicked()
+                {
                     self.selected_asset = Some(id);
                     self.dock = Dock::Media;
                     self.dock_open = true;
@@ -853,7 +861,9 @@ impl Workbench {
                     ui.add(egui::Label::new(&path).wrap().selectable(true));
                     if ui.button("Copy filename").clicked() { ui.ctx().copy_text(name); ui.close(); }
                     if ui.button("Copy full path").clicked() { ui.ctx().copy_text(path); ui.close(); }
-                    if ui.button("Relink Media…").clicked() { self.selected_asset = Some(asset.id); relink = Some(asset.id); ui.close(); }
+                    if ui.add_enabled(self.relink_task.is_none(), egui::Button::new("Relink Media…")).clicked() {
+                        self.selected_asset = Some(asset.id); relink = Some(asset.id); ui.close();
+                    }
                 });
             }
         });
@@ -949,6 +959,8 @@ impl Workbench {
     }
 
     fn relink(&mut self, id: Id, frame: &eframe::Frame, ctx: &egui::Context) {
+        if self.relink_task.is_some() { return; }
+        let Some(original) = self.history.project.asset(id).map(|asset| asset.path.clone()) else { return; };
         self.pause();
         if let Some(path) = qa_driver::pick_file(|| media_dialog(frame, "Relink Media").pick_file()) {
             let (tx, rx) = mpsc::channel();
@@ -959,21 +971,23 @@ impl Workbench {
                 wake.request_repaint();
             });
             match task {
-                Ok(_) => self.relink_task = Some((id, rx)),
+                Ok(_) => self.relink_task = Some(RelinkTask { id, original, result: rx }),
                 Err(error) => self.notice = Some(Notice::Error(format!("Could not start relink: {error}"))),
             }
         }
     }
 
     fn finish_relink(&mut self, ctx: &egui::Context) {
-        let Some((id, task)) = &self.relink_task else { return; };
-        let id = *id;
-        let result = match task.try_recv() {
+        let Some(task) = &self.relink_task else { return; };
+        let id = task.id;
+        let result = match task.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Relink worker stopped")),
         };
+        let same_source = self.history.project.asset(id).is_some_and(|asset| asset.path == task.original);
         self.relink_task = None;
+        if !same_source { return; }
         match result {
             Ok((path, info)) => {
                 let name = filename(&path);
@@ -1059,7 +1073,6 @@ impl Workbench {
         match self.history.edit(edit) {
             Ok(result) => {
                 self.changed(ctx);
-                self.notice = None;
                 Some(result)
             }
             Err(error) => {
@@ -1070,6 +1083,7 @@ impl Workbench {
     }
 
     fn changed(&mut self, ctx: &egui::Context) {
+        self.notice = None;
         self.unsaved = self.history.project != self.saved;
         self.revision = self.revision.wrapping_add(1);
         let project = &self.history.project;
@@ -1822,7 +1836,8 @@ mod workbench_tests {
         for (name, duration) in [("short.mp4", TICKS_PER_SECOND), ("new.mp4", info.duration)] {
             let (tx, rx) = mpsc::channel();
             tx.send(Ok((PathBuf::from(name), AssetInfo { duration, ..info.clone() }))).unwrap();
-            editor.relink_task = Some((id, rx));
+            let original = editor.history.project.asset(id).unwrap().path.clone();
+            editor.relink_task = Some(RelinkTask { id, original, result: rx });
             editor.finish_relink(&ctx);
             if duration < info.duration {
                 assert!(matches!(editor.notice, Some(Notice::Error(_))));
@@ -1832,6 +1847,18 @@ mod workbench_tests {
                 assert!(editor.history.project.asset(id).unwrap().path.ends_with("new.mp4"));
             }
         }
+        editor.undo(&ctx);
+        assert!(editor.notice.is_none());
+        assert!(editor.history.project.asset(id).unwrap().path.ends_with("old.mp4"));
+
+        let (send, result) = mpsc::channel();
+        let original = editor.history.project.asset(id).unwrap().path.clone();
+        editor.relink_task = Some(RelinkTask { id, original, result });
+        editor.redo(&ctx);
+        send.send(Ok(("late.mp4".into(), info))).unwrap();
+        editor.finish_relink(&ctx);
+        assert!(editor.notice.is_none());
+        assert!(editor.history.project.asset(id).unwrap().path.ends_with("new.mp4"));
     }
 
     #[test]
