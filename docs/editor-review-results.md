@@ -13,7 +13,7 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | Portrait montage | 97/100 | All 216 pictures in the nine-second full-HD trailer matched, including the right-hand scoreboard and complete still borders. The 24 fps track began its third shot 1/24,000 s early. The reviewer also wanted the tracks visible on a shorter window and quicker Play. |
 | Long assembly | 97/100 | Only shot 43 changed, by eight frames. All 6,417 frames and the stereo track decoded. A small default preview and clipped controls cost points at compact sizes. The Wiki omitted how title cards are numbered. |
 | Accessible screening | 98/100 | All 279 pictures matched, including 54 frames with captions over black. The standard preview made accents hard to read, and expanding it hid the caption lane. |
-| Narrated tutorial | 96/100 | Both 12-second versions had 360 identical pictures. The second bed measured 8.9 dB lower beneath speech. The reviewer requested independent lane selections, easier source trimming and help for a bed that extends the movie. Their first-20-ms observation was resolved by comparing the same decoder. |
+| Narrated tutorial | 97/100 | Both 12-second museum tutorials had 360 identical pictures. Narration began at 1.50046 seconds in both. The quieter music measured 6.02–6.03 dB lower. The operator wanted clearer exact-value entry and less scrolling in the side panels. |
 | Sports highlight | 97/100 | Two 110-frame exports matched on decoded video, audio, timing and color. The reviewer wanted an explanation of source counters, project frame numbering and output color. |
 | Edge cases | 100/100 | Stacked notices, Unicode paths, rejected edits, source preservation and retry passed in the focused round. |
 
@@ -108,7 +108,11 @@ The newsroom handoff scored **98/100**. With the original media directory unavai
 
 The regional finishing review scored **97/100**. The editor found Video 43 by number, shortened its source out from 6.00 to 5.68 seconds and reopened the editable revision. Only that trim changed. The replay cut to the closing title at 04:13.680 and the exported 6,417 pictures and stereo AAC decoded successfully. At compact window sizes, the operator wanted more preview space and controls clear of status messages. They also wanted to know that generated title cards count as Video entries.
 
+The museum tutorial review scored **97/100**. Both editable versions reopened and played through the last picture. Decoded music fell by 6.02–6.03 dB between versions while measured narration gain changed by less than 0.001 dB. All ten source hashes and both first-version hashes matched. The operator measured the exported sound and could not listen through the isolated review interface. They requested a visible indication that numeric values accept typing, and exact-entry instructions in the mixing guide. The preceding narration review scored **96/100** and measured an 8.9 dB bed change.
+
 ## Native verification
+
+In a native 24 fps portrait export, all 216 presentation timestamps now fall exactly on the 24,000 Hz video clock. The last picture starts at tick 215,000 and ends at 216,000. An independent decode of both a metadata-corrected copy and a fresh project export matched every full-resolution picture and the original decoded audio. The correction kept the original compressed packets and offsets on the eligible flat file.
 
 The dedicated Windows suites check rendered video dimensions and durations, source-frame matches, layered WAV and MP3 audio, trimmed native recordings, fades across splits, subtitle occupancy in a preview and its MP4, rotation, mirroring, cancellation and preservation of existing outputs. Separate resize sweeps cover the editor, expanded monitor and Wiki at three UI scales.
 

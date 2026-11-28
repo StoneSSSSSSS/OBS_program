@@ -79,7 +79,7 @@ const GUIDES: &[Guide] = &[
         intro: "Give narration, music and effects their own timeline items so you can change timing and volume independently.",
         steps: &["Add the picture first and note its end time. Import voiceover and music, select each in the Media Bin, check the lane shown and choose Add. The lane picker keeps your choice for each source while you work.",
         "Select the narration and use Start on Timeline in the Inspector for a short lead-in. Use Timing → Source In to trim from the beginning of the sound itself.",
-        "Select the music, lower Gain in Mix and choose Apply Changes. Select the video to adjust its original sound separately.",
+        "Select the music and open Mix. Click the Gain number, press Ctrl+A, type a percentage such as 12.5 and press Enter. You can also drag the number sideways and choose Apply Changes. Halving the percentage lowers the music by about 6 dB. Select the video to adjust its original sound separately.",
         "Sound that runs past the picture's end extends the MP4. Any extra video frames are black. To finish with the picture, go to its end time, select a sound that crosses that point and choose Timing → Set Out at Playhead. Repeat on other sounds that cross the end. Move or remove sounds that start there or later.",
         "You can also enter Source Out in Timing and choose Apply Changes. If the picture ends at 12 s, a sound that starts on the timeline at 2 s and uses Source In 1 s needs Source Out 11 s. Check the Preview clock for the new movie length.",
         "Press Space to hear the mix and check the ending. Allow playback to prepare after an edit. Click the Preview clock and choose Last frame to check the final exported picture.",

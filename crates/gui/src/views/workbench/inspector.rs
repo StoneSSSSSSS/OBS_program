@@ -593,11 +593,14 @@ fn gain_field(ui: &mut Ui, value: &mut f64) {
     ui.horizontal_wrapped(|ui| {
         let text = ui.label("Gain");
         let mut percent = *value * 100.0;
-        if ui.add(egui::DragValue::new(&mut percent).range(0.0..=200.0).speed(1.0)
-            .max_decimals(1).suffix("%").update_while_editing(false)).labelled_by(text.id).changed()
-        {
-            *value = percent / 100.0;
-        }
+        let field = ui.add(egui::DragValue::new(&mut percent).range(0.0..=200.0).speed(1.0)
+            .max_decimals(1).suffix("%").update_while_editing(false)).labelled_by(text.id)
+            .on_hover_text("Click the number to type a percentage. Ctrl+A selects the value. Drag sideways to adjust.");
+        if field.changed() { *value = percent / 100.0; }
+        let hint = RichText::new("Click to type").small().weak();
+        let hint_width = egui::WidgetText::from(hint.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend),
+            f32::INFINITY, egui::TextStyle::Small).size().x;
+        if ui.available_width() >= hint_width { ui.label(hint); }
     });
 }
 
@@ -879,7 +882,7 @@ mod tests {
 
             let mix = fixture.frame(Vec::new());
             assert_eq!(mix.offset, 0.0);
-            for label in ["Mix", "Timing", "Start on Timeline", "Gain", "Fade in", "Fade out"] {
+            for label in ["Mix", "Timing", "Start on Timeline", "Gain", "Click to type", "Fade in", "Fade out"] {
                 assert!(mix.shows(label), "{label} is clipped in Mix at {width} by {height}: {:?}", mix.visible_text);
             }
             let timing = fixture.click("Timing");
