@@ -9,7 +9,8 @@ image. After resizing or moving the window to another monitor, take a new
 snapshot. The resize result reports the actual size, including OS clamping.
 
 Dialog queues the response to the next supported picker. Click the normal
-button after queuing it. For open/import, existing files are required. Use
+button after queuing it. A picker with no queued response receives Cancel in an isolated
+review. For open/import, existing files are required. Use
 -Save for a save/export destination, or omit -Paths to cancel. All file paths
 are relative to -Run. Use one caller per review and wait for each command.
 .EXAMPLE

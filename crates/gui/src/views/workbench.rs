@@ -602,6 +602,7 @@ impl Workbench {
         }
 
         let mut add = None;
+        let mut add_position = None;
         let mut relink = None;
         let hovered_file = ui.input(|i| !i.raw.hovered_files.is_empty());
         if hovered_file {
@@ -619,7 +620,23 @@ impl Workbench {
                     });
             }
             let eligible = selected.is_some_and(|asset| !self.availability.missing(asset.id));
-            if ui.add_enabled(eligible, egui::Button::new("Add to Timeline")).clicked() { add = self.selected_asset; }
+            let audio = selected.is_some_and(|asset| asset.info.kind == AssetKind::Audio);
+            if audio {
+                let time = clock(self.playhead);
+                if ui.add_enabled(eligible, egui::Button::new(format!("Add at {time}")))
+                    .on_hover_text("Place the selected sound at the playhead").clicked() { add = self.selected_asset; }
+                if self.playhead != 0 {
+                    ui.add_enabled_ui(eligible, |ui| {
+                        ui.menu_button("▾", |ui| {
+                            if ui.button("Start at 00:00").on_hover_text("Place this sound at the beginning of the project").clicked() {
+                                add = self.selected_asset;
+                                add_position = Some(0);
+                                ui.close();
+                            }
+                        }).response.on_hover_text("Other sound placement");
+                    });
+                }
+            } else if ui.add_enabled(eligible, egui::Button::new("Add to Timeline")).clicked() { add = self.selected_asset; }
             if ui.add_enabled(selected.is_some() && self.relink_task.is_none(), egui::Button::new("Relink Media…")).clicked() {
                 relink = self.selected_asset;
             }
@@ -636,10 +653,20 @@ impl Workbench {
                 response.dnd_set_drag_payload(timeline::BinAsset(asset.id));
                 if response.clicked() || response.drag_started() { self.selected_asset = Some(asset.id); }
                 if response.double_clicked() && !missing { add = Some(asset.id); }
+                response.context_menu(|ui| {
+                    ui.set_max_width(320.0);
+                    let name = filename(&asset.path);
+                    let path = asset.path.display().to_string();
+                    ui.add(egui::Label::new(RichText::new(&name).strong()).wrap());
+                    ui.add(egui::Label::new(&path).wrap().selectable(true));
+                    if ui.button("Copy filename").clicked() { ui.ctx().copy_text(name); ui.close(); }
+                    if ui.button("Copy full path").clicked() { ui.ctx().copy_text(path); ui.close(); }
+                    if ui.button("Relink Media…").clicked() { self.selected_asset = Some(asset.id); relink = Some(asset.id); ui.close(); }
+                });
             }
         });
 
-        if let Some(id) = add { self.place_asset(id, None, None, ui.ctx()); }
+        if let Some(id) = add { self.place_asset(id, add_position, None, ui.ctx()); }
         if let Some(id) = relink { self.relink(id, frame, ui.ctx()); }
     }
 
@@ -1179,7 +1206,7 @@ fn media_row(ui: &mut Ui, asset: &Asset, selected: bool, missing: bool) -> egui:
             egui::FontId::proportional(10.5), theme::TEXT_DIM);
         response
     }).inner;
-    response.on_hover_text(format!("{meta}\n{}", asset.path.display()))
+    response.on_hover_text(format!("{meta}\n{}\nRight-click for the full filename and file actions.", asset.path.display()))
 }
 
 fn project_dialog(frame: &eframe::Frame, title: &str, current: Option<&Path>) -> rfd::FileDialog {
