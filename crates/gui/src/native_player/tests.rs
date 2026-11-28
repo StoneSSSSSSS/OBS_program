@@ -636,13 +636,51 @@ fn legacy_six_track_labels_and_audio_edits_match_export() -> Result<()> {
 }
 
 #[test]
+#[ignore = "starts a silent test stream on the default Windows render endpoint"]
+fn editor_monitoring_retries_shared_audio_when_raw_initialization_fails() -> Result<()> {
+    cv_media::mf::init();
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("editor-monitoring.mp4");
+    legacy_fixture(&source)?;
+    let mut playback = Playback::new(true);
+    playback.command(Command::Volume(0.0))?;
+    playback.command(Command::Load(1, source, 0.0, false, true))?;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while playback.media.as_ref().is_some_and(|m| m.seek_picture) {
+        playback.tick()?;
+        anyhow::ensure!(Instant::now() < deadline, "initial preview seek timed out");
+    }
+    let mut attempts = Vec::new();
+    playback.output = Some(AudioOutput::open_with(true, |raw| {
+        attempts.push(raw);
+        if raw {
+            return Err(windows::core::Error::from(AUDCLNT_E_RAW_MODE_UNSUPPORTED).into());
+        }
+        AudioOutput::open_stream(false)
+    })?);
+    assert_eq!(attempts, [true, false]);
+
+    playback.command(Command::Pause(false))?;
+    let refill_started = Instant::now();
+    playback.tick()?;
+    let output = playback.output.as_ref().context("WASAPI fallback did not open")?;
+    assert!(output.started);
+    if output.capacity >= OUT_RATE * 90 / 1000 {
+        std::thread::sleep(Duration::from_millis(65).saturating_sub(refill_started.elapsed()));
+        assert!(output.padding()? > 0, "the Editor render queue emptied before a 65 ms refill");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "measures the default Windows render endpoint; writes only silent samples"]
 fn legacy_video_tracks_wasapi_clock_through_play_pause_and_seek() -> Result<()> {
     cv_media::mf::init();
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("legacy-timing.mp4");
     legacy_fixture(&source)?;
-    let mut playback = Playback::new();
+    let mut playback = Playback::new(false);
     playback.command(Command::Volume(0.0))?;
     playback.command(Command::Load(1, source, 0.0, false, true))?;
 

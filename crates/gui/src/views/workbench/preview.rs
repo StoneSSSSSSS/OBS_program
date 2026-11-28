@@ -252,7 +252,7 @@ impl Preview {
                 Ok(path) => {
                     self.proxy = Some(Proxy { span: task.span, path });
                     let proxy = self.proxy.as_ref().unwrap();
-                    let player = self.player.get_or_insert_with(|| NativePlayer::new(ctx.clone()));
+                    let player = self.player.get_or_insert_with(|| NativePlayer::for_editor(ctx.clone()));
                     let should_play = self.playing && self.pending_play;
                     player.load(proxy.path.clone(), relative_time(proxy.span, *at), false, !should_play);
                     self.pending_play = false;

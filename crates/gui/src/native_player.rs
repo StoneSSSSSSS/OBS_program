@@ -15,12 +15,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use windows::core::Interface;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 const TICK: Duration = Duration::from_millis(8);
 const REFRESH: Duration = Duration::from_millis(200);
 const RATE: f64 = OUT_RATE as f64;
+const AUDIO_BUFFER_MS: u32 = 100;
+const PLAYER_QUEUE_MS: u32 = 45;
 const VIDEO_CLOCK: f64 = 10_000_000.0;
 
 #[cfg(test)]
@@ -109,11 +112,20 @@ pub struct NativePlayer {
 
 impl NativePlayer {
     pub fn new(ctx: egui::Context) -> Self {
+        Self::spawn(ctx, false)
+    }
+
+    /// Prefer unprocessed shared audio when monitoring an Editor mix.
+    pub fn for_editor(ctx: egui::Context) -> Self {
+        Self::spawn(ctx, true)
+    }
+
+    fn spawn(ctx: egui::Context, prefer_raw_audio: bool) -> Self {
         let (tx, rx) = unbounded();
         let view = Arc::new(Mutex::new(View::default()));
         let worker_view = view.clone();
         if let Err(e) = std::thread::Builder::new().name("clipvault-playback".into())
-            .spawn(move || run(rx, worker_view, ctx))
+            .spawn(move || run(rx, worker_view, ctx, prefer_raw_audio))
         {
             view.lock().state.error = Some(format!("Can't start the playback thread: {e}"));
         }
@@ -189,11 +201,34 @@ struct AudioOutput {
 }
 
 impl AudioOutput {
-    fn open() -> Result<Self> {
+    fn open(prefer_raw: bool) -> Result<Self> {
+        Self::open_with(prefer_raw, Self::open_stream)
+    }
+
+    fn open_with(prefer_raw: bool, mut open_stream: impl FnMut(bool) -> Result<Self>) -> Result<Self> {
+        if prefer_raw {
+            match open_stream(true) {
+                Ok(output) => return Ok(output),
+                Err(e) => tracing::debug!("RAW Editor audio unavailable, retrying shared playback: {e:#}"),
+            }
+        }
+        open_stream(false)
+    }
+
+    fn open_stream(raw: bool) -> Result<Self> {
         unsafe {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let endpoint = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
             let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
+            if raw {
+                let audio_client: IAudioClient2 = client.cast()?;
+                audio_client.SetClientProperties(&AudioClientProperties {
+                    cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+                    bIsOffload: false.into(),
+                    eCategory: AudioCategory_Other,
+                    Options: AUDCLNT_STREAMOPTIONS_RAW,
+                }).context("configure RAW WASAPI stream")?;
+            }
             let format = WAVEFORMATEX {
                 wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
                 nChannels: 2,
@@ -206,7 +241,7 @@ impl AudioOutput {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                1_000_000,
+                i64::from(AUDIO_BUFFER_MS) * 10_000,
                 0,
                 &format,
                 None,
@@ -552,6 +587,7 @@ struct Playback {
     state: NativeState,
     media: Option<Media>,
     output: Option<AudioOutput>,
+    prefer_raw_audio: bool,
     next_audio: f64,
     last_tick: Instant,
     output_retry: Instant,
@@ -562,11 +598,11 @@ struct Playback {
 }
 
 impl Playback {
-    fn new() -> Self {
+    fn new(prefer_raw_audio: bool) -> Self {
         Self {
             generation: 0,
             state: NativeState { paused: true, ..Default::default() },
-            media: None, output: None, next_audio: 0.0, last_tick: Instant::now(),
+            media: None, output: None, prefer_raw_audio, next_audio: 0.0, last_tick: Instant::now(),
             output_retry: Instant::now(), speed: 1.0, volume: 1.0,
             mix: PreviewMix::default(), serial: 0,
         }
@@ -684,7 +720,7 @@ impl Playback {
         let playing = !self.state.paused && !media.seek_picture;
         if playing && !media.audio.is_empty() && self.output.is_none() && now >= self.output_retry {
             self.output_retry = now + Duration::from_secs(2);
-            match AudioOutput::open() {
+            match AudioOutput::open(self.prefer_raw_audio) {
                 Ok(output) => {
                     self.next_audio = self.state.position * RATE;
                     self.output = Some(output);
@@ -703,7 +739,9 @@ impl Playback {
                     (|| -> Result<Option<f64>> {
                         let padding = out.padding()?;
                         let audible = (self.next_audio - padding as f64 * self.speed) / RATE;
-                        let desired = out.capacity.min(OUT_RATE * 45 / 1000);
+                        // Editor proxies can take longer to decode between audio refills.
+                        let queue_ms = if self.prefer_raw_audio { AUDIO_BUFFER_MS } else { PLAYER_QUEUE_MS };
+                        let desired = out.capacity.min(OUT_RATE * queue_ms / 1_000);
                         let remaining = ((media.duration * RATE - self.next_audio) / self.speed)
                             .max(0.0).ceil() as u32;
                         let frames = desired.saturating_sub(padding).min(remaining);
@@ -782,9 +820,9 @@ fn rgba_from_nv12(frame: &DecodedFrame) -> Vec<u8> {
     rgba
 }
 
-fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context) {
+fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context, prefer_raw_audio: bool) {
     cv_media::mf::init();
-    let mut playback = Playback::new();
+    let mut playback = Playback::new(prefer_raw_audio);
     let mut last_paint = Instant::now();
     loop {
         let active = playback.media.as_ref().is_some_and(|media| {
