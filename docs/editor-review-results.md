@@ -10,7 +10,7 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 | Media handoff and relink | 98/100 | The recipient collected and moved both angles in ClipVault, then exported 175 frames with the donor unavailable. Both audio segments matched their source trims at zero measured offset. The previous collection receipt remained visible after reopening, and the Wiki omitted the unsaved-original prompt. |
 | Client revision | 98/100 | A first-time editor added a 1.32-second opening copy and preserved the original cameras and closing card. All 346 exported pictures appeared in order. Identical title labels and the visible duration of the closing card at an off-grid cut cost points. |
 | Location sound | 99/100 | Three cue starts matched within a sample, the middle cue measured 50.03%, and the closing two seconds were digital silence. The selected file moved below the Media Bin controls. |
-| Portrait montage | 97/100 | All 216 pictures in the nine-second full-HD trailer matched, including the right-hand scoreboard and complete still borders. The 24 fps track began its third shot 1/24,000 s early. The reviewer also wanted the tracks visible on a shorter window and quicker Play. |
+| Portrait montage | 97/100 | All 216 exported frames were evenly spaced at 24 fps. The scoreboard, complete still borders and all three cuts matched. The operator wanted a larger expanded portrait monitor, clearer first-play status and easier access to project settings and Insert Title at 1130×760. |
 | Long assembly | 97/100 | Only shot 43 changed, by eight frames. All 6,417 frames and the stereo track decoded. A small default preview and clipped controls cost points at compact sizes. The Wiki omitted how title cards are numbered. |
 | Accessible screening | 98/100 | All 200 pictures and the UTF-8 subtitle file matched the requested eight-second screening. Clicking a cue ending at 5.500 seconds showed the previous picture at 5.480 seconds. |
 | Narrated tutorial | 97/100 | Both 12-second museum tutorials had 360 identical pictures. Narration began at 1.50046 seconds in both. The quieter music measured 6.02–6.03 dB lower. The operator wanted clearer exact-value entry and less scrolling in the side panels. |
@@ -118,7 +118,11 @@ The basketball replay desk scored **83/100**. The exported 5.400-second highligh
 
 The evening screening review scored **98/100**. All 200 pictures, including both lines of the accented opening cue and 40 closing caption frames over black, matched the supplied brief. The independent decoder measured zero audio samples above silence after the picture ended at 6.000 seconds. The right edge of a cue originally sought to the authored 5.500-second timestamp, which displayed the frame at 5.480 rather than the first uncaptioned picture at 5.520.
 
+The Local Update portrait grade was **97/100**. A new project exported 48 title, 72 court, 54 landscape and 42 portrait frames at 1080 × 1920. The scoreboard stayed visible on all 72 court pictures and every still border was present. The cold Play action took several seconds. The operator reported that even the expanded picture measured roughly 148 pixels across at 1130 × 760 and that the side-panel controls took effort to reach.
+
 ## Native verification
+
+On a 1475 × 925 Windows window, inserting the first overlay previously moved the Color button up by 78 physical pixels. After reserving room for a single text row where the preview remains readable, the exact button glyphs occupy the same rows before and after insertion. All four main tracks stayed visible. The three native scaling sweeps each passed 1,626 frames and their pointer tests.
 
 On short edits, playing the final two seconds can skip rendering an earlier section. In the seven-second newsroom edit the first decoded picture after a near-end seek improved from 1.403 to 1.173 seconds. In the nine-second portrait edit it improved from 2.416 to 1.684 seconds. The tested tails each used one preview file and matched their exports with zero measured audio lag. Starting from the beginning uses the existing path.
 

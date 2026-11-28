@@ -30,11 +30,11 @@ struct PreviewHeight {
 
 impl PreviewHeight {
     fn for_workspace(
-        ui: &Ui, compact: bool, dock_open: bool, portrait: bool, captions: bool, preference: Option<f32>,
+        ui: &Ui, compact: bool, dock_open: bool, portrait: bool, text_rows: usize, preference: Option<f32>,
     ) -> Option<Self> {
         let available = ui.available_height();
         let divider = PREVIEW_DIVIDER_HEIGHT + 2.0 * ui.spacing().item_spacing.y;
-        let controls = if compact && dock_open { 144.0 } else { timeline::height_for_tracks(ui, portrait, captions, 1) };
+        let controls = if compact && dock_open { 144.0 } else { timeline::height_for_tracks(ui, portrait, text_rows, 1) };
         let minimum = if compact { 122.0 } else { 188.0 };
         let room = available - divider - controls;
         if compact && room < minimum {
@@ -45,10 +45,12 @@ impl PreviewHeight {
         let default = if compact {
             (available * 0.60).min((maximum - 18.0).max(minimum))
         } else {
-            let comfortable = if portrait { (available * 0.66).min(625.0) }
-                else if captions { (available * 0.56).min(398.0) }
-                else { (available * 0.54).min(328.0) };
-            let fit_tracks = available - divider - timeline::height_for_tracks(ui, portrait, captions, 4);
+            let comfortable = if portrait { (available * 0.66).min(625.0) } else { (available * 0.56).min(398.0) };
+            let fit = |rows| available - divider - timeline::height_for_tracks(ui, portrait, rows, 4);
+            // Leave room for the first title without moving the tools. At short heights the picture takes priority.
+            let single_row = fit(1);
+            let readable = if portrait { 250.0 } else { minimum };
+            let fit_tracks = if text_rows <= 1 && single_row >= readable { single_row } else { fit(text_rows) };
             // Fit the four main tracks when there is room for a usable preview as well.
             comfortable.min(fit_tracks.max(minimum))
         };
@@ -383,8 +385,9 @@ impl Workbench {
         ui.add_space(6.0);
         let project = &self.history.project;
         let portrait = project.canvas.height > project.canvas.width;
+        let text_rows = self.timeline.visible_text_rows(self.revision, &project.captions);
         let height = PreviewHeight::for_workspace(ui, compact, self.dock_open, portrait,
-            !project.captions.is_empty(), if compact { self.compact_preview_height } else { self.wide_preview_height });
+            text_rows, if compact { self.compact_preview_height } else { self.wide_preview_height });
         if compact && !self.preview_expanded {
             self.compact_workspace(ui, frame, accent, height);
         } else {
@@ -1646,16 +1649,16 @@ mod workbench_tests {
         theme::install_fonts(&ctx);
         theme::apply(&ctx, theme::TEXT, 1.0);
         let mut budget = None;
-        let mut measure = |viewport: Vec2, body: Vec2, compact, captions, preference| {
+        let mut measure = |viewport: Vec2, body: Vec2, compact, portrait, text_rows, preference| {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, viewport);
             let body = Rect::from_min_size(egui::pos2(90.0, viewport.y - body.y - 16.0), body);
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 region(ui, "preview-budget", body, |ui| {
-                    budget = PreviewHeight::for_workspace(ui, compact, false, !compact, captions, preference);
+                    budget = PreviewHeight::for_workspace(ui, compact, false, portrait, text_rows, preference);
                     if let Some(height) = &budget {
                         let tracks = if compact || preference.is_some() { 1 } else { 4 };
                         assert!(height.visible + PREVIEW_DIVIDER_HEIGHT + 2.0 * ui.spacing().item_spacing.y
-                            + timeline::height_for_tracks(ui, !compact, captions, tracks) <= ui.available_height());
+                            + timeline::height_for_tracks(ui, portrait, text_rows, tracks) <= ui.available_height());
                     }
                 });
             });
@@ -1665,25 +1668,32 @@ mod workbench_tests {
 
         let viewport = egui::vec2(1048.0, 680.0);
         let body = egui::vec2(838.0, 542.0);
-        let portrait = measure(viewport, body, false, false, None).expect("portrait preview");
+        let portrait = measure(viewport, body, false, true, 0, None).expect("portrait preview");
         assert!(portrait.visible >= 250.0);
-        let wider = measure(egui::vec2(1250.0, 680.0), egui::vec2(1040.0, 542.0), false, false, None).unwrap();
+        let wider = measure(egui::vec2(1250.0, 680.0), egui::vec2(1040.0, 542.0), false, true, 0, None).unwrap();
         assert_eq!(wider.visible, portrait.visible, "the portrait toolbar should still fit in one row");
-        let enlarged = measure(viewport, body, false, false, Some(portrait.visible + 30.0)).unwrap();
+        let enlarged = measure(viewport, body, false, true, 0, Some(portrait.visible + 30.0)).unwrap();
         assert!(enlarged.visible > portrait.visible);
+
+        let room = egui::vec2(960.0, 625.0);
+        let empty = measure(viewport, room, false, false, 0, None).unwrap();
+        let first_title = measure(viewport, room, false, false, 1, None).unwrap();
+        assert_eq!(empty.visible, first_title.visible, "adding the first title moved the timeline");
+        let overlapping = measure(viewport, room, false, false, 2, None).unwrap();
+        assert!(overlapping.visible <= first_title.visible);
 
         let narrow = egui::vec2(608.0, 520.0);
         let body = egui::vec2(510.0, 315.0);
-        let full = measure(narrow, body, true, false, Some(155.0)).expect("full compact preview");
+        let full = measure(narrow, body, true, false, 0, Some(155.0)).expect("full compact preview");
         assert_eq!(full.visible, 155.0);
-        let clipped = measure(narrow, egui::vec2(510.0, 280.0), true, false, Some(155.0)).unwrap();
+        let clipped = measure(narrow, egui::vec2(510.0, 280.0), true, false, 0, Some(155.0)).unwrap();
         assert_eq!(clipped.visible, clipped.maximum);
         assert!(clipped.visible < full.visible, "a banner uses preview space, rather than covering the timeline");
-        let restored = measure(narrow, body, true, false, Some(155.0)).unwrap();
+        let restored = measure(narrow, body, true, false, 0, Some(155.0)).unwrap();
         assert_eq!(restored.visible, full.visible);
 
         let short = egui::vec2(500.0, 384.0);
-        assert!(measure(short, egui::vec2(402.0, 230.0), true, true, Some(155.0)).is_none());
+        assert!(measure(short, egui::vec2(402.0, 230.0), true, false, 2, Some(155.0)).is_none());
     }
 
     #[test]

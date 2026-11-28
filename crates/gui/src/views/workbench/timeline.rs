@@ -22,14 +22,14 @@ fn ruler_height(ui: &Ui) -> f32 {
 }
 
 /// Space for the ruler and a usable set of tracks, including the toolbar and margins.
-pub(super) fn height_for_tracks(ui: &Ui, portrait: bool, captions: bool, tracks: usize) -> f32 {
+pub(super) fn height_for_tracks(ui: &Ui, portrait: bool, text_rows: usize, tracks: usize) -> f32 {
     let width = ui.available_width() - 2.0 * f32::from(CARD_MARGIN);
     let compact = compact_toolbar(ui, width, portrait);
     let rows = if compact && width >= 320.0 { 1.0 } else { 2.0 };
     let spacing = ui.spacing().item_spacing.y;
     let toolbar = rows * (ui.spacing().interact_size.y + spacing);
     let lanes = tracks as f32 * LANE_HEIGHT + tracks.saturating_sub(1) as f32 * spacing;
-    let captions = if captions { 2.0 * (23.0 + spacing) } else { 0.0 };
+    let captions = text_rows as f32 * (23.0 + spacing);
     2.0 * f32::from(CARD_MARGIN) + toolbar + ruler_height(ui) + spacing + lanes
         + captions + if compact { 1.0 } else { 5.0 }
 }

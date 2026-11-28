@@ -1,4 +1,4 @@
-use super::{first_picture_at_or_after, precise_clock, theme, Window, Workbench};
+use super::{first_picture_at_or_after, precise_clock, theme, Timeline, Window, Workbench};
 use cv_core::editor::Caption;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::{cmp::Reverse, collections::BinaryHeap};
@@ -26,6 +26,13 @@ impl CaptionRows {
             self.rows[row].push(i);
             ends.push(Reverse((cue.range.end, row)));
         }
+    }
+}
+
+impl Timeline {
+    pub(in crate::views::workbench) fn visible_text_rows(&mut self, revision: u64, cues: &[Caption]) -> usize {
+        self.caption_rows.update(revision, cues);
+        self.caption_rows.rows.len().min(2)
     }
 }
 
