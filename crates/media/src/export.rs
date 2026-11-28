@@ -7,10 +7,11 @@ use crate::d3d::{fit_size, Converter, Gpu};
 use crate::mf::aac::{AacEncoder, FRAME};
 use crate::mf::h264::{EncoderChoice, EncoderConfig, RateControl, VideoEncoder};
 use crate::mf::h264dec::VideoDecoder;
+use crate::mf::HNS;
 use crate::mp4::flat::FlatWriter;
-use crate::mp4::reader::{Mp4Reader, Sample};
+use crate::mp4::reader::{picture_overlapping_start, Mp4Reader, Sample};
 use crate::mp4::{Codec, ColorDescription, SampleRef, TrackSpec, VideoColor};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cv_core::mixer::{limit, GainCurve};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +72,7 @@ struct Out {
     data: OutData,
     duration: u32,
     sync: bool,
+    cts: i32,
 }
 
 enum OutData {
@@ -82,52 +84,101 @@ pub fn export(job: &ExportJob, dest: &Path, progress: &mut dyn FnMut(f32), cance
     let r = Mp4Reader::open(&job.source)?;
     let info = crate::probe::probe_reader(&r);
     let vi = r.video().context("no playable video in this clip")?;
-    let vt = r.tracks[vi].clone();
+    let vt = &r.tracks[vi];
     let Codec::H264 { avcc, .. } = &vt.codec else { bail!("unsupported video") };
-    let vedit = vt.edit_start_s();
-    let full = info.duration;
+    let full = r.track_duration_secs(vi);
     let (a, b) = job.range.map(|(a, b)| (a.max(0.0), b.min(full))).unwrap_or((0.0, full));
     if b <= a + 0.05 {
         bail!("the export range is empty");
     }
     let dur = b - a;
-    let vts = vt.timescale as f64;
+    let vts = f64::from(vt.timescale);
+    let start = a + vt.edit_start_s();
+    let end = b + vt.edit_start_s();
+    let media_start = (start * vts).round() as u64;
+    let start_tick = vt.presentation_tick(start) as u64;
+    let end_tick = vt.presentation_tick(-end).saturating_neg() as u64;
+    let samples = r.cut_pictures(vi, start_tick, end_tick)?;
+    let first = samples.first().context("no video frames in that range")?;
+    let partial_picture = picture_overlapping_start(&samples, media_start);
     let mut outs: Vec<Out> = Vec::new();
     let mut specs: Vec<TrackSpec> = Vec::new();
-    let mut edit: Option<(u64, u64)> = None;
+    let mut video_edit: Option<(u64, u64)> = None;
+    let mut audio_ticks = None;
 
     // ---- video
     match &job.video {
         VideoOut::Copy => {
-            let key = r.sync_at_or_before(vi, ((a + vedit) * vts) as u64)?.context("no keyframe")?;
-            let pre = (a + vedit) - key.dts as f64 / vts;
-            for s in r.samples(vi, key.dts, ((b + vedit) * vts).ceil() as u64)? {
-                outs.push(Out { t: s.dts as f64 / vts - vedit - a, track: 0, data: OutData::Copy(s), duration: s.duration, sync: s.sync });
+            let preroll = media_start.saturating_sub(first.dts);
+            let origin = i128::from(media_start) - i128::from(preroll);
+            let mut decode_ticks = 0u64;
+            let mut picture_end = 0u64;
+            for s in samples {
+                // An edit hides pictures that start before it. Start the picture already
+                // on screen at the edit boundary, keeping the remaining picture times.
+                let source_pts = if partial_picture.is_some_and(|p| p.offset == s.offset) {
+                    i128::from(media_start)
+                } else {
+                    i128::from(s.pts())
+                };
+                let pts = source_pts - origin;
+                let cts = i32::try_from(pts - i128::from(decode_ticks)).context("Video timing exceeds the MP4 composition offset range")?;
+                picture_end = picture_end.max(u64::try_from(pts + i128::from(s.duration)).unwrap_or(0));
+                outs.push(Out {
+                    t: (decode_ticks as f64 - preroll as f64) / vts, track: 0,
+                    data: OutData::Copy(s), duration: s.duration, sync: s.sync, cts,
+                });
+                decode_ticks += u64::from(s.duration.max(1));
             }
             specs.push(TrackSpec { id: 1, timescale: vt.timescale, codec: vt.codec.clone(), width: vt.width as u16, height: vt.height as u16, name: "Video".into(), enabled: true, default_duration: 0 });
-            edit = Some(((pre * vts).round() as u64, (dur * vts).round() as u64));
+            video_edit = Some((preroll, ((dur * vts).round() as u64).min(picture_end.saturating_sub(preroll))));
         }
         VideoOut::Reencode { kbps, max_height } => {
-            let (frames, spec) = reencode(&r, vi, avcc, a + vedit, b + vedit, *kbps, *max_height, info.fps, progress, cancel)?;
-            for (t, data, sync) in frames {
-                outs.push(Out { t: t - a - vedit, track: 0, data: OutData::Owned(data), duration: spec.default_duration, sync });
+            let first_pts = partial_picture.map_or(start_tick as i64, |s| s.pts());
+            let visible = first_pts..end_tick as i64;
+            let start_hns = (start * HNS as f64).round() as i64;
+            let expected = samples.iter().filter(|s| s.size > 0 && visible.contains(&s.pts())).count();
+            let mut encode = |choice| {
+                reencode(&r, vi, avcc, &samples, visible.clone(), start_hns,
+                    *kbps, *max_height, info.fps, choice, progress, cancel)
+            };
+            let encoded = encode(EncoderChoice::Auto)?;
+            let (frames, spec) = if encoded.0.len() == expected {
+                encoded
+            } else {
+                tracing::warn!(expected, encoded = encoded.0.len(),
+                    "Share encoder returned an unexpected picture count; retrying in software");
+                drop(encoded);
+                encode(EncoderChoice::Software)?
+            };
+            ensure!(frames.len() == expected,
+                "The Share encoder returned {} of {expected} video pictures", frames.len());
+            let ts = f64::from(spec.timescale);
+            let end_tick = (dur * ts).round() as u64;
+            let mut frames = frames.into_iter().peekable();
+            while let Some((t, data, sync)) = frames.next() {
+                let tick = (t * ts).round() as u64;
+                let next = frames.peek().map_or(end_tick, |(time, _, _)| (time * ts).round() as u64);
+                let duration = u32::try_from(next.saturating_sub(tick).max(1)).context("Video sample duration exceeds the MP4 range")?;
+                outs.push(Out { t, track: 0, data: OutData::Owned(data), duration, sync, cts: 0 });
             }
             specs.push(spec);
         }
     }
-    // Durations from timestamps (re-encoded frames), last frame to the end.
-    fix_durations(&mut outs, 0, dur, specs[0].timescale as f64);
-
     // ---- audio: mix the tracks into one
     let tracks: Vec<(usize, &GainCurve)> = info.audio.iter().filter_map(|t| job.gains.get(t.index).filter(|g| !g.is_silent()).map(|g| (r.track_index(t.track_id).unwrap(), g))).collect();
     if !tracks.is_empty() {
-        let mut readers: Vec<(TrackPcm, &GainCurve)> = tracks.iter().map(|(ti, g)| Ok((TrackPcm::new(&r, *ti)?, *g))).collect::<Result<_>>()?;
+        let mut readers = tracks.into_iter().map(|(ti, gain)| {
+            let edit = (r.tracks[ti].edit_start_s() * f64::from(OUT_RATE)).round() as i64;
+            Ok((TrackPcm::new(&r, ti)?, gain, edit))
+        }).collect::<Result<Vec<_>>>()?;
         let mut enc = AacEncoder::new(OUT_RATE, 2, job.audio_kbps)?;
         let total = (dur * OUT_RATE as f64).round() as i64;
         let start = (a * OUT_RATE as f64).round() as i64;
-        for (t, _) in readers.iter_mut() {
-            t.seek(&r, start)?;
+        for (t, _, edit) in &mut readers {
+            t.seek(&r, start + *edit)?;
         }
+        audio_ticks = Some(total as u64);
         let chunk = OUT_RATE as i64 / 2;
         let mut pos = 0i64;
         let mut frames_out = 0u64;
@@ -139,8 +190,8 @@ pub fn export(job: &ExportJob, dest: &Path, progress: &mut dyn FnMut(f32), cance
             }
             let n = (total - pos).min(chunk) as usize;
             let mut mix = vec![0.0f32; n * 2];
-            for (t, g) in readers.iter_mut() {
-                t.read(&r, start + pos, &mut tmp[..n * 2])?;
+            for (t, g, edit) in &mut readers {
+                t.read(&r, start + pos + *edit, &mut tmp[..n * 2])?;
                 g.fill((start + pos) as f64 / OUT_RATE as f64, 1.0 / OUT_RATE as f64, &mut gains[..n]);
                 for i in 0..n {
                     mix[i * 2] += tmp[i * 2] * gains[i];
@@ -151,7 +202,7 @@ pub fn export(job: &ExportJob, dest: &Path, progress: &mut dyn FnMut(f32), cance
                 *v = limit(*v);
             }
             for f in enc.encode(&mix)? {
-                outs.push(Out { t: frames_out as f64 * FRAME as f64 / OUT_RATE as f64, track: 1, data: OutData::Owned(f), duration: FRAME as u32, sync: true });
+                outs.push(Out { t: frames_out as f64 * FRAME as f64 / OUT_RATE as f64, track: 1, data: OutData::Owned(f), duration: FRAME as u32, sync: true, cts: 0 });
                 frames_out += 1;
             }
             pos += n as i64;
@@ -160,7 +211,7 @@ pub fn export(job: &ExportJob, dest: &Path, progress: &mut dyn FnMut(f32), cance
             }
         }
         for f in enc.finish()? {
-            outs.push(Out { t: frames_out as f64 * FRAME as f64 / OUT_RATE as f64, track: 1, data: OutData::Owned(f), duration: FRAME as u32, sync: true });
+            outs.push(Out { t: frames_out as f64 * FRAME as f64 / OUT_RATE as f64, track: 1, data: OutData::Owned(f), duration: FRAME as u32, sync: true, cts: 0 });
             frames_out += 1;
         }
         specs.push(TrackSpec {
@@ -178,6 +229,7 @@ pub fn export(job: &ExportJob, dest: &Path, progress: &mut dyn FnMut(f32), cance
     // ---- write
     outs.sort_by(|x, y| x.t.total_cmp(&y.t).then(x.track.cmp(&y.track)));
     let mut w = FlatWriter::new(dest, &specs, (job.start_ms.unwrap_or(0) / 1000).max(0) as u64)?;
+    w.set_movie_timescale(specs[0].timescale);
     for o in &outs {
         if cancel.load(Ordering::SeqCst) {
             w.abort();
@@ -187,35 +239,27 @@ pub fn export(job: &ExportJob, dest: &Path, progress: &mut dyn FnMut(f32), cance
             OutData::Owned(d) => std::borrow::Cow::Borrowed(d.as_slice()),
             OutData::Copy(s) => std::borrow::Cow::Owned(r.read(s)?),
         };
-        w.add(o.track, &SampleRef { data: &data, duration: o.duration.max(1), sync: o.sync, cts: 0 })?;
+        w.add(o.track, &SampleRef { data: &data, duration: o.duration.max(1), sync: o.sync, cts: o.cts })?;
     }
-    if let Some((m, d)) = edit {
-        let total = w.track_ticks(0);
-        w.set_edit(0, m, d.min(total.saturating_sub(m)));
+    if let Some((start, duration)) = video_edit {
+        w.set_edit(0, start, duration);
+    }
+    if let Some(duration) = audio_ticks {
+        w.set_edit(1, 0, duration.min(w.track_ticks(1)));
     }
     let size = w.finish(dest, None)?;
     progress(1.0);
     Ok(size)
 }
 
-/// Set each sample's duration from the next sample's time on the same track.
-fn fix_durations(outs: &mut [Out], track: usize, end_t: f64, ts: f64) {
-    let idx: Vec<usize> = (0..outs.len()).filter(|i| outs[*i].track == track).collect();
-    for k in 0..idx.len() {
-        let t = outs[idx[k]].t;
-        let next = idx.get(k + 1).map(|j| outs[*j].t).unwrap_or(end_t.max(t + 1.0 / 60.0));
-        if matches!(outs[idx[k]].data, OutData::Owned(_)) {
-            outs[idx[k]].duration = (((next - t) * ts).round() as u32).max(1);
-        }
-    }
-}
-
-/// Decode [a, b) (media seconds) and re-encode it. Returns (media time s, data, keyframe).
+/// Decode the source media interval and re-encode the intersecting pictures at export-relative times.
 #[allow(clippy::too_many_arguments)]
-fn reencode(r: &Mp4Reader, vi: usize, avcc: &[u8], a: f64, b: f64, kbps: u32, max_height: u32, fps: f64, progress: &mut dyn FnMut(f32), cancel: &AtomicBool) -> Result<(Vec<(f64, Vec<u8>, bool)>, TrackSpec)> {
+fn reencode(r: &Mp4Reader, vi: usize, avcc: &[u8], samples: &[Sample], visible: std::ops::Range<i64>, start: i64, kbps: u32, max_height: u32, fps: f64, choice: EncoderChoice, progress: &mut dyn FnMut(f32), cancel: &AtomicBool) -> Result<(Vec<(f64, Vec<u8>, bool)>, TrackSpec)> {
     let t = &r.tracks[vi];
-    let vts = t.timescale as f64;
-    let mut dec = VideoDecoder::new(avcc, None, true)?;
+    let clock = i128::from(t.timescale);
+    let to_hns = |ticks| (i128::from(ticks) * i128::from(HNS) / clock) as i64;
+    let visible = to_hns(visible.start)..to_hns(visible.end);
+    let mut dec = VideoDecoder::new(avcc, None, false)?;
     let src = (dec.width, dec.height);
     let target_h = height_for_bitrate(kbps, src.1, max_height);
     let (w, h) = fit_size(src, target_h);
@@ -223,7 +267,7 @@ fn reencode(r: &Mp4Reader, vi: usize, avcc: &[u8], a: f64, b: f64, kbps: u32, ma
     let gpu = Gpu::primary().ok().map(Arc::new);
     let color = t.codec.color_for_reencode();
     let signal = color.as_ref().and_then(VideoColor::description);
-    let cfg = EncoderConfig { width: w, height: h, fps: fps_i, rate: RateControl::Cbr { kbps }, gop: fps_i * 2, choice: EncoderChoice::Auto, realtime: false };
+    let cfg = EncoderConfig { width: w, height: h, fps: fps_i, rate: RateControl::Cbr { kbps }, gop: fps_i * 2, choice, realtime: false };
     let mut enc = VideoEncoder::new_preserving_color(gpu.clone(), cfg, signal)?;
     // This GPU scaler is configured for limited-range BT.709. CPU scaling
     // leaves other spaces and nominal ranges in their original YUV encoding.
@@ -235,8 +279,6 @@ fn reencode(r: &Mp4Reader, vi: usize, avcc: &[u8], a: f64, b: f64, kbps: u32, ma
         Some(g) => (0..6).map(|_| g.nv12_target(w, h)).collect::<Result<_>>()?,
         None => Vec::new(),
     };
-    let key = r.sync_at_or_before(vi, (a * vts) as u64)?.context("no keyframe")?;
-    let samples = r.samples(vi, key.dts, (b * vts).ceil() as u64 + 1)?;
     let mut out: Vec<(f64, Vec<u8>, bool)> = Vec::new();
     let mut params: (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
     let mut n = 0usize;
@@ -248,11 +290,11 @@ fn reencode(r: &Mp4Reader, vi: usize, avcc: &[u8], a: f64, b: f64, kbps: u32, ma
                 params.0 = c.sps.clone();
                 params.1 = c.pps.clone();
             }
-            out.push((f.time_hns as f64 / 1e7, c.data, f.key || c.idr));
+            out.push((f.time_hns as f64 / HNS as f64, c.data, f.key || c.idr));
         }
     };
     let mut encode_frame = |frame: crate::mf::h264dec::DecodedFrame, enc: &mut VideoEncoder, n: &mut usize| -> Result<Vec<crate::mf::h264::EncodedFrame>> {
-        let time = frame.pts_hns;
+        let time = (frame.pts_hns - start).max(0);
         if let (Some(g), Some(c)) = (&gpu, conv.as_mut()) {
             if !enc.wants_cpu_frames() {
                 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE};
@@ -274,32 +316,25 @@ fn reencode(r: &Mp4Reader, vi: usize, avcc: &[u8], a: f64, b: f64, kbps: u32, ma
         if cancel.load(Ordering::SeqCst) {
             bail!("cancelled");
         }
-        let pts = s.pts() as f64 / vts;
-        let data = r.read(s)?;
-        for f in dec.decode(&data, (pts * 1e7) as i64)? {
-            let ft = f.pts_hns as f64 / 1e7;
-            if ft + 1e-4 < a || ft >= b {
-                continue;
+        for f in dec.decode(&r.read(s)?, to_hns(s.pts()))? {
+            if visible.contains(&f.pts_hns) {
+                let frames = encode_frame(f, &mut enc, &mut n)?;
+                handle(frames, &mut out, &mut params);
             }
-            let frames = encode_frame(f, &mut enc, &mut n)?;
-            handle(frames, &mut out, &mut params);
         }
         if i % 8 == 0 {
             progress(i as f32 / total as f32 * 0.85);
         }
     }
     for f in dec.drain()? {
-        let ft = f.pts_hns as f64 / 1e7;
-        if ft + 1e-4 >= a && ft < b {
+        if visible.contains(&f.pts_hns) {
             let frames = encode_frame(f, &mut enc, &mut n)?;
             handle(frames, &mut out, &mut params);
         }
     }
     let rest = enc.finish()?;
     handle(rest, &mut out, &mut params);
-    if out.is_empty() {
-        bail!("no video frames in that range");
-    }
+    ensure!(!out.is_empty(), "no video frames in that range");
     out.sort_by(|x, y| x.0.total_cmp(&y.0));
     let sps = params.0.context("encoder produced no SPS")?;
     let pps = params.1.context("encoder produced no PPS")?;
