@@ -113,7 +113,7 @@ fn draft_scene(source: &Project, text: &str, placement: Placement) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cv_core::editor::{Canvas, TitlePosition, TitleSize};
+    use cv_core::editor::{Canvas, TitleBacking, TitlePosition, TitleSize};
 
     #[test]
     fn live_title_pixels_match_the_same_saved_edit_before_applying() -> anyhow::Result<()> {
@@ -122,9 +122,10 @@ mod tests {
         source.color([55, 85, 142], 3 * TICKS_PER_SECOND)?;
         let range = Span { start: 0, end: 2 * TICKS_PER_SECOND };
         let label = "A second line\nshows the wrap";
-        let placement = Placement::Over { id: None, style: Default::default(), range };
+        let style = OverlayStyle { backing: TitleBacking::None, ..Default::default() };
+        let placement = Placement::Over { id: None, style, range };
         let mut applied = source.clone();
-        applied.timed_text(label.into(), range, Some(Default::default()))?;
+        applied.timed_text(label.into(), range, Some(style))?;
         let expected = cv_media::editor::thumbnail(&applied, 0, 640, 384)?;
         let expected = egui::ColorImage::from_rgba_unmultiplied([640, 384], expected.as_raw());
         let ctx = egui::Context::default();
@@ -162,7 +163,7 @@ mod tests {
         let id = source.timed_text("Old".into(), range, Some(Default::default()))?;
         source.caption("Subtitle".into(), range)?;
         let original = source.clone();
-        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large };
+        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large, backing: TitleBacking::None };
         let (draft, at) = draft_scene(&source, "New\nheading", Placement::Over { id: Some(id), style, range })?;
         assert_eq!(at, frame_tick(13, 25));
         assert_eq!(draft.captions.len(), 2);

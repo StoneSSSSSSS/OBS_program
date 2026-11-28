@@ -7,17 +7,19 @@ use std::path::PathBuf;
 #[test]
 #[ignore = "requires a local Windows media profile and native encoders"]
 fn styled_titles_overlay_the_same_shot_and_coexist_with_subtitles() -> Result<()> {
-    use cv_core::editor::{frame_tick, OverlayStyle, TitlePosition, TitleSize};
+    use cv_core::editor::{frame_tick, OverlayStyle, TitleBacking, TitlePosition, TitleSize};
     let base = PathBuf::from(std::env::var_os("CLIPVAULT_DATA_DIR").context("choose a test profile")?);
     std::fs::create_dir_all(&base)?;
     let out = tempfile::Builder::new().prefix("overlay-check-").tempdir_in(&base)?;
     let mut project = Project::default();
     project.canvas = Canvas { width: 640, height: 360, fps: 25 };
-    project.color([33, 120, 60], 4 * S)?;
-    for (start, end, position, size) in [(25, 75, TitlePosition::Top, TitleSize::Large),
-        (40, 65, TitlePosition::Center, TitleSize::Small)] {
+    project.color([34, 49, 74], 4 * S)?;
+    for (start, end, position, size, backing) in [
+        (25, 75, TitlePosition::Top, TitleSize::Large, TitleBacking::Black),
+        (40, 65, TitlePosition::Center, TitleSize::Small, TitleBacking::None),
+    ] {
         let span = Span { start: frame_tick(start, 25), end: frame_tick(end, 25) };
-        project.timed_text("EXHIBIT".into(), span, Some(OverlayStyle { position, size }))?;
+        project.timed_text("EXHIBIT".into(), span, Some(OverlayStyle { position, size, backing }))?;
     }
     project.caption("Sous-titre".into(), Span { start: 2 * S, end: 3 * S + S / 2 })?;
     let output = out.path().join("styled-titles.mp4");
@@ -38,11 +40,105 @@ fn styled_titles_overlay_the_same_shot_and_coexist_with_subtitles() -> Result<()
             let actual = ink.map(|count| count > 20);
             assert_eq!(actual, [(25..75).contains(&index), (40..65).contains(&index), (50..88).contains(&index)],
                 "{label} zones at frame {index}: {ink:?}");
-            if index == 50 { assert!(ink[0] > 2 * ink[1], "{label} must preserve title size"); }
+            if index == 50 {
+                let mut black = [0; 3];
+                for (_, y, pixel) in img.enumerate_pixels() {
+                    if pixel.0.iter().all(|&value| value < 20) {
+                        black[(y / 120).min(2) as usize] += 1;
+                    }
+                }
+                let space = img.get_pixel(320, 165).0;
+                println!("{label}: white ink {ink:?}, black backing pixels {black:?}, navy panel margin {space:?}");
+                assert!(ink[0] > 2 * ink[1], "{label} must preserve title size");
+                assert!(black[0] > 500 && black[1] == 0 && black[2] > 200,
+                    "{label} must preserve black title/subtitle backing and reveal the picture in the center");
+                assert!(space.iter().zip([34u8, 49, 74]).all(|(actual, expected)| actual.abs_diff(expected) < 12),
+                    "{label} lost the navy matte inside the unbacked title rectangle");
+            }
             let [red, green, blue] = img.get_pixel(5, 5).0;
-            assert!(green > red + 20 && green > blue + 20, "{label} lost its underlying picture");
+            assert!(blue > green + 12 && green > red + 8, "{label} lost its underlying picture");
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the synthetic court and subtitle fixtures and native Windows encoders"]
+fn unbacked_title_reveals_the_moving_picture_in_preview_and_export() -> Result<()> {
+    use cv_core::editor::{OverlayStyle, TitleBacking, TitleSize};
+
+    let profile = PathBuf::from(std::env::var_os("CLIPVAULT_DATA_DIR").context("choose a test profile")?);
+    std::fs::create_dir_all(&profile)?;
+    let out = tempfile::tempdir_in(&profile)?;
+    let kit = PathBuf::from(std::env::var_os("CLIPVAULT_EDITOR_TEST_FIXTURES").context("choose the synthetic editor kit")?);
+    let video_path = kit.join("inputs/Court wide.mp4");
+    let srt_path = kit.join("inputs/Screening.srt");
+    let original_video = std::fs::read(&video_path)?;
+    let original_srt = std::fs::read(&srt_path)?;
+    let mut picture = Project::default();
+    picture.canvas = Canvas { width: 640, height: 384, fps: 25 };
+    let id = picture.import(video_path.clone(), probe(&video_path)?)?;
+    picture.append(id)?;
+    picture.import_srt(&srt_path)?;
+
+    let mut project = picture.clone();
+    project.timed_text("LOOK UP.".into(), Span { start: S, end: 2 * S },
+        Some(OverlayStyle { backing: TitleBacking::None, size: TitleSize::Large, ..Default::default() }))?;
+    let project_path = out.path().join("unbacked.cvproj");
+    project.save(&project_path)?;
+    let project = Project::load(&project_path)?;
+    let original_mp4 = out.path().join("baseline.mp4");
+    let title_mp4 = out.path().join("unbacked.mp4");
+    render(&picture, &original_mp4, &RenderControl::default())?;
+    render(&project, &title_mp4, &RenderControl::default())?;
+    let baseline = Mp4Reader::open(&original_mp4)?;
+    let exported = Mp4Reader::open(&title_mp4)?;
+    let decode = |reader: &Mp4Reader, tick| -> Result<image::RgbImage> {
+        let video = reader.video().context("Missing rendered video")?;
+        let (frame, _) = frame_at_time(reader, video, tick as f64 / S as f64 + 0.000001)?;
+        Ok(nv12_to_rgb(&frame, 640))
+    };
+    let paused = |project, tick| -> Result<image::RgbImage> {
+        Ok(image::DynamicImage::ImageRgba8(thumbnail(project, tick, 640, 384)?).to_rgb8())
+    };
+    for at in [S, 9 * S / 5] {
+        for (label, original, titled) in [
+            ("paused", paused(&picture, at)?, paused(&project, at)?),
+            ("MP4", decode(&baseline, at)?, decode(&exported, at)?),
+        ] {
+            let mut ink = 0;
+            let mut visible = 0;
+            let mut black = 0;
+            for (x, y) in (177..207).flat_map(|y| (270..370).map(move |x| (x, y))) {
+                let [r, g, b] = original.get_pixel(x, y).0;
+                if g < r + 35 || g < b + 35 { continue; }
+                let pixel = titled.get_pixel(x, y).0;
+                if pixel.iter().all(|&channel| channel > 180) {
+                    ink += 1;
+                }
+                if pixel.iter().all(|&channel| channel < 27) {
+                    black += 1;
+                }
+                if pixel.iter().zip([r, g, b]).all(|(actual, expected)| actual.abs_diff(expected) <= 10) {
+                    visible += 1;
+                }
+            }
+            println!("{label} at {at} ticks: {ink} white glyph, {visible} original-picture, {black} black pixels inside title");
+            assert!(ink > 100 && visible > 500 && black < 10);
+        }
+    }
+    let first = decode(&exported, S)?;
+    let last = decode(&exported, 9 * S / 5)?;
+    assert!((120..230).flat_map(|y| (35..210).map(move |x| (x, y)))
+        .filter(|&(x, y)| first.get_pixel(x, y)[1].abs_diff(last.get_pixel(x, y)[1]) > 35).count() > 20,
+        "the picture must continue moving under the title");
+    let srt_output = out.path().join("screening.srt");
+    project.export_srt(&srt_output)?;
+    let mut restored = Project::default();
+    restored.import_srt(&srt_output)?;
+    assert_eq!(restored.caption_runs(), picture.caption_runs());
+    assert_eq!(std::fs::read(video_path)?, original_video);
+    assert_eq!(std::fs::read(srt_path)?, original_srt);
     Ok(())
 }
 

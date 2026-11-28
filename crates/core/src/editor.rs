@@ -9,7 +9,7 @@ mod cues;
 #[cfg(windows)]
 mod portable;
 mod storage;
-pub use captions::{Caption, CaptionPosition, CaptionRun, OverlayStyle, TitlePosition, TitleSize};
+pub use captions::{Caption, CaptionPosition, CaptionRun, OverlayStyle, TitleBacking, TitlePosition, TitleSize};
 #[cfg(test)]
 mod tests;
 

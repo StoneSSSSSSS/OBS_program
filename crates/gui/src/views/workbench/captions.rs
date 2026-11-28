@@ -1,6 +1,6 @@
 use super::{precise_clock, seconds, ticks, Workbench};
 use crate::qa_driver;
-use cv_core::editor::{Caption, CaptionPosition, CaptionRun, Id, OverlayStyle, Project, Span, TitlePosition, TitleSize};
+use cv_core::editor::{Caption, CaptionPosition, CaptionRun, Id, OverlayStyle, Project, Span, TitleBacking, TitlePosition, TitleSize};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -72,6 +72,16 @@ pub(super) fn overlay_style(ui: &mut egui::Ui, style: &mut OverlayStyle) {
         for (value, label) in [(TitleSize::Small, "Small"), (TitleSize::Medium, "Medium"), (TitleSize::Large, "Large")] {
             ui.selectable_value(&mut style.size, value, label);
         }
+        egui::ComboBox::from_id_salt("title-backing")
+            .width(86.0)
+            .selected_text(match style.backing {
+                TitleBacking::Black => "Black backing",
+                TitleBacking::None => "No backing",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut style.backing, TitleBacking::Black, "Black backing");
+                ui.selectable_value(&mut style.backing, TitleBacking::None, "No backing");
+            });
     });
 }
 

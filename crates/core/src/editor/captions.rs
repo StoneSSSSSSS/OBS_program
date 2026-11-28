@@ -16,9 +16,18 @@ pub enum TitlePosition { Top, #[default] Center, Bottom }
 pub enum TitleSize { Small, #[default] Medium, Large }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TitleBacking {
+    #[default]
+    Black,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayStyle {
     pub position: TitlePosition,
     pub size: TitleSize,
+    #[serde(default)]
+    pub backing: TitleBacking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +196,7 @@ mod tests {
         let mut p = Project::default();
         p.color([70; 3], 4 * S)?;
         let range = Span { start: S, end: 3 * S };
-        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large };
+        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large, backing: TitleBacking::None };
         p.timed_text("Opening title".into(), range, Some(style))?;
         p.caption("Sous-titre".into(), range)?;
         assert_eq!(p.shots.len(), 1);
@@ -205,6 +214,12 @@ mod tests {
         let saved = dir.path().join("edit.cvproj");
         p.save(&saved)?;
         assert_eq!(Project::load(&saved)?.captions, p.captions);
+        let mut legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved)?)?;
+        legacy["captions"][0]["overlay"].as_object_mut().unwrap().remove("backing");
+        std::fs::write(&saved, serde_json::to_vec(&legacy)?)?;
+        let loaded = Project::load(&saved)?;
+        assert_eq!(loaded.captions[0].overlay, Some(OverlayStyle { backing: TitleBacking::Black, ..style }));
+        assert_eq!(loaded.captions[1], p.captions[1]);
         Ok(())
     }
 
