@@ -458,12 +458,11 @@ impl eframe::App for App {
             self.navigate(Page::Editor);
         }
         let fullscreen = self.c.player.fullscreen && matches!(self.page, Page::Recordings | Page::Clips);
-        let compact = ui.available_width() < 1120.0;
-        let rail_breakpoint = if self.page == Page::Editor { 900.0 } else { 840.0 };
-        let icon_only = ui.available_width() < rail_breakpoint || ui.available_height() < 470.0;
+        let viewport = ui.available_size();
         if !fullscreen {
+            let icon_only = viewport.x < 900.0 || viewport.y < 470.0;
             egui::Panel::left("nav")
-                .exact_size(if icon_only { 62.0 } else if compact || self.page == Page::Editor { 174.0 } else { 196.0 })
+                .exact_size(if icon_only { 62.0 } else { 174.0 })
                 .resizable(false)
                 .frame(egui::Frame::NONE.fill(theme::SIDEBAR).stroke(Stroke::new(1.0, theme::BORDER)))
                 .show(ui, |ui| self.sidebar(ui, icon_only));
@@ -477,15 +476,20 @@ impl eframe::App for App {
             let files = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
             self.editor.dropped_files(files.into_iter().map(|file| file.path().to_path_buf()).collect(), &ctx);
         }
-        let margin = if fullscreen { Margin::ZERO } else if compact || is_editor { Margin::symmetric(18, 14) } else { Margin::symmetric(24, 20) };
+        let margin = if fullscreen { Margin::ZERO } else { Margin::symmetric(18, 14) };
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG).inner_margin(margin))
-            .show(ui, |ui| match self.page {
-                Page::Home => self.home.ui(ui, &mut self.c),
-                Page::Recordings => self.recordings.ui(ui, &mut self.c),
-                Page::Clips => self.clips.ui(ui, &mut self.c),
-                Page::Editor => self.editor.ui(ui, &self.c, frame),
-                Page::Settings => self.settings.ui(ui, &mut self.c),
+            .show(ui, |ui| {
+                if let Some(sweep) = self.resize_check.as_mut().filter(|_| !fullscreen) {
+                    sweep.observe_navigation(self.page, viewport, ui.max_rect().min);
+                }
+                match self.page {
+                    Page::Home => self.home.ui(ui, &mut self.c),
+                    Page::Recordings => self.recordings.ui(ui, &mut self.c),
+                    Page::Clips => self.clips.ui(ui, &mut self.c),
+                    Page::Editor => self.editor.ui(ui, &self.c, frame),
+                    Page::Settings => self.settings.ui(ui, &mut self.c),
+                }
             });
         self.toasts(&ctx);
         if let Some(driver) = &mut self.review_driver {

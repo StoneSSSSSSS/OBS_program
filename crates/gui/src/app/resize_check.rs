@@ -7,7 +7,7 @@ mod shortcut;
 use category::CategoryCheck;
 use interaction::Interaction;
 use eframe::egui::{self, epaint::Shape, Context, Rect, Vec2, ViewportCommand};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -213,7 +213,7 @@ fn inspect(
             "workbench" | "workbench_preview" => &["Project", "Import Media…", "Export MP4…"],
             "workbench_wiki" => &["All topics", "Clear"],
             "workbench_short_preview" => &["Play", "‹│", "│›"],
-            "workbench_short_timeline" => &["Edit", "View", "Selected Item"],
+            "workbench_short_timeline" => &["Edit", "Place Shot", "View"],
             "workbench_short_inspector" => &["Inspector", "Apply Changes"],
             "workbench_short_bin" | "workbench_short_bin_saved" | "workbench_short_bin_stack" => &["Add at ", "Relink Media…", "Synthetic cue.wav"],
             "workbench_short_captions" => &["Edit", "View", "Captions", "Video"],
@@ -222,6 +222,11 @@ fn inspect(
         };
         for expected in pinned {
             require_visible(&lines, &opaque, expected, &mut issues);
+        }
+        if page == "workbench_short_timeline" {
+            // The picker shows the selected title. Its second occurrence is inside the track.
+            let ruler = lines.iter().position(|line| line.label.trim() == "Time").unwrap_or(lines.len());
+            require_visible(&lines[..ruler], &opaque, "Opening title", &mut issues);
         }
     }
     overlaps(&lines, &mut issues);
@@ -235,6 +240,8 @@ pub(super) struct Sweep {
     step: usize,
     requested: Option<(Vec2, Instant)>,
     issues: BTreeSet<String>,
+    navigation: BTreeMap<(i32, i32), (Page, egui::Pos2)>,
+    compared_editor_navigation: bool,
     frames: usize,
     scale: f32,
     initialized: bool,
@@ -266,6 +273,8 @@ impl Sweep {
             step: 0,
             requested: None,
             issues: BTreeSet::new(),
+            navigation: BTreeMap::new(),
+            compared_editor_navigation: false,
             frames: 0,
             scale,
             initialized: false,
@@ -332,7 +341,23 @@ impl Sweep {
         }
     }
 
-    fn finish(&self, ctx: &Context) {
+    pub(super) fn observe_navigation(&mut self, page: Page, viewport: Vec2, origin: egui::Pos2) {
+        let size = (viewport.x.round() as i32, viewport.y.round() as i32);
+        let (other_page, other_origin) = *self.navigation.entry(size).or_insert((page, origin));
+        if page != other_page {
+            self.compared_editor_navigation |= page == Page::Editor || other_page == Page::Editor;
+            if origin.distance(other_origin) > 1.0 {
+                self.issues.insert(format!(
+                    "page content shifted at {size:?} from {other_origin:?} on {other_page:?} to {origin:?} on {page:?}"
+                ));
+            }
+        }
+    }
+
+    fn finish(&mut self, ctx: &Context) {
+        if !self.compared_editor_navigation {
+            self.issues.insert("navigation was never compared between Editor and another page at the same size".into());
+        }
         let status = if self.issues.is_empty() { "PASS" } else { "FAIL" };
         let report = format!(
             "{status}: {} rendered frames\n{}\n",
