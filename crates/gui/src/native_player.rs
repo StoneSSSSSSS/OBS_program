@@ -328,7 +328,7 @@ impl Media {
     fn open(path: PathBuf, live: bool, mix: &PreviewMix) -> Result<Self> {
         let reader = Mp4Reader::open(&path)?;
         let video = reader.video().context("This file has no supported H.264 video")?;
-        let Codec::H264 { avcc } = &reader.tracks[video].codec else {
+        let Codec::H264 { avcc, .. } = &reader.tracks[video].codec else {
             anyhow::bail!("This file has no supported H.264 video");
         };
         // Decode to CPU memory because the renderer uploads RGBA textures to OpenGL.

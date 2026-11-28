@@ -88,7 +88,7 @@ impl Fixture {
             video[0].pps.as_deref().context("fixture H.264 PPS")?,
         );
         let mut tracks = vec![TrackSpec {
-            id: 1, timescale: 90_000, codec: Codec::H264 { avcc },
+            id: 1, timescale: 90_000, codec: Codec::h264_bt709(avcc),
             width: WIDTH as u16, height: HEIGHT as u16, name: "Video".into(),
             enabled: true, default_duration: 90_000 / FPS,
         }];

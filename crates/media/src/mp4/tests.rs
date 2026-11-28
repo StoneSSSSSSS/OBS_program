@@ -12,7 +12,7 @@ fn tracks() -> Vec<TrackSpec> {
         TrackSpec {
             id: 1,
             timescale: 90_000,
-            codec: Codec::H264 { avcc: crate::h264::build_avcc(&SPS, &PPS) },
+            codec: Codec::h264_bt709(crate::h264::build_avcc(&SPS, &PPS)),
             width: 1920,
             height: 1080,
             name: "Video".into(),
@@ -290,4 +290,44 @@ fn picture_duration_keeps_gaps_composition_offsets_and_short_last_picture() {
     let reader = Mp4Reader::open(&path).unwrap();
     assert!(reader.duration_secs() > 0.3);
     assert_eq!(reader.picture_duration(), Some((9900, 90_000)));
+}
+
+#[test]
+fn fragmented_to_flat_video_copy_preserves_color_and_packets() -> anyhow::Result<()> {
+    use crate::cut::{cut, CutSource};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir()?;
+    let data: Vec<_> = (0..30).map(vsample).collect();
+    let samples: Vec<_> = data.iter().enumerate().map(|(index, bytes)| SampleRef {
+        data: bytes, duration: 3000, sync: index == 0, cts: 0,
+    }).collect();
+    for (label, color) in [
+        ("untagged", None),
+        ("601", Some(VideoColor::nclx(ColorDescription { primaries: 6, transfer: 6, matrix: 6, full_range: false }))),
+        ("full", Some(VideoColor::nclx(ColorDescription { full_range: true, ..ColorDescription::BT709_LIMITED }))),
+    ] {
+        let source = dir.path().join(format!("{label}-source.mp4"));
+        let output = dir.path().join(format!("{label}-cut.mp4"));
+        let track = TrackSpec {
+            codec: Codec::H264 { avcc: crate::h264::build_avcc(&SPS, &PPS), color },
+            ..tracks().remove(0)
+        };
+        let mut writer = FragWriter::create(&source, std::slice::from_ref(&track), 0, None)?;
+        writer.write_fragment(&[TrackRun { track_id: 1, base_time: 0, samples: &samples }])?;
+        writer.finish()?;
+        assert_eq!(Mp4Reader::open(&source)?.tracks[0].codec, track.codec);
+
+        cut(&[CutSource { path: source, from_s: 0.0, to_s: Some(1.0) }],
+            &output, None, &mut |_| {}, &AtomicBool::new(false))?;
+        let copy = Mp4Reader::open(&output)?;
+        assert!(!copy.is_fragmented());
+        assert_eq!(copy.tracks[0].codec, track.codec);
+        let packets = copy.samples(0, 0, u64::MAX)?;
+        assert_eq!(packets.len(), data.len());
+        for (packet, original) in packets.iter().zip(&data) {
+            assert_eq!(&copy.read(packet)?, original);
+        }
+    }
+    Ok(())
 }

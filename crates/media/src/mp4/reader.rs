@@ -6,7 +6,7 @@
 //! is still being written can be followed with [`Mp4Reader::refresh`]; a
 //! fragment only becomes visible once its data has been completely written.
 
-use super::{Codec, META_MAGIC};
+use super::{Codec, VideoColor, META_MAGIC};
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -37,6 +37,7 @@ pub struct TrackInfo {
     /// Total edit-list duration, including explicit empty edits, in movie ticks.
     movie_edit_duration: Option<u64>,
     editor_scrub_layout: bool,
+    pub(crate) stable_avc_config: bool,
     /// Media duration in ticks from the header (0 for fragmented files).
     pub header_duration: u64,
 }
@@ -515,6 +516,8 @@ impl Mp4Reader {
         let stbl = child(minf, b"stbl").context("stbl")?;
         let stsd = child(stbl, b"stsd").context("stsd")?;
         let (codec, width, height) = parse_stsd(stsd)?;
+        let stable_avc_config = stsd.get(4..8) == Some(&1u32.to_be_bytes())
+            && stsd.get(12..16) == Some(b"avc1");
         let editor_scrub_layout = kind == TrackKind::Video
             && !children(trak).iter().any(|(kind, _)| matches!(kind, b"edts" | b"tapt" | b"clip"))
             && identity_matrix(tkhd, matrix_at)
@@ -540,6 +543,7 @@ impl Mp4Reader {
                 header_duration: duration,
                 movie_edit_duration,
                 editor_scrub_layout,
+                stable_avc_config,
             },
             samples,
         ))
@@ -941,7 +945,8 @@ fn parse_stsd(stsd: &[u8]) -> Result<(Codec, u32, u32)> {
             let h = r.u16()? as u32;
             let rest = e.get(78..).unwrap_or(&[]);
             let avcc = child(rest, b"avcC").context("avcC")?.to_vec();
-            Ok((Codec::H264 { avcc }, w, h))
+            let color = child(rest, b"colr").and_then(VideoColor::from_payload);
+            Ok((Codec::H264 { avcc, color }, w, h))
         }
         b"mp4a" => {
             let mut r = Rd::new(e);

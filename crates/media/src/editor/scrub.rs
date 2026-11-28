@@ -64,7 +64,7 @@ fn direct_frame(reader: &Mp4Reader, time: u64, range: Span, fps: u32) -> Result<
     if index >= samples.len() {
         return Ok(None);
     }
-    let Codec::H264 { avcc } = &track.codec else { return Ok(None); };
+    let Codec::H264 { avcc, .. } = &track.codec else { return Ok(None); };
     let Some((length, sps, pps)) = h264::parse_avcc(avcc) else { return Ok(None); };
     let ([sps], [pps]) = (sps.as_slice(), pps.as_slice()) else { return Ok(None); };
     if h264::editor_preview_dimensions(sps) != Some((track.width, track.height)) {

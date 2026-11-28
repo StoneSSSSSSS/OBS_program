@@ -694,7 +694,7 @@ impl Muxer {
             TrackSpec {
                 id: TRACK_VIDEO,
                 timescale: 90_000,
-                codec: Codec::H264 { avcc: avcc.clone() },
+                codec: Codec::h264_bt709(avcc.clone()),
                 width: first.width as u16,
                 height: first.height as u16,
                 name: "Video".into(),

@@ -13,6 +13,8 @@
 //! ClipVault's own metadata (which app is on which audio track, etc.) is kept
 //! in `free` boxes that start with [`META_MAGIC`]; other programs ignore them.
 
+mod color;
+pub use color::{ColorDescription, VideoColor};
 pub mod flat;
 pub mod frag;
 pub mod reader;
@@ -25,7 +27,7 @@ pub const META_MAGIC: &[u8; 8] = b"CVMETA1\0";
 #[derive(Debug, Clone, PartialEq)]
 pub enum Codec {
     /// H.264 with an `AVCDecoderConfigurationRecord`.
-    H264 { avcc: Vec<u8> },
+    H264 { avcc: Vec<u8>, color: Option<VideoColor> },
     /// AAC with its `AudioSpecificConfig`.
     Aac { asc: Vec<u8>, channels: u16, sample_rate: u32, avg_bitrate: u32 },
     /// Anything else we can read but not decode (kept so track indices line up).
@@ -33,6 +35,17 @@ pub enum Codec {
 }
 
 impl Codec {
+    pub fn h264_bt709(avcc: Vec<u8>) -> Self {
+        Self::H264 { avcc, color: Some(VideoColor::nclx(ColorDescription::BT709_LIMITED)) }
+    }
+
+    /// The declared source color for a re-encode that retains the YUV values.
+    /// A declaration held only in the old SPS needs a new container home.
+    pub(crate) fn color_for_reencode(&self) -> Option<VideoColor> {
+        let Self::H264 { avcc, color } = self else { return None };
+        color.clone().or_else(|| crate::h264::avcc_color(avcc).map(VideoColor::nclx))
+    }
+
     pub fn is_video(&self) -> bool {
         matches!(self, Codec::H264 { .. })
     }
@@ -166,7 +179,7 @@ pub(crate) fn write_stsd(b: &mut Buf, t: &TrackSpec) {
     let p = b.begin_full(b"stsd", 0, 0);
     b.u32(1);
     match &t.codec {
-        Codec::H264 { avcc } => {
+        Codec::H264 { avcc, color } => {
             let e = b.begin(b"avc1");
             b.zeros(6);
             b.u16(1); // data reference index
@@ -189,14 +202,11 @@ pub(crate) fn write_stsd(b: &mut Buf, t: &TrackSpec) {
             let c = b.begin(b"avcC");
             b.bytes(avcc);
             b.end(c);
-            // BT.709, limited range: what the capture pipeline produces.
-            let c = b.begin(b"colr");
-            b.bytes(b"nclx");
-            b.u16(1);
-            b.u16(1);
-            b.u16(1);
-            b.u8(0);
-            b.end(c);
+            if let Some(color) = color {
+                let c = b.begin(b"colr");
+                b.bytes(color.payload());
+                b.end(c);
+            }
             let c = b.begin(b"pasp");
             b.u32(1);
             b.u32(1);

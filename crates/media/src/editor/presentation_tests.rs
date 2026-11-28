@@ -90,7 +90,7 @@ fn exact_audio_presentation_preserves_native_stereo_fade_packets_and_picture_cut
     let raw_native = work.path().join("Raw native.mp4");
     let control = RenderControl::default();
     let composition = build(&reopened, raw_scratch.path(), &control)?;
-    render_native(&composition, &raw_native, reopened.canvas, &control)?;
+    render_native(&composition, &raw_native, reopened.canvas, super::color::can_normalize(&reopened), &control)?;
     drop(composition);
     let before = Mp4Reader::open(&raw_native)?;
     let source_track = before.audio()[0];
@@ -167,7 +167,7 @@ fn decoded_cut(path: &Path, cut: u64) -> Result<Vec<(i64, (usize, usize, usize))
     let reader = Mp4Reader::open(path)?;
     let video = reader.video().context("Missing video track")?;
     let track = &reader.tracks[video];
-    let Codec::H264 { avcc } = &track.codec else { anyhow::bail!("Expected H.264") };
+    let Codec::H264 { avcc, .. } = &track.codec else { anyhow::bail!("Expected H.264") };
     let mut decoder = VideoDecoder::new(avcc, None, false)?;
     let mut pictures = Vec::new();
     let offset = track.edit_start_ticks();

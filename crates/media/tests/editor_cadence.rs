@@ -114,7 +114,7 @@ fn restores_the_reviewers_frame_grid_with_three_timed_cues() -> Result<()> {
 
 fn numbered_frames(reader: &Mp4Reader) -> Result<Vec<Option<u32>>> {
     let index = reader.video().context("Missing numbered video")?;
-    let Codec::H264 { avcc } = &reader.tracks[index].codec else { anyhow::bail!("Expected H.264") };
+    let Codec::H264 { avcc, .. } = &reader.tracks[index].codec else { anyhow::bail!("Expected H.264") };
     let mut decoder = VideoDecoder::new(avcc, None, false)?;
     let mut frames = Vec::new();
     for sample in reader.samples(index, 0, u64::MAX)? {
@@ -217,7 +217,7 @@ fn independent_portrait_check(source: &Path, proof: &Path, reference: &Path) -> 
 fn sample_luma(reader: &Mp4Reader, frame: usize, fps: u32, x: usize, y: usize) -> Result<u8> {
     let index = reader.video().context("Missing portrait video")?;
     let track = &reader.tracks[index];
-    let Codec::H264 { avcc } = &track.codec else { anyhow::bail!("Missing H.264 header") };
+    let Codec::H264 { avcc, .. } = &track.codec else { anyhow::bail!("Missing H.264 header") };
     let time = frame as u64 * u64::from(track.timescale) / u64::from(fps);
     let wanted_hns = (time * S + u64::from(track.timescale / 2)) / u64::from(track.timescale);
     let key = reader.sync_at_or_before(index, time)?.context("No keyframe before the portrait cut")?;

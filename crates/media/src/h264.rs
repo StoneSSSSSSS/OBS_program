@@ -165,6 +165,8 @@ pub fn parse_avcc(avcc: &[u8]) -> Option<(usize, Vec<Vec<u8>>, Vec<Vec<u8>>)> {
 
 // ------------------------------------------------------------ SPS parsing
 
+use crate::mp4::ColorDescription;
+
 struct Bits<'a> {
     d: &'a [u8],
     pos: usize,
@@ -221,6 +223,63 @@ pub fn sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
     let mut bits = Bits { d: &raw, pos: 8 };
     let picture = sps_picture(&mut bits)?;
     Some((picture.width, picture.height))
+}
+
+/// Return an explicit color/range declaration when the stored SPSs agree.
+pub(crate) fn avcc_color(avcc: &[u8]) -> Option<ColorDescription> {
+    let (_, sps, _) = parse_avcc(avcc)?;
+    let (_, Some(color)) = sps_color(sps.first()?)? else { return None };
+    if color.full_range || [color.primaries, color.transfer, color.matrix].iter().any(|&value| value != 2) {
+        sps.iter().all(|sps| sps_color(sps).is_some_and(|(_, declared)| declared == Some(color)))
+            .then_some(color)
+    } else {
+        None
+    }
+}
+
+/// Limit composition color normalization to supported progressive SDR
+/// input and refuse an SPS that contradicts the MP4 declaration.
+pub(crate) fn avcc_matches_color(avcc: &[u8], color: ColorDescription) -> bool {
+    let Some((_, units, _)) = parse_avcc(avcc) else { return false };
+    !units.is_empty() && units.iter().all(|sps| {
+        matches!(sps.get(1), Some(66 | 77 | 88 | 100)) && sps_color(sps).is_some_and(|(simple, signal)| {
+            simple && signal.is_none_or(|signal| {
+                signal.full_range == color.full_range
+                    && [signal.primaries, signal.transfer, signal.matrix].into_iter()
+                        .zip([color.primaries, color.transfer, color.matrix])
+                        .all(|(signal, declared)| signal == 2 || signal == declared)
+            })
+        })
+    })
+}
+
+fn sps_color(sps: &[u8]) -> Option<(bool, Option<ColorDescription>)> {
+    let raw = unescape(sps);
+    let mut bits = Bits { d: &raw, pos: 8 };
+    let picture = sps_picture(&mut bits)?;
+    let color = if bits.bit()? != 0 {
+        if bits.bit()? != 0 && bits.bits(8)? == 255 {
+            bits.bits(32)?; // extended sample aspect ratio
+        }
+        if bits.bit()? != 0 {
+            bits.bit()?; // overscan suitability
+        }
+        if bits.bit()? != 0 {
+            bits.bits(3)?; // video format
+            let full_range = bits.bit()? != 0;
+            let (primaries, transfer, matrix) = if bits.bit()? != 0 {
+                (bits.bits(8)? as u16, bits.bits(8)? as u16, bits.bits(8)? as u16)
+            } else {
+                (2, 2, 2) // Unspecified by H.273
+            };
+            Some(ColorDescription { primaries, transfer, matrix, full_range })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some((picture.simple_layout, color))
 }
 
 struct SpsPicture {

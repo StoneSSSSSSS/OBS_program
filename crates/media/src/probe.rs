@@ -72,7 +72,7 @@ pub fn probe_reader(r: &Mp4Reader) -> MediaInfo {
         info.width = t.width;
         info.height = t.height;
         info.video_codec = match &t.codec {
-            Codec::H264 { avcc } => {
+            Codec::H264 { avcc, .. } => {
                 if let Some((_, sps, _)) = crate::h264::parse_avcc(avcc) {
                     if let Some((w, h)) = sps.first().and_then(|s| crate::h264::sps_dimensions(s)) {
                         info.width = w;

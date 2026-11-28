@@ -3,7 +3,7 @@
 //! encoder as a fallback.
 
 use super::*;
-use crate::d3d::Gpu;
+use crate::{d3d::Gpu, mp4::ColorDescription};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use windows::core::VARIANT;
@@ -116,16 +116,30 @@ fn hardware_activates(gpu: &Gpu) -> Vec<IMFActivate> {
     }
 }
 
-fn set_video_common(t: &IMFMediaType, cfg: &EncoderConfig) -> Result<()> {
+pub(crate) const BT709_LIMITED_ATTRIBUTES: [(GUID, u32); 4] = [
+    (MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32),
+    (MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32),
+    (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32),
+    (MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
+];
+
+fn set_video_common(t: &IMFMediaType, cfg: &EncoderConfig, color: Option<ColorDescription>) -> Result<()> {
     unsafe {
         t.SetUINT64(&MF_MT_FRAME_SIZE, pack(cfg.width, cfg.height))?;
         t.SetUINT64(&MF_MT_FRAME_RATE, pack(cfg.fps, 1))?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2)?; // BT.709
-        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, 5)?; // BT.709
-        t.SetUINT32(&MF_MT_YUV_MATRIX, 1)?; // BT.709
-        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2)?; // 16-235
+        if let Some(color) = color {
+            if matches!(color, ColorDescription { primaries: 1, transfer: 1, matrix: 1, .. }) {
+                for &(key, value) in &BT709_LIMITED_ATTRIBUTES[..3] {
+                    t.SetUINT32(&key, value)?;
+                }
+            }
+            // Non-709 CICP coefficients remain in the container so the encoder
+            // cannot replace them with a nearby Media Foundation enum value.
+            let range = if color.full_range { MFNominalRange_0_255 } else { MFNominalRange_16_235 };
+            t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, range.0 as u32)?;
+        }
     }
     Ok(())
 }
@@ -176,6 +190,12 @@ impl VideoEncoder {
     /// first; input is then GPU textures. Without one (or if it fails), the
     /// software encoder takes CPU NV12 frames.
     pub fn new(gpu: Option<Arc<Gpu>>, cfg: EncoderConfig) -> Result<VideoEncoder> {
+        Self::new_preserving_color(gpu, cfg, Some(ColorDescription::BT709_LIMITED))
+    }
+
+    pub(crate) fn new_preserving_color(
+        gpu: Option<Arc<Gpu>>, cfg: EncoderConfig, color: Option<ColorDescription>,
+    ) -> Result<VideoEncoder> {
         init();
         if cfg.width % 2 != 0 || cfg.height % 2 != 0 || cfg.width < 16 || cfg.height < 16 {
             bail!("video size {}x{} is not encodable", cfg.width, cfg.height);
@@ -183,7 +203,7 @@ impl VideoEncoder {
         if let (Some(g), EncoderChoice::Auto) = (&gpu, cfg.choice) {
             for a in hardware_activates(g) {
                 let name = activate_string(&a, &MFT_FRIENDLY_NAME_Attribute);
-                match Self::hardware(g.clone(), &a, &cfg) {
+                match Self::hardware(g.clone(), &a, &cfg, color) {
                     Ok(mut e) => {
                         e.info = EncoderInfo { name, hardware: true, vendor: crate::d3d::vendor_name(g.vendor_id).into() };
                         tracing::info!("video encoder: {} ({}x{} @ {} fps)", e.info.name, cfg.width, cfg.height, cfg.fps);
@@ -193,13 +213,13 @@ impl VideoEncoder {
                 }
             }
         }
-        let mut e = Self::software(&cfg)?;
+        let mut e = Self::software(&cfg, color)?;
         e.gpu = gpu; // for reading GPU frames back to the CPU
         tracing::info!("video encoder: Windows software H.264 ({}x{} @ {} fps)", cfg.width, cfg.height, cfg.fps);
         Ok(e)
     }
 
-    fn hardware(gpu: Arc<Gpu>, a: &IMFActivate, cfg: &EncoderConfig) -> Result<VideoEncoder> {
+    fn hardware(gpu: Arc<Gpu>, a: &IMFActivate, cfg: &EncoderConfig, color: Option<ColorDescription>) -> Result<VideoEncoder> {
         unsafe {
             let mft: IMFTransform = a.ActivateObject().context("activating encoder")?;
             let attrs = mft.GetAttributes()?;
@@ -216,12 +236,12 @@ impl VideoEncoder {
                 configure_codec(c, cfg);
             }
             let out = new_type(&MFMediaType_Video, &MFVideoFormat_H264)?;
-            set_video_common(&out, cfg)?;
+            set_video_common(&out, cfg, color)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, mean_kbps(&cfg.rate, cfg) * 1000)?;
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             mft.SetOutputType(0, &out, 0).context("encoder output type")?;
             let inp = new_type(&MFMediaType_Video, &MFVideoFormat_NV12)?;
-            set_video_common(&inp, cfg)?;
+            set_video_common(&inp, cfg, color)?;
             mft.SetInputType(0, &inp, 0).context("encoder input type")?;
             if let Some(c) = &codec {
                 configure_codec(c, cfg); // some encoders only accept settings after types
@@ -243,7 +263,7 @@ impl VideoEncoder {
         }
     }
 
-    fn software(cfg: &EncoderConfig) -> Result<VideoEncoder> {
+    fn software(cfg: &EncoderConfig, color: Option<ColorDescription>) -> Result<VideoEncoder> {
         unsafe {
             let mft = create_mft(&CLSID_MSH264EncoderMFT)?;
             let codec: Option<ICodecAPI> = mft.cast().ok();
@@ -252,12 +272,12 @@ impl VideoEncoder {
                 configure_codec(c, cfg);
             }
             let out = new_type(&MFMediaType_Video, &MFVideoFormat_H264)?;
-            set_video_common(&out, cfg)?;
+            set_video_common(&out, cfg, color)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, mean_kbps(&cfg.rate, cfg) * 1000)?;
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             mft.SetOutputType(0, &out, 0).context("software encoder output type")?;
             let inp = new_type(&MFMediaType_Video, &MFVideoFormat_NV12)?;
-            set_video_common(&inp, cfg)?;
+            set_video_common(&inp, cfg, color)?;
             mft.SetInputType(0, &inp, 0).context("software encoder input type")?;
             if let Some(c) = &codec {
                 configure_codec(c, cfg);
@@ -520,7 +540,7 @@ mod tests {
     fn mux(frames: &[EncodedFrame], w: u32, h: u32, path: &std::path::Path) -> usize {
         let first = crate::h264::annexb_to_avcc(&frames[0].data);
         let (sps, pps) = (first.sps.clone().expect("SPS in first keyframe"), first.pps.clone().expect("PPS"));
-        let spec = TrackSpec { id: 1, timescale: 90_000, codec: Codec::H264 { avcc: crate::h264::build_avcc(&sps, &pps) }, width: w as u16, height: h as u16, name: "Video".into(), enabled: true, default_duration: 1500 };
+        let spec = TrackSpec { id: 1, timescale: 90_000, codec: Codec::h264_bt709(crate::h264::build_avcc(&sps, &pps)), width: w as u16, height: h as u16, name: "Video".into(), enabled: true, default_duration: 1500 };
         let mut wr = FragWriter::create(path, &[spec], 0, None).unwrap();
         let conv: Vec<(Vec<u8>, bool, i64)> = frames.iter().map(|f| (crate::h264::annexb_to_avcc(&f.data).data, f.key, f.time_hns)).collect();
         let mut keys = 0;

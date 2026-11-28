@@ -9,7 +9,7 @@ use crate::mf::h264::{EncoderChoice, EncoderConfig, RateControl, VideoEncoder};
 use crate::mf::h264dec::VideoDecoder;
 use crate::mp4::flat::FlatWriter;
 use crate::mp4::reader::{Mp4Reader, Sample};
-use crate::mp4::{Codec, SampleRef, TrackSpec};
+use crate::mp4::{Codec, ColorDescription, SampleRef, TrackSpec, VideoColor};
 use anyhow::{bail, Context, Result};
 use cv_core::mixer::{limit, GainCurve};
 use std::path::{Path, PathBuf};
@@ -83,7 +83,7 @@ pub fn export(job: &ExportJob, dest: &Path, progress: &mut dyn FnMut(f32), cance
     let info = crate::probe::probe_reader(&r);
     let vi = r.video().context("no playable video in this clip")?;
     let vt = r.tracks[vi].clone();
-    let Codec::H264 { avcc } = &vt.codec else { bail!("unsupported video") };
+    let Codec::H264 { avcc, .. } = &vt.codec else { bail!("unsupported video") };
     let vedit = vt.edit_start_s();
     let full = info.duration;
     let (a, b) = job.range.map(|(a, b)| (a.max(0.0), b.min(full))).unwrap_or((0.0, full));
@@ -221,8 +221,13 @@ fn reencode(r: &Mp4Reader, vi: usize, avcc: &[u8], a: f64, b: f64, kbps: u32, ma
     let (w, h) = fit_size(src, target_h);
     let fps_i = fps.round().clamp(10.0, 240.0) as u32;
     let gpu = Gpu::primary().ok().map(Arc::new);
-    let mut enc = VideoEncoder::new(gpu.clone(), EncoderConfig { width: w, height: h, fps: fps_i, rate: RateControl::Cbr { kbps }, gop: fps_i * 2, choice: EncoderChoice::Auto, realtime: false })?;
-    let mut conv = match (&gpu, (w, h) != src) {
+    let color = t.codec.color_for_reencode();
+    let signal = color.as_ref().and_then(VideoColor::description);
+    let cfg = EncoderConfig { width: w, height: h, fps: fps_i, rate: RateControl::Cbr { kbps }, gop: fps_i * 2, choice: EncoderChoice::Auto, realtime: false };
+    let mut enc = VideoEncoder::new_preserving_color(gpu.clone(), cfg, signal)?;
+    // This GPU scaler is configured for limited-range BT.709. CPU scaling
+    // leaves other spaces and nominal ranges in their original YUV encoding.
+    let mut conv = match (&gpu, (w, h) != src && signal == Some(ColorDescription::BT709_LIMITED)) {
         (Some(g), true) => Some(Converter::new(g, src, (w, h), false)?),
         _ => None,
     };
@@ -301,7 +306,7 @@ fn reencode(r: &Mp4Reader, vi: usize, avcc: &[u8], a: f64, b: f64, kbps: u32, ma
     let spec = TrackSpec {
         id: 1,
         timescale: 90_000,
-        codec: Codec::H264 { avcc: crate::h264::build_avcc(&sps, &pps) },
+        codec: Codec::H264 { avcc: crate::h264::build_avcc(&sps, &pps), color },
         width: w as u16,
         height: h as u16,
         name: "Video".into(),

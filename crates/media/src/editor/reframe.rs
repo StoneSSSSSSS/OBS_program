@@ -8,7 +8,7 @@ use crate::{
         h264::{EncodedFrame, EncoderChoice, EncoderConfig, RateControl, VideoEncoder},
         h264dec::{DecodedFrame, VideoDecoder},
     },
-    mp4::{flat::FlatWriter, reader::{Mp4Reader, Sample}, Codec, SampleRef, TrackSpec},
+    mp4::{flat::FlatWriter, reader::{Mp4Reader, Sample}, Codec, SampleRef, TrackSpec, VideoColor},
 };
 use anyhow::{ensure, Context, Result};
 use cv_core::editor::{Canvas, TICKS_PER_SECOND};
@@ -26,7 +26,7 @@ pub(super) fn video(
     control: &RenderControl,
 ) -> Result<()> {
     let track = &reader.tracks[index];
-    let Codec::H264 { avcc } = &track.codec else { anyhow::bail!("Expected an H.264 staging video") };
+    let Codec::H264 { avcc, .. } = &track.codec else { anyhow::bail!("Expected an H.264 staging video") };
     let mut decoder = VideoDecoder::new(avcc, None, false)?;
     let canvas = Canvas { width: decoder.width, height: decoder.height, fps };
     let kbps = profile(canvas)?.Video()?.Bitrate()? / 1000;
@@ -35,12 +35,15 @@ pub(super) fn video(
         rate: RateControl::Cbr { kbps }, gop: fps * 2, choice: EncoderChoice::Auto, realtime: false,
     };
     let gpu = Gpu::primary().ok().map(Arc::new);
+    let color = track.codec.color_for_reencode();
+    let signal = color.as_ref().and_then(VideoColor::description);
     let mut encoder = GridEncoder {
         path,
         canvas,
         total: frames,
         durations: step_and_tail(fps, frames, duration)?,
-        encoder: VideoEncoder::new(gpu, config)?,
+        encoder: VideoEncoder::new_preserving_color(gpu, config, signal)?,
+        color,
         writer: None,
         pending: None,
         next: 0,
@@ -119,6 +122,7 @@ struct GridEncoder<'a> {
     total: usize,
     durations: (u32, u32),
     encoder: VideoEncoder,
+    color: Option<VideoColor>,
     writer: Option<FlatWriter>,
     pending: Option<DecodedFrame>,
     next: usize,
@@ -172,7 +176,7 @@ impl GridEncoder<'_> {
                 let pps = data.pps.as_deref().context("The frame-grid encoder omitted its H.264 PPS")?;
                 let spec = TrackSpec {
                     id: 1, timescale: self.canvas.fps * step,
-                    codec: Codec::H264 { avcc: h264::build_avcc(sps, pps) },
+                    codec: Codec::H264 { avcc: h264::build_avcc(sps, pps), color: self.color.take() },
                     width: self.canvas.width.try_into()?, height: self.canvas.height.try_into()?,
                     name: "Video".into(), enabled: true, default_duration: step,
                 };

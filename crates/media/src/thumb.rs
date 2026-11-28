@@ -10,7 +10,7 @@ use std::path::Path;
 pub fn keyframe_at(r: &Mp4Reader, at_s: f64) -> Result<DecodedFrame> {
     let vi = r.video().context("no playable video")?;
     let t = &r.tracks[vi];
-    let Codec::H264 { avcc } = &t.codec else { anyhow::bail!("unsupported video") };
+    let Codec::H264 { avcc, .. } = &t.codec else { anyhow::bail!("unsupported video") };
     let media = t.presentation_tick(at_s.max(0.0)).saturating_add(t.edit_start_ticks());
     let key = r.sync_at_or_before(vi, media as u64)?.context("no keyframe")?;
     let mut dec = VideoDecoder::new(avcc, None, true)?;
@@ -26,7 +26,7 @@ pub fn keyframe_at(r: &Mp4Reader, at_s: f64) -> Result<DecodedFrame> {
 pub fn frame_at_time(reader: &Mp4Reader, video: usize, at: f64) -> Result<(DecodedFrame, f64)> {
     ensure!(at.is_finite() && at >= 0.0, "Choose a nonnegative presentation time");
     let track = reader.tracks.get(video).context("Unknown video track")?;
-    let Codec::H264 { avcc } = &track.codec else { bail!("Frame inspection requires H.264") };
+    let Codec::H264 { avcc, .. } = &track.codec else { bail!("Frame inspection requires H.264") };
     let scale = i64::from(track.timescale);
     ensure!(scale > 0, "Video track has no timebase");
     let edit = track.edit_start_ticks();

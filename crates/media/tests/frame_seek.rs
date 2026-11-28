@@ -29,7 +29,7 @@ fn inspects_both_sides_of_a_short_sample_before_a_keyframe() -> Result<()> {
     let avcc = build_avcc(first.sps.as_deref().context("No SPS")?, first.pps.as_deref().context("No PPS")?);
     let timescale = 24_000;
     let mut writer = FlatWriter::new(&path, &[TrackSpec {
-        id: 1, timescale, codec: Codec::H264 { avcc },
+        id: 1, timescale, codec: Codec::h264_bt709(avcc),
         width: width as u16, height: height as u16, name: "Video".into(),
         enabled: true, default_duration: 1000,
     }], 0)?;

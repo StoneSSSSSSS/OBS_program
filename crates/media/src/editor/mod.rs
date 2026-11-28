@@ -2,6 +2,7 @@
 
 mod cadence;
 mod captions;
+mod color;
 mod fades;
 mod reframe;
 mod scrub;
@@ -380,11 +381,19 @@ fn profile(canvas: Canvas) -> Result<MediaEncodingProfile> {
     Ok(profile)
 }
 
-fn render_native(composition: &MediaComposition, path: &Path, canvas: Canvas, control: &RenderControl) -> Result<()> {
+fn render_native(
+    composition: &MediaComposition, path: &Path, canvas: Canvas, normalize_color: bool, control: &RenderControl,
+) -> Result<()> {
     control.check()?;
     fs::File::create_new(path)?;
     let destination = storage_file(path)?;
     let profile = profile(canvas)?;
+    if normalize_color {
+        let values = profile.Video()?.Properties()?;
+        for (key, value) in crate::mf::h264::BT709_LIMITED_ATTRIBUTES {
+            values.Insert(key, &windows::Foundation::PropertyValue::CreateUInt32(value)?)?;
+        }
+    }
     let operation = composition.RenderToFileWithProfileAsync(&destination, MediaTrimmingPreference::Precise, &profile)
         .context("Start the Windows MP4 encoder")?;
     let progress = Arc::clone(&control.progress);
@@ -434,7 +443,7 @@ pub fn render(project: &Project, destination: &Path, control: &RenderControl) ->
     let staged = work.path().join("render.mp4");
     {
         let composition = build(project, work.path(), control)?;
-        render_native(&composition, &staged, project.canvas, control)?;
+        render_native(&composition, &staged, project.canvas, color::can_normalize(project), control)?;
     }
     control.check()?;
     let remuxed = work.path().join("frame-grid.mp4");

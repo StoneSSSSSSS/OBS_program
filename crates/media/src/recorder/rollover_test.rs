@@ -22,7 +22,7 @@ fn muxer_hourly_roll_preserves_video_and_straddling_audio() -> Result<()> {
     let video = source.video().context("Fixture has no video")?;
     let audio = *source.audio().first().context("Fixture has no audio")?;
     let track = &source.tracks[video];
-    let Codec::H264 { avcc } = &track.codec else { anyhow::bail!("Fixture must be H.264"); };
+    let Codec::H264 { avcc, .. } = &track.codec else { anyhow::bail!("Fixture must be H.264"); };
     let (_, sps, pps) = crate::h264::parse_avcc(avcc).context("Invalid fixture H.264 configuration")?;
     let sps = sps.first().context("Fixture SPS is missing")?;
     let pps = pps.first().context("Fixture PPS is missing")?;
