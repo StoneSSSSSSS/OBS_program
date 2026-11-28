@@ -636,6 +636,83 @@ fn legacy_six_track_labels_and_audio_edits_match_export() -> Result<()> {
 }
 
 #[test]
+fn editor_plays_a_loud_rendered_mix_without_running_the_mixer_twice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rendered-loud-mix.mp4");
+    let mut fixture = Fixture::make_with_audio(2, &["Audio"], |_, t| {
+        if t < 0.25 {
+            0.08 * tone(310.0, t)
+        } else if t < 0.75 {
+            0.96 * tone(530.0, t)
+        } else if t < 1.25 {
+            0.98 * tone(770.0, t).signum()
+        } else {
+            0.18 * tone(250.0, t)
+        }
+    })?;
+    fixture.write_flat(&path)?;
+    let reader = Mp4Reader::open(&path)?;
+    let frames = (reader.duration_secs() * RATE).round() as usize;
+    let mut decoder = TrackPcm::new(&reader, reader.audio()[0])?;
+    let mut decoded = vec![0.0; frames * 2];
+    decoder.read(&reader, 0, &mut decoded)?;
+    let peak = decoded.iter().map(|v| v.abs()).fold(0.0, f32::max);
+    let overshoots = decoded.iter().filter(|v| v.abs() > 1.0).count();
+    assert!(overshoots > 0, "fixture must exercise AAC overshoot");
+    eprintln!("loud fixture decoded peak {peak:.6}, {overshoots} samples above unity");
+    assert!(decoded.iter().filter(|&&v| (0.9..=1.0).contains(&v.abs())).count() > 100);
+
+    let mut editor = Playback::new(true);
+    editor.command(Command::Load(1, path.clone(), 0.0, false, true))?;
+    let mut actual = Vec::with_capacity(decoded.len());
+    let media = editor.media.as_mut().unwrap();
+    for start in (0..frames).step_by(719) {
+        let count = (frames - start).min(719);
+        actual.extend(media.pcm(start as f64, 1.0, count, 1.0)?);
+    }
+    let matches_decoded = actual.iter().zip(&decoded).all(|(&sample, &source)| {
+        sample.to_bits() == source.clamp(-1.0, 1.0).to_bits()
+    });
+    assert!(matches_decoded, "Editor unity playback altered an in-range decoded sample");
+
+    let start = 43_021.25;
+    let speed = 1.5;
+    let volume = 0.4;
+    let quieter = media.pcm(start, speed, 1_100, volume)?;
+    for (i, frame) in quieter.chunks_exact(2).enumerate() {
+        let at = start + speed * i as f64;
+        let k = at.floor() as usize;
+        let fraction = at.fract() as f32;
+        for (channel, &sample) in frame.iter().enumerate() {
+            let a = decoded[2 * k + channel];
+            let b = decoded[2 * (k + 1) + channel];
+            let expected = (a + (b - a) * fraction) * volume;
+            assert!((sample - expected).abs() < 0.00002, "Editor speed/volume sample {i}/{channel}");
+        }
+    }
+
+    let mut ordinary = Playback::new(false);
+    ordinary.command(Command::Load(1, path, 0.0, false, true))?;
+    let ordinary = ordinary.media.as_mut().unwrap().pcm(0.0, 1.0, frames, 1.0)?;
+    assert!(ordinary.iter().zip(&decoded).all(|(&v, &source)| v == limit(source)));
+    assert!(ordinary.iter().zip(&actual).any(|(&a, &b)| (a - b).abs() > 0.01));
+
+    let mut second = fixture.tracks[1].clone();
+    second.id += 1;
+    fixture.tracks.push(second);
+    fixture.audio.push(fixture.audio[0].clone());
+    let path = dir.path().join("multitrack.mp4");
+    fixture.write_flat(&path)?;
+    let mut mix = PreviewMix::default();
+    mix.mix.set("track:1", LaneGain { gain: 0.5, muted: false });
+    editor.command(Command::Mix(mix))?;
+    editor.command(Command::Load(2, path, 0.0, false, true))?;
+    let multi = editor.media.as_mut().unwrap().pcm(0.0, 1.0, frames, 1.0)?;
+    assert!(multi.iter().zip(&decoded).all(|(&v, &source)| v == limit(source + 0.5 * source)));
+    Ok(())
+}
+
+#[test]
 #[ignore = "starts a silent test stream on the default Windows render endpoint"]
 fn editor_monitoring_retries_shared_audio_when_raw_initialization_fails() -> Result<()> {
     cv_media::mf::init();

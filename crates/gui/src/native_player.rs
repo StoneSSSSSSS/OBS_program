@@ -120,12 +120,12 @@ impl NativePlayer {
         Self::spawn(ctx, true)
     }
 
-    fn spawn(ctx: egui::Context, prefer_raw_audio: bool) -> Self {
+    fn spawn(ctx: egui::Context, editor_preview: bool) -> Self {
         let (tx, rx) = unbounded();
         let view = Arc::new(Mutex::new(View::default()));
         let worker_view = view.clone();
         if let Err(e) = std::thread::Builder::new().name("clipvault-playback".into())
-            .spawn(move || run(rx, worker_view, ctx, prefer_raw_audio))
+            .spawn(move || run(rx, worker_view, ctx, editor_preview))
         {
             view.lock().state.error = Some(format!("Can't start the playback thread: {e}"));
         }
@@ -309,6 +309,7 @@ struct Media {
     drained: bool,
     audio: Vec<AudioTrack>,
     curves: Vec<GainCurve>,
+    mixed_editor_proxy: bool,
     info: Arc<MediaInfo>,
     duration: f64,
     live: bool,
@@ -350,7 +351,7 @@ impl Media {
             frame_starts.last().copied()
         }.unwrap_or(first_frame);
         let mut media = Self {
-            reader, video, decoder, next_dts: 0, audio, curves: Vec::new(), info, duration, live,
+            reader, video, decoder, next_dts: 0, audio, curves: Vec::new(), mixed_editor_proxy: false, info, duration, live,
             samples: VecDeque::new(), pictures: VecDeque::new(), drained: false,
             refreshed: Instant::now(), seek_picture: true,
             frame_starts, first_frame, last_frame, shown_frame: None,
@@ -536,9 +537,11 @@ impl Media {
         mixed.resize(count * 2, 0.0);
         mixed.fill(0.0);
         input.resize(count * 2, 0.0);
-        gains.resize(count, 0.0);
+        if !self.mixed_editor_proxy {
+            gains.resize(count, 0.0);
+        }
         for (track, curve) in self.audio.iter_mut().zip(&self.curves) {
-            if track.broken || curve.is_silent() {
+            if track.broken || (!self.mixed_editor_proxy && curve.is_silent()) {
                 continue;
             }
             let pos = from.saturating_add(track.edit_frames);
@@ -562,10 +565,14 @@ impl Media {
             let keep = input.len().min(track.tail.len());
             track.tail[8 - keep..].copy_from_slice(&input[input.len() - keep..]);
             track.read_until = pos + count as i64;
-            curve.fill(from as f64 / RATE, 1.0 / RATE, gains);
-            for ((dst, src), g) in mixed.chunks_exact_mut(2).zip(input.chunks_exact(2)).zip(gains.iter()) {
-                dst[0] += src[0] * g;
-                dst[1] += src[1] * g;
+            if self.mixed_editor_proxy {
+                mixed.copy_from_slice(input);
+            } else {
+                curve.fill(from as f64 / RATE, 1.0 / RATE, gains);
+                for ((dst, src), g) in mixed.chunks_exact_mut(2).zip(input.chunks_exact(2)).zip(gains.iter()) {
+                    dst[0] += src[0] * g;
+                    dst[1] += src[1] * g;
+                }
             }
         }
         let mut out = Vec::with_capacity(frames * 2);
@@ -576,7 +583,13 @@ impl Media {
             for ch in 0..2 {
                 let a = mixed[2 * j + ch];
                 let b = mixed[2 * (j + 1) + ch];
-                out.push(limit(a + (b - a) * f) * volume);
+                if self.mixed_editor_proxy {
+                    let sample = if f == 0.0 { a } else { a + (b - a) * f };
+                    // AAC decoding can overshoot full scale even with a safe encoded mix.
+                    out.push((sample * volume).clamp(-1.0, 1.0));
+                } else {
+                    out.push(limit(a + (b - a) * f) * volume);
+                }
             }
         }
         Ok(out)
@@ -588,7 +601,7 @@ struct Playback {
     state: NativeState,
     media: Option<Media>,
     output: Option<AudioOutput>,
-    prefer_raw_audio: bool,
+    editor_preview: bool,
     next_audio: f64,
     last_tick: Instant,
     output_retry: Instant,
@@ -599,11 +612,11 @@ struct Playback {
 }
 
 impl Playback {
-    fn new(prefer_raw_audio: bool) -> Self {
+    fn new(editor_preview: bool) -> Self {
         Self {
             generation: 0,
             state: NativeState { paused: true, ..Default::default() },
-            media: None, output: None, prefer_raw_audio, next_audio: 0.0, last_tick: Instant::now(),
+            media: None, output: None, editor_preview, next_audio: 0.0, last_tick: Instant::now(),
             output_retry: Instant::now(), speed: 1.0, volume: 1.0,
             mix: PreviewMix::default(), serial: 0,
         }
@@ -625,6 +638,8 @@ impl Playback {
                 self.state = NativeState { paused, ..Default::default() };
                 self.reset_audio();
                 let mut media = Media::open(path, live, &self.mix)?;
+                // The Editor proxy already contains the same finished mix as an export.
+                media.mixed_editor_proxy = self.editor_preview && media.audio.len() == 1;
                 let start = if start == f64::MAX { media.frame_seconds(media.last_frame) } else { start };
                 self.state.position = media.seek(start, true)?;
                 self.state.duration = media.duration;
@@ -721,7 +736,7 @@ impl Playback {
         let playing = !self.state.paused && !media.seek_picture;
         if playing && !media.audio.is_empty() && self.output.is_none() && now >= self.output_retry {
             self.output_retry = now + Duration::from_secs(2);
-            match AudioOutput::open(self.prefer_raw_audio) {
+            match AudioOutput::open(self.editor_preview) {
                 Ok(output) => {
                     self.next_audio = self.state.position * RATE;
                     self.output = Some(output);
@@ -741,7 +756,7 @@ impl Playback {
                         let padding = out.padding()?;
                         let audible = (self.next_audio - padding as f64 * self.speed) / RATE;
                         // Editor proxies can take longer to decode between audio refills.
-                        let queue_ms = if self.prefer_raw_audio { AUDIO_BUFFER_MS } else { PLAYER_QUEUE_MS };
+                        let queue_ms = if self.editor_preview { AUDIO_BUFFER_MS } else { PLAYER_QUEUE_MS };
                         let desired = out.capacity.min(OUT_RATE * queue_ms / 1_000);
                         let remaining = ((media.duration * RATE - self.next_audio) / self.speed)
                             .max(0.0).ceil() as u32;
@@ -821,9 +836,9 @@ fn rgba_from_nv12(frame: &DecodedFrame) -> Vec<u8> {
     rgba
 }
 
-fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context, prefer_raw_audio: bool) {
+fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context, editor_preview: bool) {
     cv_media::mf::init();
-    let mut playback = Playback::new(prefer_raw_audio);
+    let mut playback = Playback::new(editor_preview);
     let mut last_paint = Instant::now();
     loop {
         let active = playback.media.as_ref().is_some_and(|media| {
