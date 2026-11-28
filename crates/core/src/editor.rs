@@ -9,7 +9,7 @@ mod cues;
 #[cfg(windows)]
 mod portable;
 mod storage;
-pub use captions::{Caption, CaptionPosition, CaptionRun, OverlayStyle, TitleBacking, TitlePosition, TitleSize};
+pub use captions::{Caption, CaptionPosition, CaptionRun, CaptionSize, OverlayStyle, TitleBacking, TitlePosition, TitleSize};
 #[cfg(test)]
 mod tests;
 
@@ -211,6 +211,8 @@ pub struct Project {
     pub captions: Vec<Caption>,
     #[serde(default)]
     pub caption_position: CaptionPosition,
+    #[serde(default, skip_serializing_if = "CaptionSize::is_standard")]
+    pub caption_size: CaptionSize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cues: Vec<u64>,
 }
@@ -220,7 +222,8 @@ impl Default for Project {
         Self {
             format: "clipvault-editor".into(), version: 1, next_id: 1, name: "Untitled".into(),
             canvas: Canvas { width: 1280, height: 720, fps: 30 },
-            assets: Vec::new(), shots: Vec::new(), sounds: Vec::new(), captions: Vec::new(), caption_position: CaptionPosition::default(), cues: Vec::new(),
+            assets: Vec::new(), shots: Vec::new(), sounds: Vec::new(), captions: Vec::new(), caption_position: CaptionPosition::default(),
+            caption_size: CaptionSize::default(), cues: Vec::new(),
         }
     }
 }

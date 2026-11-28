@@ -2,7 +2,7 @@
 use super::{stills, title, RenderControl};
 use crate::d3d::Gpu;
 use anyhow::{Context, Result};
-use cv_core::editor::{frame_tick, Canvas, CaptionPosition, OverlayStyle, Project, Span, TitleBacking, TitlePosition, TitleSize, TICKS_PER_SECOND};
+use cv_core::editor::{frame_tick, Canvas, CaptionPosition, CaptionSize, OverlayStyle, Project, Span, TitleBacking, TitlePosition, TitleSize, TICKS_PER_SECOND};
 use std::collections::BTreeMap;
 use std::path::Path;
 use windows::core::Interface;
@@ -17,13 +17,19 @@ use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISu
 
 fn panel(project: &Project, text: &str, style: Option<OverlayStyle>) -> Result<(image::RgbaImage, u32, u32)> {
     let canvas = project.canvas;
+    let (height_percent, divisor) = match style.map(|style| style.size) {
+        Some(TitleSize::Small) => (42, 20),
+        Some(TitleSize::Medium) => (42, 13),
+        Some(TitleSize::Large) => (42, 9),
+        None => match project.caption_size {
+            CaptionSize::Standard => (18, 22),
+            CaptionSize::Large => (24, 16),
+        },
+    };
     let size = Canvas {
         width: (canvas.width * 88 / 100).max(1),
-        height: (canvas.height * if style.is_some() { 42 } else { 18 } / 100).max(1),
+        height: (canvas.height * height_percent / 100).max(1),
         fps: canvas.fps,
-    };
-    let divisor = match style.map(|s| s.size) {
-        None => 22, Some(TitleSize::Small) => 20, Some(TitleSize::Medium) => 13, Some(TitleSize::Large) => 9,
     };
     let frame = title::draw_sized(size, text, (canvas.height / divisor).max(12) as i32)?;
     let (mut left, mut top, mut right, mut bottom) = (size.width, size.height, 0, 0);

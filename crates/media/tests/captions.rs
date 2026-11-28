@@ -4,6 +4,88 @@ use cv_media::{mf::h264dec::nv12_to_rgb, mp4::reader::Mp4Reader, thumb::frame_at
 use cv_media::editor::{probe, render, thumbnail, RenderControl};
 use std::path::PathBuf;
 
+
+#[test]
+#[ignore = "requires a local Windows media profile and native encoders"]
+fn subtitle_size_agrees_in_scrub_playback_and_export_without_resizing_titles() -> Result<()> {
+    use cv_core::editor::{CaptionSize, OverlayStyle, TitleSize};
+
+    let profile = PathBuf::from(std::env::var_os("CLIPVAULT_DATA_DIR").context("choose a test profile")?);
+    std::fs::create_dir_all(&profile)?;
+    let out = tempfile::tempdir_in(profile)?;
+    let mut project = Project::default();
+    project.canvas = Canvas { width: 640, height: 360, fps: 25 };
+    project.caption_position = CaptionPosition::Top;
+    project.color([24, 150, 55], 3 * S)?;
+    let cue = Span { start: S, end: 2 * S };
+    project.caption("Café sur écran.\nWelcome to the café.".into(), cue)?;
+    project.timed_text("Title".into(), cue, Some(OverlayStyle { size: TitleSize::Large, ..Default::default() }))?;
+
+    let decode = |path: &std::path::Path, at| -> Result<image::RgbImage> {
+        let reader = Mp4Reader::open(path)?;
+        let video = reader.video().context("Missing subtitle-size test video")?;
+        let (frame, _) = frame_at_time(&reader, video, at as f64 / S as f64 + 0.000001)?;
+        Ok(nv12_to_rgb(&frame, 640))
+    };
+    let white = |pixel: &image::Rgb<u8>| pixel.0.iter().all(|&channel| channel > 180);
+    let bands = |img: &image::RgbImage, top, bottom| -> (usize, usize, u32) {
+        let mut rows = 0;
+        let mut ink = 0;
+        let (mut left, mut right) = (540, 100);
+        for y in top..bottom {
+            let mut row_has_ink = false;
+            for x in 100..540 {
+                if white(img.get_pixel(x, y)) {
+                    left = left.min(x);
+                    right = right.max(x + 1);
+                    ink += 1;
+                    row_has_ink = true;
+                }
+            }
+            rows += usize::from(row_has_ink);
+        }
+        (rows, ink, right.saturating_sub(left))
+    };
+    let mut expected_standard = None;
+    for size in [CaptionSize::Standard, CaptionSize::Large] {
+        project.caption_size = size;
+        let main = out.path().join(format!("{size:?}.mp4"));
+        render(&project, &main, &RenderControl::default())?;
+        let playback = out.path().join(format!("{size:?}-preview.mp4"));
+        let offset = S / 2;
+        let segment = project.slice(Span { start: offset, end: 5 * S / 2 })?;
+        render(&segment, &playback, &RenderControl::default())?;
+
+        let at = 3 * S / 2;
+        let paused = image::DynamicImage::ImageRgba8(thumbnail(&project, at, 640, 360)?).to_rgb8();
+        let paused_bands = (bands(&paused, 0, 100), bands(&paused, 100, 250));
+        assert!(paused_bands.0.0 > 20 && paused_bands.0.1 > 400, "Two subtitle lines have visible glyphs");
+        assert!(paused_bands.1.1 > 200, "The title remains visible");
+        if let Some((standard_subtitle, standard_title)) = expected_standard {
+            let (standard_rows, standard_ink, _) = standard_subtitle;
+            assert!(paused_bands.0.0 > standard_rows + 5 && paused_bands.0.1 > standard_ink * 5 / 4);
+            assert_eq!(paused_bands.1, standard_title, "Subtitle sizing must preserve title geometry");
+        } else {
+            expected_standard = Some(paused_bands);
+        }
+
+        for (name, picture) in [("playback proxy", decode(&playback, at - offset)?), ("export", decode(&main, at)?)] {
+            let subtitle = bands(&picture, 0, 100);
+            let title = bands(&picture, 100, 250);
+            eprintln!("{size:?} {name}: paused subtitle/title {paused_bands:?}, rendered {subtitle:?}/{title:?}");
+            // Native video encoding changes anti-aliased edge intensity. Compare
+            // glyph dimensions across routes and check enlargement on the stills.
+            assert!(subtitle.0.abs_diff(paused_bands.0.0) < 5 && subtitle.2.abs_diff(paused_bands.0.2) < 8,
+                "{name} subtitle dimensions differ for {size:?}");
+            assert!(title.0.abs_diff(paused_bands.1.0) < 5 && title.2.abs_diff(paused_bands.1.2) < 8,
+                "{name} title dimensions differ for {size:?}");
+            assert!(picture.get_pixel(575, 315)[1] > 125, "{name} obscured the lower-right picture");
+        }
+    }
+    Ok(())
+}
+
+
 #[test]
 #[ignore = "requires a local Windows media profile and native encoders"]
 fn styled_titles_overlay_the_same_shot_and_coexist_with_subtitles() -> Result<()> {

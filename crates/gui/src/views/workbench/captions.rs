@@ -1,6 +1,6 @@
 use super::{precise_clock, seconds, ticks, Workbench};
 use crate::qa_driver;
-use cv_core::editor::{Caption, CaptionPosition, CaptionRun, Id, OverlayStyle, Project, Span, TitleBacking, TitlePosition, TitleSize};
+use cv_core::editor::{Caption, CaptionPosition, CaptionRun, CaptionSize, Id, OverlayStyle, Project, Span, TitleBacking, TitlePosition, TitleSize};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -93,7 +93,15 @@ fn exact_seconds(ui: &mut egui::Ui, value: &mut f64) {
         .on_hover_text("Click to type. Ctrl+A selects the whole time.");
 }
 
-enum Action { Apply, Remove, Import(PathBuf), Export(PathBuf), Go(u64), Position(CaptionPosition) }
+enum Action {
+    Apply,
+    Remove,
+    Import(PathBuf),
+    Export(PathBuf),
+    Go(u64),
+    Position(CaptionPosition),
+    Size(CaptionSize),
+}
 
 impl Workbench {
     pub(super) fn caption_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -135,10 +143,19 @@ impl Workbench {
                 });
                 if state.overlay.is_none() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Caption position");
+                        ui.label("Position");
                         for (position, label) in [(CaptionPosition::Bottom, "Bottom"), (CaptionPosition::Top, "Top")] {
                             if ui.selectable_label(project.caption_position == position, label).clicked()
                                 && position != project.caption_position { action = Some(Action::Position(position)); }
+                        }
+                        ui.separator();
+                        ui.label("Size").on_hover_text("Applies to all subtitles in the preview and MP4.");
+                        for (size, label) in [(CaptionSize::Standard, "Standard"), (CaptionSize::Large, "Large")] {
+                            if ui.selectable_label(project.caption_size == size, label).clicked()
+                                && size != project.caption_size
+                            {
+                                action = Some(Action::Size(size));
+                            }
                         }
                     });
                 }
@@ -213,6 +230,7 @@ impl Workbench {
             },
             Some(Action::Go(tick)) => self.seek(tick, ctx),
             Some(Action::Position(position)) => { self.change(ctx, |p| { p.caption_position = position; Ok(()) }); }
+            Some(Action::Size(size)) => { self.change(ctx, |p| { p.caption_size = size; Ok(()) }); }
             None => {}
         }
         self.captions = state;

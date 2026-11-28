@@ -9,6 +9,19 @@ use std::path::Path;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptionPosition { #[default] Bottom, Top }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptionSize {
+    #[default]
+    Standard,
+    Large,
+}
+
+impl CaptionSize {
+    pub(super) fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TitlePosition { Top, #[default] Center, Bottom }
 
@@ -220,6 +233,46 @@ mod tests {
         let loaded = Project::load(&saved)?;
         assert_eq!(loaded.captions[0].overlay, Some(OverlayStyle { backing: TitleBacking::Black, ..style }));
         assert_eq!(loaded.captions[1], p.captions[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn subtitle_size_defaults_for_legacy_projects_and_leaves_srt_bytes_unchanged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("source.srt");
+        let cue_text = "Café sur écran.\nWelcome to the café.";
+        let subrip = format!("1\n00:00:01,000 --> 00:00:02,600\n{cue_text}\n");
+        let mut with_bom = vec![0xef, 0xbb, 0xbf];
+        with_bom.extend_from_slice(subrip.as_bytes());
+        std::fs::write(&input, with_bom)?;
+
+        let mut project = Project::default();
+        assert_eq!(project.import_srt(&input)?, 1);
+        let legacy_path = dir.path().join("legacy.cvproj");
+        project.save(&legacy_path)?;
+        let legacy_file: serde_json::Value = serde_json::from_slice(&std::fs::read(&legacy_path)?)?;
+        assert!(legacy_file.get("caption_size").is_none());
+
+        let mut restored = Project::load(&legacy_path)?;
+        assert_eq!(restored.caption_size, CaptionSize::Standard);
+        assert_eq!(restored.captions, project.captions);
+        let standard_srt = dir.path().join("standard.srt");
+        restored.export_srt(&standard_srt)?;
+
+        restored.caption_size = CaptionSize::Large;
+        let large_path = dir.path().join("large.cvproj");
+        restored.save(&large_path)?;
+        let large = Project::load(&large_path)?;
+        assert_eq!(large.caption_size, CaptionSize::Large);
+        assert_eq!(large.captions, project.captions);
+        assert_eq!(large.slice(Span { start: S, end: 2 * S })?.caption_size, CaptionSize::Large);
+
+        let large_srt = dir.path().join("large.srt");
+        large.export_srt(&large_srt)?;
+        let bytes = std::fs::read(large_srt)?;
+        assert_eq!(bytes, std::fs::read(standard_srt)?);
+        assert!(!bytes.starts_with(&[0xef, 0xbb, 0xbf]));
+        assert_eq!(parse_srt(std::str::from_utf8(&bytes)?)?, parse_srt(&subrip)?);
         Ok(())
     }
 
