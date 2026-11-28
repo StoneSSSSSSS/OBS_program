@@ -19,6 +19,8 @@
 
 - [x] Verify ten-minute Full history through the service. Six hundred seconds of ordinary footage remained after rotation, with kept recordings and saved clips intact after reopening.
 - [x] Verify a native elapsed-hour rollover using timestamped synthetic video and AAC. Across-file cuts matched continuous-source packet bytes and timing, including audio crossing the file boundary.
+- [x] Cut legacy H.264 with reordered pictures at keyframes, between frames and across two files with different video clocks. Independent decoding matched the pictures at all checked timestamps. The six original audio tracks aligned to the sample in the measured windows. A four-second cut from the Windows recording endurance run kept all 80 pictures and joined both audio tracks with zero samples of gap at the file seam.
+- [x] Compare full-quality and size-limited Share exports against independently decoded originals across ten source ranges in each mode. Check the start, last picture, complete source and a cut across a keyframe. The full-quality files retain the original compressed video packets.
 - [x] Reproduce and repair overlapping archive cuts and incomplete-copy indexing. The old service doubled a 10-second overlap selection and interpreted a 96-byte partial as nearly 88 days. Both cases now have independent fixture verification.
 
 - [x] In the Windows app, switch between short and wrapping category names at 900 logical pixels and verify identical heading, sort, thumbnail-size, and search rectangles. Click the frame buttons, move both trim handles, enlarge and restore the preview, and persist a custom player shortcut.
@@ -38,6 +40,7 @@
 - [x] Build an editable, multi-source timeline with native audio/video previews and exports, portable project files and offline searchable help. See [Editor features](docs/editor-features.md).
 - [x] Verify full-HD landscape and portrait delivery, audio fades, subtitle visibility at cue boundaries, rotation and mirroring with actual native renders.
 - [x] Exercise the Workbench, preview and Wiki from 360 to 1300 logical points. Across 32 scenarios, the Windows sweep passed 1,662 rendered frames at each of 100%, 125% and 150% scale, plus pointer checks. It covers compact and portrait editing, Focus Preview, frame controls, the timeline, the Inspector, the Media Bin and stacked notices.
+- [x] Save an edit to a 347-character Windows project path, preserve the original file during a sharing denial, and retry and reopen after releasing the lock. In the subtitle editor, save and reopen the Large setting and compare Standard and Large captions in the actual preview and exported MP4.
 - [ ] Finish independent editing challenges and document the outcome of each retest. [Review briefs and rubric](docs/editor-challenges.md)
 
 ## Next verification
