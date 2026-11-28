@@ -188,6 +188,7 @@ pub struct Workbench {
     dock_open: bool,
     preview_expanded: bool,
     preview_focus: bool,
+    preview_text_focused: bool,
     compact_preview_height: Option<f32>,
     wide_preview_height: Option<f32>,
     seek_input: Option<(String, bool)>,
@@ -228,6 +229,7 @@ impl Default for Workbench {
             dock_open: false,
             preview_expanded: false,
             preview_focus: false,
+            preview_text_focused: false,
             compact_preview_height: None,
             wide_preview_height: None,
             seek_input: None,
@@ -261,6 +263,7 @@ impl Workbench {
     }
 
     pub fn leave(&mut self) {
+        self.preview_text_focused = false;
         self.pause();
         self.timeline.suspend_waveforms();
         self.title_monitor.clear();
@@ -338,6 +341,7 @@ impl Workbench {
             return;
         }
 
+        self.exit_preview_focus_on_escape(ui.ctx());
         let seek_bounds = ui.max_rect().intersect(ui.ctx().content_rect());
         let short = ui.ctx().viewport_rect().height() < 500.0;
         if self.waveform_open() {
@@ -362,7 +366,27 @@ impl Workbench {
         self.replace_prompt(ui.ctx(), frame);
         self.generator_prompt(ui.ctx());
         self.caption_window(ui.ctx(), frame);
+        // egui can surrender text focus before drawing the frame that receives Escape.
+        self.preview_text_focused = self.preview_focus && ui.ctx().text_edit_focused();
         if self.generator.is_none() && !self.captions.open { self.title_monitor.clear(); }
+    }
+
+    fn exit_preview_focus_on_escape(&mut self, ctx: &egui::Context) {
+        if !self.preview_focus || self.waveform_open() { return; }
+        let dialog_open = self.seek_input.is_some() || self.error_details.is_some()
+            || self.replace.is_some() || self.generator.is_some() || self.captions.open;
+        if dialog_open || self.preview_text_focused || ctx.text_edit_focused()
+            || egui::Popup::is_any_open(ctx) || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        {
+            return;
+        }
+        let pressed = ctx.input(|input| input.events.iter().any(|event| {
+            matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. }
+                if !modifiers.any())
+        }));
+        if pressed && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            self.preview_focus = false;
+        }
     }
 
     fn focused_preview(&mut self, ui: &mut Ui, accent: Color32, caption_timeline: bool) {
@@ -1993,6 +2017,53 @@ mod workbench_tests {
                 if text.galley.text() == label && compact.intersect(shape.clip_rect).contains_rect(text.visual_bounding_rect()))),
                 "{label} must remain visible with a long title on a small display");
         }
+    }
+
+    #[test]
+    fn escape_from_focus_respects_the_dialog_popup_and_text_input() {
+        let ctx = egui::Context::default();
+        let mut editor = Workbench { preview_expanded: true, preview_focus: true, ..Default::default() };
+        let escape = |pressed| egui::Event::Key {
+            key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        let tap = || vec![escape(true), escape(false)];
+        let paint = |editor: &mut Workbench, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                editor.exit_preview_focus_on_escape(ui.ctx());
+                editor.seek_dialog(ui.ctx(), ui.max_rect());
+                editor.preview_text_focused = ui.ctx().text_edit_focused();
+            });
+            output.textures_delta.clear();
+        };
+
+        editor.seek_input = Some((String::new(), true));
+        paint(&mut editor, vec![]);
+        paint(&mut editor, tap());
+        assert!(editor.seek_input.is_none(), "the dialog should handle Escape");
+        assert!(editor.preview_focus, "closing the dialog should retain Focus");
+
+        let menu = egui::Id::unique("preview-rate-menu-test");
+        egui::Popup::open_id(&ctx, menu);
+        paint(&mut editor, tap());
+        assert!(editor.preview_focus, "the open menu takes priority");
+        egui::Popup::close_id(&ctx, menu);
+
+        let mut text = String::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.text_edit_singleline(&mut text).request_focus();
+            editor.preview_text_focused = ui.ctx().text_edit_focused();
+        });
+        output.textures_delta.clear();
+        assert!(editor.preview_text_focused);
+        paint(&mut editor, vec![escape(true)]);
+        assert!(editor.preview_focus, "releasing text focus should retain Focus");
+
+        paint(&mut editor, vec![escape(true)]);
+        assert!(editor.preview_focus, "a repeated Escape should retain Focus");
+        paint(&mut editor, vec![escape(false)]);
+        paint(&mut editor, tap());
+        assert!(!editor.preview_focus);
+        assert!(editor.preview_expanded, "Escape returns to Expanded");
     }
 
     #[test]
