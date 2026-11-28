@@ -93,6 +93,21 @@ enum Drag {
     TrimOut,
 }
 
+#[derive(Clone, Copy)]
+enum ShotEdge {
+    Beginning,
+    End,
+}
+
+impl ShotEdge {
+    fn index(self, len: usize) -> usize {
+        match self {
+            Self::Beginning => 0,
+            Self::End => len - 1,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Gesture {
     item: Item,
@@ -113,6 +128,7 @@ impl Workbench {
                 if short {
                     ui.horizontal_wrapped(|ui| {
                         ui.menu_button("Edit", |ui| self.edit_actions(ui));
+                        self.shot_placement_menu(ui);
                         ui.menu_button("View", |ui| self.navigation_actions(ui, domain, true));
                         self.item_picker(ui);
                     });
@@ -120,6 +136,7 @@ impl Workbench {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong("Timeline");
                         self.edit_actions(ui);
+                        self.shot_placement_menu(ui);
                     });
                     ui.horizontal_wrapped(|ui| {
                         let hint = format!("Playhead {}\nType seconds or minutes:seconds", super::precise_clock(self.playhead));
@@ -127,6 +144,7 @@ impl Workbench {
                             self.seek_input = Some((String::new(), true));
                         }
                         self.item_picker(ui);
+                        self.preview_shot_action(ui, false);
                         self.navigation_actions(ui, domain, false);
                     });
                 }
@@ -144,15 +162,52 @@ impl Workbench {
         if ui.add_enabled(selected, egui::Button::new("Remove")).on_hover_text("Delete").clicked() { self.remove_selection(ui.ctx()); }
         if ui.button("+ Title").clicked() { self.start_generator(Generated::Title); }
         if ui.button("+ Color").clicked() { self.start_generator(Generated::Color); }
-        let shots = &self.history.project.shots;
-        let earlier = matches!(self.selected, Some(Selection::Shot(id)) if shots.first().is_some_and(|shot| shot.id != id));
-        let later = matches!(self.selected, Some(Selection::Shot(id)) if shots.last().is_some_and(|shot| shot.id != id));
+        let index = self.selected_shot_index();
+        let earlier = index.is_some_and(|index| index > 0);
+        let later = index.is_some_and(|index| index + 1 < self.history.project.shots.len());
         if ui.add_enabled(earlier, egui::Button::new("Move Earlier")).clicked() { self.move_selected(-1, ui.ctx()); }
         if ui.add_enabled(later, egui::Button::new("Move Later")).clicked() { self.move_selected(1, ui.ctx()); }
     }
 
+    fn shot_placement_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("Place Shot", |ui| {
+            let index = self.selected_shot_index();
+            let len = self.history.project.shots.len();
+            for (label, edge, copy) in [
+                ("Move to Beginning", ShotEdge::Beginning, false),
+                ("Move to End", ShotEdge::End, false),
+                ("Duplicate at Beginning", ShotEdge::Beginning, true),
+                ("Duplicate at End", ShotEdge::End, true),
+            ] {
+                let enabled = index.is_some_and(|index| copy || index != edge.index(len));
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    self.place_selected_shot(edge, copy, ui.ctx());
+                    ui.close();
+                }
+            }
+        }).response.on_hover_text("Move or duplicate the selected shot at either end");
+    }
+
+    fn preview_shot_action(&mut self, ui: &mut Ui, menu: bool) {
+        let index = self.selected_shot_index();
+        let project = &self.history.project;
+        let response = ui.add_enabled(index.is_some(), egui::Button::new("Preview Shot"))
+            .on_disabled_hover_text("Select a shot on the Video lane");
+        if let Some(index) = index {
+            let shot = &project.shots[index];
+            let hint = format!("{}\nGo to the first picture of this shot", shot_name(project, &shot.source));
+            if response.on_hover_text(hint).clicked() {
+                if let Some(at) = project.shot_start(shot.id) {
+                    self.preview_shot_at(at, shot.range.len(), ui.ctx());
+                }
+                if menu { ui.close(); }
+            }
+        }
+    }
+
     fn navigation_actions(&mut self, ui: &mut Ui, domain: u64, menu: bool) {
         if menu {
+            self.preview_shot_action(ui, true);
             let has_frames = self.history.project.duration() > 0;
             for (label, delta) in [("Previous Frame", -1), ("Next Frame", 1)] {
                 if ui.add_enabled(has_frames, egui::Button::new(label)).clicked() {
@@ -180,10 +235,16 @@ impl Workbench {
     fn item_picker(&mut self, ui: &mut Ui) {
         let project = &self.history.project;
         let width = ui.available_width().clamp(70.0, 138.0);
-        let label = if self.selected.is_some() { "Selected Item" } else { "Select Item" };
+        let label = match self.selected {
+            Some(Selection::Shot(_)) => self.selected_shot_index()
+                .map(|index| shot_name(project, &project.shots[index].source)),
+            Some(Selection::Sound(id)) => project.sounds.iter().find(|sound| sound.id == id)
+                .and_then(|sound| project.asset(sound.asset)).map(|asset| filename(&asset.path)),
+            None => None,
+        };
         let mut jump = None;
         let popup = egui::ComboBox::from_id_salt("editor-select-item")
-            .width(width).selected_text(label)
+            .width(width).truncate().selected_text(label.as_deref().unwrap_or("Select Item"))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
                 let mut search = String::new();
@@ -239,16 +300,13 @@ impl Workbench {
                     }
                 }
             });
+        let hint = "Select an item and go to its start";
+        popup.response.on_hover_text(label.map_or_else(|| hint.to_owned(), |name| format!("{name}\n{hint}")));
         if popup.inner.is_none() {
             self.timeline.item_filter = None;
         }
         if let Some(at) = jump {
-            if let Some(window) = self.timeline.window.as_mut() {
-                if at < window.start || at >= window.start.saturating_add(window.span) {
-                    window.start = at.saturating_sub(window.span / 3).min(project.duration().saturating_sub(window.span));
-                }
-            }
-            self.seek(at, ui.ctx());
+            self.jump_to_time(at, ui.ctx());
         }
     }
 
@@ -320,8 +378,13 @@ impl Workbench {
                             let clip = ui.interact(rect, id, Sense::click_and_drag());
                             let selected = self.selected == Some(item.selection);
                             clip.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &item.label));
-                            if clip.clicked() { select = Some(Some(item.selection)); }
-                            if clip.double_clicked() { self.seek(item.at, ui.ctx()); }
+                            if clip.clicked() || clip.double_clicked() { select = Some(Some(item.selection)); }
+                            if clip.double_clicked() {
+                                match item.selection {
+                                    Selection::Shot(_) => self.preview_shot_at(item.at, item.range.len(), ui.ctx()),
+                                    Selection::Sound(_) => self.seek(item.at, ui.ctx()),
+                                }
+                            }
 
                             if let Some(pos) = clip.hover_pos() {
                                 let edge = edge_at(pos.x, left, right, rect.width());
@@ -353,7 +416,11 @@ impl Workbench {
                                 .and_then(|asset| self.timeline.waves.visible(&asset.path, asset.info.duration));
                             paint_item(ui, rect, &item, selected, clip.has_focus(), accent,
                                 waveform.map(|wave| (wave, axis, window)));
-                            clip.on_hover_text(format!("{}\n{} · {}", item.label, clock(item.at), clock(item.range.len())));
+                            let instruction = match item.selection {
+                                Selection::Shot(_) => "\nClick to select · Double-click to preview",
+                                Selection::Sound(_) => "",
+                            };
+                            clip.on_hover_text(format!("{}\n{} · {}{instruction}", item.label, clock(item.at), clock(item.range.len())));
                         }
                         let x = window.x(axis, self.playhead);
                         if content.x_range().contains(x) {
@@ -487,12 +554,50 @@ impl Workbench {
         self.change(ctx, |project| project.remove(selection.id()));
     }
 
+    fn selected_shot_index(&self) -> Option<usize> {
+        let Some(Selection::Shot(id)) = self.selected else { return None; };
+        self.history.project.shots.iter().position(|shot| shot.id == id)
+    }
+
     fn move_selected(&mut self, delta: isize, ctx: &egui::Context) {
-        let Some(Selection::Shot(id)) = self.selected else { return; };
+        let Some(index) = self.selected_shot_index() else { return; };
         let shots = &self.history.project.shots;
-        let Some(index) = shots.iter().position(|shot| shot.id == id) else { return; };
+        let id = shots[index].id;
         let target = index.saturating_add_signed(delta).min(shots.len() - 1);
         if target != index { self.change(ctx, |project| project.move_shot(id, target)); }
+    }
+
+    fn place_selected_shot(&mut self, edge: ShotEdge, copy: bool, ctx: &egui::Context) {
+        let Some(index) = self.selected_shot_index() else { return; };
+        let shots = &self.history.project.shots;
+        let id = shots[index].id;
+        if !copy && index == edge.index(shots.len()) { return; }
+        if let Some(id) = self.change(ctx, |project| {
+            let placed = if copy { project.duplicate(id)? } else { id };
+            project.move_shot(placed, edge.index(project.shots.len()))?;
+            Ok(placed)
+        }) {
+            self.selected = Some(Selection::Shot(id));
+        }
+    }
+
+    fn preview_shot_at(&mut self, at: u64, length: u64, ctx: &egui::Context) {
+        let fps = self.history.project.canvas.fps;
+        let nearest = frame_number(at, fps);
+        let first_frame = nearest + u64::from(frame_tick(nearest, fps) < at);
+        let first_picture = frame_tick(first_frame, fps);
+        // The edit boundary can precede this shot's first pictured frame.
+        let target = if first_picture < at.saturating_add(length) { first_picture } else { at };
+        self.jump_to_time(target, ctx);
+    }
+
+    fn jump_to_time(&mut self, target: u64, ctx: &egui::Context) {
+        if let Some(window) = self.timeline.window.as_mut() {
+            if target < window.start || target >= window.start.saturating_add(window.span) {
+                window.start = target.saturating_sub(window.span / 3).min(self.history.project.duration().saturating_sub(window.span));
+            }
+        }
+        self.seek(target, ctx);
     }
 }
 
@@ -671,5 +776,181 @@ mod picker_tests {
         }]);
         assert!(editor.selected == Some(Selection::Shot(editor.history.project.shots[42].id)));
         assert_eq!(editor.playhead, 42 * TICKS_PER_SECOND);
+    }
+}
+
+#[cfg(test)]
+mod shot_placement_tests {
+    use super::*;
+
+    fn sequence() -> (Workbench, [Id; 3]) {
+        let mut editor = Workbench::default();
+        let project = &mut editor.history.project;
+        project.canvas.fps = 25;
+        let wide = project.title("Wide".into(), 15 * TICKS_PER_SECOND / 10).unwrap();
+        let replay = project.title("Replay".into(), 7 * TICKS_PER_SECOND).unwrap();
+        let closing = project.title("Final whistle".into(), 2 * TICKS_PER_SECOND).unwrap();
+        (editor, [wide, replay, closing])
+    }
+
+    fn shot_ids(editor: &Workbench) -> Vec<Id> {
+        editor.history.project.shots.iter().map(|shot| shot.id).collect()
+    }
+
+    #[test]
+    fn moves_the_selected_shot_to_either_edge_in_one_undo_step() {
+        for (edge, selected_index, expected) in [
+            (ShotEdge::Beginning, 2, [2, 0, 1]),
+            (ShotEdge::End, 0, [1, 2, 0]),
+        ] {
+            let ctx = egui::Context::default();
+            let (mut editor, ids) = sequence();
+            let original = editor.history.project.clone();
+            let selected = Some(Selection::Shot(ids[selected_index]));
+            editor.selected = selected;
+            editor.playhead = TICKS_PER_SECOND;
+            editor.place_selected_shot(edge, false, &ctx);
+            let expected = expected.map(|index| ids[index]);
+            assert_eq!(shot_ids(&editor), expected);
+            assert!(editor.selected == selected);
+            assert_eq!(editor.playhead, TICKS_PER_SECOND);
+
+            editor.place_selected_shot(edge, false, &ctx);
+            editor.undo(&ctx);
+            assert!(editor.history.project == original);
+            assert!(!editor.history.can_undo());
+            assert!(editor.selected == selected);
+            editor.redo(&ctx);
+            assert_eq!(shot_ids(&editor), expected);
+            assert!(editor.selected == selected);
+        }
+    }
+
+    #[test]
+    fn inserts_a_selected_copy_at_either_edge_without_disturbing_originals() {
+        for (edge, source_index, copy_index) in [(ShotEdge::Beginning, 2, 0), (ShotEdge::End, 0, 3)] {
+            let ctx = egui::Context::default();
+            let (mut editor, ids) = sequence();
+            let original = editor.history.project.clone();
+            editor.selected = Some(Selection::Shot(ids[source_index]));
+            editor.playhead = TICKS_PER_SECOND;
+            editor.place_selected_shot(edge, true, &ctx);
+
+            let mut shots = editor.history.project.shots.clone();
+            let duplicate = shots.remove(copy_index);
+            assert!(!ids.contains(&duplicate.id));
+            assert!(editor.selected == Some(Selection::Shot(duplicate.id)));
+            let mut expected = original.shots[source_index].clone();
+            expected.id = duplicate.id;
+            assert!(duplicate == expected);
+            assert!(shots == original.shots);
+            assert_eq!(editor.playhead, TICKS_PER_SECOND);
+
+            let edited = editor.history.project.clone();
+            editor.undo(&ctx);
+            assert!(editor.history.project == original);
+            assert!(!editor.history.can_undo());
+            assert!(editor.selected.is_none());
+            editor.redo(&ctx);
+            assert!(editor.history.project == edited);
+        }
+    }
+
+    #[test]
+    fn adjacent_editing_still_uses_the_original_controls_and_playhead() {
+        let ctx = egui::Context::default();
+        let (mut editor, [wide, replay, closing]) = sequence();
+        editor.selected = Some(Selection::Shot(replay));
+        editor.playhead = 3 * TICKS_PER_SECOND;
+        editor.duplicate(&ctx);
+        let duplicate = editor.selected.unwrap().id();
+        assert_eq!(shot_ids(&editor), [wide, replay, duplicate, closing]);
+
+        editor.move_selected(1, &ctx);
+        assert_eq!(shot_ids(&editor), [wide, replay, closing, duplicate]);
+        editor.undo(&ctx);
+        assert_eq!(shot_ids(&editor), [wide, replay, duplicate, closing]);
+        assert!(editor.selected == Some(Selection::Shot(duplicate)));
+
+        editor.selected = Some(Selection::Shot(replay));
+        assert_eq!(editor.playhead, 3 * TICKS_PER_SECOND);
+        editor.split(&ctx);
+        let right = editor.selected.unwrap().id();
+        assert_ne!(right, replay);
+        assert_eq!(shot_ids(&editor), [wide, replay, right, duplicate, closing]);
+        assert_eq!(editor.history.project.shots[1].range.end, 15 * TICKS_PER_SECOND / 10);
+        assert_eq!(editor.history.project.shots[2].range.start, 15 * TICKS_PER_SECOND / 10);
+    }
+
+    fn render(ctx: &egui::Context, editor: &mut Workbench, size: egui::Vec2, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| editor.timeline(ui, Color32::WHITE));
+        output.textures_delta.clear();
+        output.shapes.iter().filter_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else { return None };
+            Some((text.galley.text().to_owned(), text.visual_bounding_rect().center()))
+        }).collect()
+    }
+
+    fn click(ctx: &egui::Context, editor: &mut Workbench, size: egui::Vec2, pos: Pos2) {
+        for pressed in [true, false] {
+            render(ctx, editor, size, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ]);
+        }
+    }
+
+    fn button(labels: &[(String, Pos2)], name: &str) -> Pos2 {
+        labels.iter().find(|(label, _)| label == name).unwrap_or_else(|| panic!("missing {name}: {labels:?}")).1
+    }
+
+    #[test]
+    fn place_shot_and_preview_are_accessible_in_wide_and_compact_timelines() {
+        for (size, compact) in [(egui::vec2(1000.0, 680.0), false), (egui::vec2(445.0, 384.0), true)] {
+            let ctx = egui::Context::default();
+            let (mut editor, ids) = sequence();
+            // Two frames leave no room for a label on either occurrence in the strip.
+            editor.history.project.shots[2].range.end = 2 * TICKS_PER_SECOND / 25;
+            editor.selected = Some(Selection::Shot(ids[2]));
+            editor.playhead = 8 * TICKS_PER_SECOND;
+            let labels = render(&ctx, &mut editor, size, vec![]);
+            assert_eq!(labels.iter().filter(|(name, _)| name == "Final whistle").count(), 1);
+            click(&ctx, &mut editor, size, button(&labels, "Place Shot"));
+            let menu = render(&ctx, &mut editor, size, vec![]);
+            click(&ctx, &mut editor, size, button(&menu, "Duplicate at Beginning"));
+            let ids_after = shot_ids(&editor);
+            assert_eq!(&ids_after[1..], &ids);
+            assert!(editor.selected == Some(Selection::Shot(ids_after[0])));
+            assert_eq!(editor.playhead, 8 * TICKS_PER_SECOND);
+
+            let controls = render(&ctx, &mut editor, size, vec![]);
+            assert_eq!(controls.iter().filter(|(name, _)| name == "Final whistle").count(), 1);
+            let preview = if compact {
+                click(&ctx, &mut editor, size, button(&controls, "View"));
+                let menu = render(&ctx, &mut editor, size, vec![]);
+                button(&menu, "Preview Shot")
+            } else {
+                button(&controls, "Preview Shot")
+            };
+            click(&ctx, &mut editor, size, preview);
+            assert_eq!(editor.playhead, 0);
+        }
+    }
+
+    #[test]
+    fn single_click_keeps_the_playhead_and_double_click_shows_an_off_grid_shot() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1000.0, 680.0);
+        let (mut editor, ids) = sequence();
+        editor.playhead = 9 * TICKS_PER_SECOND;
+        let labels = render(&ctx, &mut editor, size, vec![]);
+        let title = button(&labels, "Final whistle");
+        click(&ctx, &mut editor, size, title);
+        assert!(editor.selected == Some(Selection::Shot(ids[2])));
+        assert_eq!(editor.playhead, 9 * TICKS_PER_SECOND);
+        click(&ctx, &mut editor, size, title);
+        assert_eq!(editor.playhead, 852 * TICKS_PER_SECOND / 100);
+        assert!(!editor.history.can_undo());
     }
 }
