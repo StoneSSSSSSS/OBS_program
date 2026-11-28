@@ -22,21 +22,24 @@ pub(super) struct Inspector {
     frame_units: bool,
     name: String,
     canvas: Option<Canvas>,
+    scroll_offset: f32,
+    owns_wheel_scroll: bool,
 }
 
 impl Workbench {
     pub(super) fn inspector(&mut self, ui: &mut Ui) {
         let mut state = std::mem::take(&mut self.inspector);
-        if state.revision != Some(self.revision) {
+        let selection_changed = state.selection != self.selected;
+        let revision_changed = state.revision != Some(self.revision);
+        if revision_changed {
             state.revision = Some(self.revision);
             state.name = self.history.project.name.clone();
             state.canvas = Some(self.history.project.canvas);
-            state.selection = None;
-            state.properties = None;
-            state.original = None;
-            state.validation_error = None;
         }
-        if state.selection != self.selected {
+        if selection_changed {
+            state.scroll_offset = 0.0;
+        }
+        if selection_changed || revision_changed {
             state.selection = self.selected;
             state.properties = self.selected.and_then(|selection| properties(&self.history.project, selection));
             state.original = state.properties.clone();
@@ -44,6 +47,7 @@ impl Workbench {
         }
 
         if state.properties == state.original { state.validation_error = None; }
+        let wheel = inspector_wheel(ui, &mut state.owns_wheel_scroll);
         let apply = ui.horizontal_wrapped(|ui| {
             ui.strong("Inspector");
             let label = if self.selected.is_some() { "Apply Changes" } else { "Apply Project Settings" };
@@ -56,14 +60,30 @@ impl Workbench {
                     "Enter source trims or card duration in frames on the {} fps project clock. Source Out is the first excluded frame.",
                     self.history.project.canvas.fps));
             }
-            if pending { ui.label(theme::small("Unapplied edits")); }
+            // Keep the first edit from pushing the fields down while a control is held.
+            ui.add_visible(pending, egui::Label::new(theme::small("Unapplied edits")));
             button.clicked()
         }).inner;
         if let Some(error) = &state.validation_error {
             ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap());
         }
-        egui::ScrollArea::vertical().id_salt("editor-inspector-fields")
-            .max_height(ui.available_height()).show(ui, |ui| {
+        let kinetic = &mut ui.spacing_mut().scroll.kinetic;
+        kinetic.decay_time = 0.0;
+        kinetic.rubber_band = false;
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("editor-inspector-fields")
+            .max_height(ui.available_height())
+            .min_scrolled_height(0.0)
+            .vertical_scroll_offset(state.scroll_offset)
+            .scroll_source(egui::scroll_area::ScrollSource {
+                mouse_wheel: false,
+                ..Default::default()
+            })
+            .animated(false)
+            .show(ui, |ui| {
+                if wheel != 0.0 {
+                    ui.scroll_with_delta(egui::vec2(0.0, wheel));
+                }
                 if let Some(selection) = self.selected {
                     self.item_properties(ui, &mut state, selection);
                     ui.separator();
@@ -74,6 +94,7 @@ impl Workbench {
                     self.project_properties(ui, &mut state, false);
                 }
             });
+        state.scroll_offset = scroll.state.clamped_offset().y;
         let enter = self.selected.is_some() && state.properties != state.original && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if apply || enter {
             self.notice = None;
@@ -263,6 +284,45 @@ impl Workbench {
     }
 }
 
+fn inspector_wheel(ui: &Ui, owns_scroll: &mut bool) -> f32 {
+    let hovered = ui.is_enabled() && ui.rect_contains_pointer(ui.clip_rect());
+    let options = ui.ctx().options(|options| options.input_options);
+    let page_height = ui.available_height();
+    ui.input_mut(|input| {
+        let mut delta_y = 0.0;
+        for event in &input.events {
+            let egui::Event::MouseWheel { delta, unit, modifiers, phase: egui::TouchPhase::Move, source } = event else {
+                continue;
+            };
+            if *source == egui::MouseWheelSource::Momentum || *delta == egui::Vec2::ZERO {
+                continue;
+            }
+            *owns_scroll = hovered;
+            if !hovered || modifiers.matches_any(options.zoom_modifier) {
+                continue;
+            }
+            let horizontal = modifiers.matches_any(options.horizontal_scroll_modifier);
+            let vertical = modifiers.matches_any(options.vertical_scroll_modifier);
+            let points = match unit {
+                egui::MouseWheelUnit::Point => 1.0,
+                egui::MouseWheelUnit::Line => options.line_scroll_speed,
+                egui::MouseWheelUnit::Page => page_height,
+            };
+            if horizontal == vertical {
+                delta_y += delta.y * points;
+            } else if vertical {
+                delta_y += (delta.x + delta.y) * points;
+            }
+        }
+        // Keep the global wheel smoothing tail out of the enclosing workspace,
+        // even if the pointer leaves the Inspector before the tail is done.
+        if hovered || *owns_scroll {
+            input.smooth_scroll_delta.y = 0.0;
+        }
+        if input.pointer.any_down() { 0.0 } else { delta_y }
+    })
+}
+
 fn properties(project: &Project, selection: Selection) -> Option<Properties> {
     match selection {
         Selection::Shot(id) => project.shots.iter().find(|shot| shot.id == id).map(|shot| Properties::Shot {
@@ -416,4 +476,163 @@ fn gain_field(ui: &mut Ui, value: &mut f64) {
             *value = percent / 100.0;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::editor_layout::region;
+    use cv_core::editor::{AssetInfo, TICKS_PER_SECOND};
+    use egui::{pos2, vec2, Event, MouseWheelSource, MouseWheelUnit, Rect, Sense, TouchPhase};
+    use std::path::PathBuf;
+
+    struct View {
+        preview_y: f32,
+        offset: f32,
+        focus_y: Option<f32>,
+    }
+
+    struct Fixture {
+        ctx: egui::Context,
+        editor: Workbench,
+        second: Selection,
+        height: f32,
+        width: f32,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut editor = Workbench::default();
+            let project = &mut editor.history.project;
+            project.canvas.width = 720;
+            project.canvas.height = 1280;
+            let video = AssetInfo {
+                kind: AssetKind::Video,
+                fps_milli: Some(30_000),
+                duration: TICKS_PER_SECOND,
+                width: 1280,
+                height: 720,
+            };
+            let first = project.import(PathBuf::from("Synthetic wide.mp4"), video).unwrap();
+            let second = project.import(PathBuf::from("Synthetic close.mp4"), video).unwrap();
+            editor.selected = Some(Selection::Shot(project.append(first).unwrap()));
+            let second = Selection::Shot(project.append(second).unwrap());
+            for shot in &mut project.shots {
+                shot.visual_transform.framing = Framing::Fill { horizontal: 50, vertical: 50 };
+            }
+            Self {
+                ctx: egui::Context::default(),
+                editor,
+                second,
+                height: 176.0,
+                width: 226.0,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> View {
+            let mut preview_y = 0.0;
+            let mut offset = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let (row, _) = ui.allocate_exact_size(vec2(610.0, self.height), Sense::hover());
+                    preview_y = row.top();
+                    let panel = Rect::from_min_size(row.min + vec2(330.0, 0.0), vec2(self.width, self.height));
+                    let panel_id = if self.height < 190.0 { "small-inspector" } else { "large-inspector" };
+                    region(ui, panel_id, panel, |ui| {
+                        super::super::card(ui, |ui| {
+                            self.editor.inspector(ui);
+                            let id = ui.make_persistent_id(egui::IdSalt::new("editor-inspector-fields"));
+                            offset = egui::scroll_area::State::load(ui.ctx(), id).unwrap().clamped_offset().y;
+                        });
+                    });
+                    ui.allocate_space(vec2(600.0, 520.0));
+                });
+            });
+            let focus_y = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Horizontal Focus" => Some(text.pos.y),
+                _ => None,
+            });
+            output.textures_delta.clear();
+            View { preview_y, offset, focus_y }
+        }
+    }
+
+    fn wheel(delta: f32, unit: MouseWheelUnit) -> Event {
+        Event::MouseWheel {
+            unit,
+            delta: vec2(0.0, delta),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn inspector_wheel_moves_once_and_does_not_scroll_preview() {
+        let mut fixture = Fixture::new();
+        let inspector = Event::PointerMoved(pos2(400.0, 95.0));
+        let preview = Event::PointerMoved(pos2(150.0, 95.0));
+        let initial = fixture.frame(vec![inspector.clone()]);
+        let scrolled = fixture.frame(vec![wheel(-1.0, MouseWheelUnit::Line)]);
+        let line_speed = fixture.ctx.options(|options| options.input_options.line_scroll_speed);
+        assert_eq!(scrolled.offset, line_speed, "one notch should move its entire distance");
+        assert_eq!(fixture.frame(Vec::new()).offset, scrolled.offset, "scrolling coasted without wheel input");
+        assert_eq!(fixture.frame(vec![preview.clone()]).preview_y, initial.preview_y, "wheel tail leaked into preview");
+
+        let scrolled = fixture.frame(vec![inspector.clone(), wheel(-12.0, MouseWheelUnit::Point)]);
+        assert_eq!(scrolled.offset, line_speed + 12.0);
+        let bottom = fixture.frame(vec![wheel(-20.0, MouseWheelUnit::Line)]);
+        assert!(bottom.offset > scrolled.offset);
+        for _ in 0..3 {
+            let view = fixture.frame(vec![wheel(-1.0, MouseWheelUnit::Line)]);
+            assert_eq!(view.offset, bottom.offset, "the Inspector should stop at its bottom");
+            assert_eq!(view.preview_y, initial.preview_y, "scrolling at the edge shifted the preview");
+        }
+        assert_eq!(fixture.frame(vec![preview]).preview_y, initial.preview_y);
+        fixture.frame(vec![wheel(-1.0, MouseWheelUnit::Line)]);
+        assert!(fixture.frame(Vec::new()).preview_y < initial.preview_y, "deliberate outside scrolling should still work");
+    }
+
+    #[test]
+    fn inspector_preserves_same_shot_scroll_and_resets_for_a_different_shot() {
+        let mut fixture = Fixture::new();
+        fixture.frame(vec![Event::PointerMoved(pos2(400.0, 95.0))]);
+        fixture.frame(vec![wheel(-1.0, MouseWheelUnit::Line)]);
+        let offset = fixture.frame(Vec::new()).offset;
+        assert!(offset > 0.0);
+
+        fixture.editor.revision += 1;
+        assert_eq!(fixture.frame(Vec::new()).offset, offset, "same-shot edit discarded scroll");
+        fixture.height = 207.0;
+        assert_eq!(fixture.frame(Vec::new()).offset, offset, "resizing discarded scroll");
+
+        let first = fixture.editor.selected;
+        fixture.editor.selected = Some(fixture.second);
+        assert_eq!(fixture.frame(Vec::new()).offset, 0.0, "the second shot should start at the top");
+        fixture.editor.selected = first;
+        fixture.height = 176.0;
+        assert_eq!(fixture.frame(Vec::new()).offset, 0.0, "the original shot kept stale scroll across resize");
+    }
+
+    #[test]
+    fn pending_edit_header_keeps_portrait_framing_controls_in_place() {
+        let mut fixture = Fixture::new();
+        fixture.height = 350.0;
+        for width in [210.0, 226.0, 250.0, 280.0, 315.0] {
+            fixture.width = width;
+            let clean = fixture.frame(Vec::new()).focus_y.unwrap();
+            let Some(Properties::Shot { visual_transform, .. }) = &mut fixture.editor.inspector.properties else {
+                panic!("the selected shot should have editable framing");
+            };
+            visual_transform.framing = Framing::Fill { horizontal: 60, vertical: 50 };
+            let pending = fixture.frame(Vec::new()).focus_y.unwrap();
+            assert_eq!(pending, clean, "the pending edit moved the focus control at width {width}");
+            fixture.editor.inspector.properties = fixture.editor.inspector.original.clone();
+        }
+    }
 }
