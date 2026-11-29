@@ -9,7 +9,7 @@ use crate::theme;
 use anyhow::Context as _;
 use cv_core::editor::{Asset, AssetKind, AudioFade, Id, Project, Sound, SoundRole, Source, Span, TICKS_PER_SECOND};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 const TICK_HEIGHT: f32 = 28.0;
 const CARD_MARGIN: i8 = 8;
@@ -53,6 +53,7 @@ pub(super) struct BinAsset(pub Id);
 #[derive(Default)]
 pub(super) struct Timeline {
     window: Option<Window>,
+    track_layout: Option<Arc<TrackLayout>>,
     gesture: Option<Gesture>,
     caption_rows: caption_lane::CaptionRows,
     item_filter: Option<String>,
@@ -61,7 +62,30 @@ pub(super) struct Timeline {
     focused_waveform: Option<focused_waveform::FocusedWaveform>,
 }
 
+struct TrackLayout {
+    project_revision: u64,
+    availability_revision: u64,
+    lanes: Vec<Lane>,
+    cues: Vec<u64>,
+}
+
 impl Timeline {
+    fn track_layout(&mut self, project: &Project, revision: u64, availability: &Availability) -> Arc<TrackLayout> {
+        if let Some(layout) = &self.track_layout {
+            if layout.project_revision == revision && layout.availability_revision == availability.revision {
+                return Arc::clone(layout);
+            }
+        }
+        let layout = Arc::new(TrackLayout {
+            project_revision: revision,
+            availability_revision: availability.revision,
+            lanes: lanes(project, availability),
+            cues: focused_waveform::cue_positions(project),
+        });
+        self.track_layout = Some(Arc::clone(&layout));
+        layout
+    }
+
     pub(super) fn suspend_waveforms(&mut self) {
         self.waves.suspend();
     }
@@ -376,8 +400,8 @@ impl Workbench {
 
     fn board(&mut self, ui: &mut Ui, domain: u64, accent: Color32) {
         self.timeline.waves.begin_frame();
-        let lanes = lanes(&self.history.project, &self.availability);
-        let total_rows: usize = lanes.iter().map(|lane| lane.rows.len()).sum();
+        let layout = self.timeline.track_layout(&self.history.project, self.revision, &self.availability);
+        let total_rows: usize = layout.lanes.iter().map(|lane| lane.rows.len()).sum();
         let window = Window::visible(self.timeline.window, domain);
         let width = ui.available_width();
         let labels = (width * 0.22).clamp(54.0, 92.0);
@@ -386,18 +410,18 @@ impl Workbench {
         let response = ui.interact(axis, ui.make_persistent_id("editor-ruler"), Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Scrub Timeline"));
         let cursor = self.playhead;
-        let cues = focused_waveform::cue_positions(&self.history.project);
+        let cues = layout.cues.as_slice();
         if response.clicked() || response.dragged() || response.drag_stopped() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let marker = response.clicked().then(|| focused_waveform::cue_at(&cues, window, axis, pos.x)).flatten();
+                let marker = response.clicked().then(|| focused_waveform::cue_at(cues, window, axis, pos.x)).flatten();
                 let at = marker.unwrap_or_else(|| self.snap(window.tick(axis, pos.x)));
                 if self.playhead != at { self.seek(at, ui.ctx()); }
             }
         }
         self.axis_scroll(ui, &response, window, axis, domain);
         paint_ruler(ui, ruler, axis, window, cursor, accent);
-        focused_waveform::paint_cue_flags(ui, axis, window, &cues);
-        if let Some(tick) = response.hover_pos().and_then(|pos| focused_waveform::cue_at(&cues, window, axis, pos.x)) {
+        focused_waveform::paint_cue_flags(ui, axis, window, cues);
+        if let Some(tick) = response.hover_pos().and_then(|pos| focused_waveform::cue_at(cues, window, axis, pos.x)) {
             response.on_hover_text(format!("Cue marker at {} · Click to seek", precise_clock(tick)));
         }
         self.caption_lane(ui, axis, window, accent);
@@ -413,8 +437,8 @@ impl Workbench {
             .min_scrolled_height(row_height).auto_shrink([false, true]).show(ui, |ui| {
                 // Use the ruler's horizontal transform for every lane, including when the rows scroll vertically.
                 let board_right = axis.right().min(ui.clip_rect().right());
-                for (lane_index, lane) in lanes.into_iter().enumerate() {
-                    for (row_index, row) in lane.rows.into_iter().enumerate() {
+                for (lane_index, lane) in layout.lanes.iter().enumerate() {
+                    for (row_index, row) in lane.rows.iter().enumerate() {
                         let (track, _) = ui.allocate_exact_size(egui::vec2(width, row_height), Sense::hover());
                         if reveal_item.is_some_and(|selected| row.iter().any(|item| item.selection == selected)) {
                             ui.scroll_to_rect(track, None);
@@ -441,7 +465,7 @@ impl Workbench {
                             }
                         }
                         self.axis_scroll(ui, &response, window, axis, domain);
-                        for item in row {
+                        for item in visible_items(row, window) {
                             let end = item.at.saturating_add(item.range.len());
                             let left = window.x(axis, item.at);
                             let right = window.x(axis, end);
@@ -463,11 +487,11 @@ impl Workbench {
                                 egui::WidgetInfo::selected(egui::Role::Button, true, selected, label.as_ref())
                             });
                             if clip.clicked() || clip.double_clicked() { select = Some(Some(item.selection)); }
-                            let can_open_waveform = self.can_open_waveform(&item);
+                            let can_open_waveform = self.can_open_waveform(item);
                             if can_open_waveform {
                                 clip.context_menu(|ui| {
                                     if ui.button("Expand Waveform").clicked() {
-                                        self.open_waveform(&item, item.at, ui.ctx());
+                                        self.open_waveform(item, item.at, ui.ctx());
                                         select = Some(Some(item.selection));
                                         ui.close();
                                     }
@@ -478,7 +502,7 @@ impl Workbench {
                                     Selection::Shot(_) => self.preview_shot_at(item.at, item.range.len(), ui.ctx()),
                                     Selection::Sound(_) if can_open_waveform => {
                                         let at = clip.interact_pointer_pos().map_or(item.at, |pos| window.tick(axis, pos.x));
-                                        self.open_waveform(&item, at, ui.ctx());
+                                        self.open_waveform(item, at, ui.ctx());
                                     }
                                     Selection::Sound(_) => self.seek(item.at, ui.ctx()),
                                 }
@@ -514,7 +538,7 @@ impl Workbench {
                                 .and_then(|sound| self.history.project.asset(sound.asset))
                                 .filter(|asset| asset.info.kind == AssetKind::Audio)
                                 .and_then(|asset| self.timeline.waves.visible(&asset.path, asset.info.duration));
-                            paint_item(ui, rect, &item, selected, clip.has_focus(), accent,
+                            paint_item(ui, rect, item, selected, clip.has_focus(), accent,
                                 waveform.map(|wave| (wave, axis, window)));
                             let instruction = match item.selection {
                                 Selection::Shot(_) => "\nClick to select · Double-click to preview",
@@ -533,7 +557,7 @@ impl Workbench {
                                 clip.on_hover_text(format!("{}\nStart {} · Duration {}{status}{instruction}", item.label, precise_clock(item.at), clock(item.range.len())));
                             }
                         }
-                        focused_waveform::paint_cue_lines(ui, content, axis, window, &cues);
+                        focused_waveform::paint_cue_lines(ui, content, axis, window, cues);
                         let x = window.x(axis, self.playhead);
                         if content.x_range().contains(x) {
                             ui.painter_at(content).line_segment([Pos2::new(x, content.top()), Pos2::new(x, content.bottom())], Stroke::new(1.6, accent));
@@ -794,6 +818,14 @@ fn lanes(project: &Project, availability: &Availability) -> Vec<Lane> {
     result
 }
 
+// Items in one row are ordered and never overlap. Boundary-only contact has no visible width.
+fn visible_items(row: &[Item], window: Window) -> &[Item] {
+    let first = row.partition_point(|item| item.at.saturating_add(item.range.len()) <= window.start);
+    let end = window.start.saturating_add(window.span);
+    let count = row[first..].partition_point(|item| item.at < end);
+    &row[first..first + count]
+}
+
 fn edge_at(x: f32, left: f32, right: f32, visible_width: f32) -> Drag {
     let tolerance = (visible_width * 0.28).min(11.0);
     if visible_width < 12.0 { Drag::Move }
@@ -944,6 +976,75 @@ fn paint_item(
 mod offline_tests {
     use super::*;
     use cv_core::editor::AssetInfo;
+
+    #[test]
+    fn timeline_layout_updates_after_edits_or_missing_files_and_excludes_touching_edges() -> anyhow::Result<()> {
+        let mut project = Project::default();
+        let footage = project.import("Test.mp4".into(), AssetInfo {
+            kind: AssetKind::Video, fps_milli: Some(25_000), duration: TICKS_PER_SECOND, width: 320, height: 192,
+        })?;
+        for _ in 0..3 { project.append(footage)?; }
+        let mut availability = Availability::default();
+        availability.sync(&project.assets);
+        let mut timeline = Timeline::default();
+        let initial = timeline.track_layout(&project, 0, &availability);
+        let again = timeline.track_layout(&project, 0, &availability);
+        assert!(Arc::ptr_eq(&initial, &again));
+        let row = &initial.lanes[0].rows[0];
+        let visible = visible_items(row, Window { start: TICKS_PER_SECOND, span: TICKS_PER_SECOND });
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].selection == Selection::Shot(project.shots[1].id));
+        assert_eq!(visible_items(row, Window { start: TICKS_PER_SECOND - 1, span: 2 }).len(), 2);
+        assert!(visible_items(row, Window { start: 3 * TICKS_PER_SECOND, span: 1 }).is_empty());
+
+        availability.mark_offline(footage);
+        let offline = timeline.track_layout(&project, 0, &availability);
+        assert!(!Arc::ptr_eq(&initial, &offline));
+        assert!(offline.lanes[0].rows[0].iter().all(|item| item.offline));
+        project.color([70; 3], TICKS_PER_SECOND)?;
+        let edited = timeline.track_layout(&project, 1, &availability);
+        assert_eq!(edited.lanes[0].rows[0].len(), 4);
+        assert!(!edited.lanes[0].rows[0][3].offline);
+        timeline.reset();
+        assert!(!Arc::ptr_eq(&edited, &timeline.track_layout(&project, 1, &availability)));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "release-mode editor timeline preparation benchmark"]
+    fn benchmark_repeated_timeline_layout() -> anyhow::Result<()> {
+        use std::{hint::black_box, time::Instant};
+        let mut project = Project::default();
+        project.color([65; 3], TICKS_PER_SECOND)?;
+        let picture = project.shots[0].clone();
+        project.shots = (0..4000).map(|index| {
+            let mut shot = picture.clone();
+            shot.id = (index + 100) as Id;
+            shot
+        }).collect();
+        let availability = Availability::default();
+        let mut timeline = Timeline::default();
+        let window = Window { start: 2700 * TICKS_PER_SECOND, span: 5 * TICKS_PER_SECOND };
+        let passes = 240;
+        let mut seen = 0;
+        let start = Instant::now();
+        for _ in 0..passes {
+            let full = lanes(black_box(&project), &availability);
+            seen += full[0].rows[0].iter().filter(|item| {
+                item.at < window.start + window.span && item.at + item.range.len() > window.start
+            }).count();
+        }
+        let previous = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..passes {
+            let current = timeline.track_layout(black_box(&project), 0, &availability);
+            seen -= visible_items(black_box(&current.lanes[0].rows[0]), window).len();
+        }
+        let current = start.elapsed();
+        assert_eq!(seen, 0);
+        println!("4000 pictures, 5 visible, {passes} preparations: rebuild {previous:?}, cached including first build {current:?}");
+        Ok(())
+    }
 
     #[test]
     fn cached_state_marks_every_occurrence_and_relink_restores_appearance() -> anyhow::Result<()> {

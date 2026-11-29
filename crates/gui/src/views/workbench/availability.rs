@@ -19,6 +19,7 @@ struct Source {
 #[derive(Default)]
 pub(super) struct Availability {
     sources: HashMap<Id, Source>,
+    pub(super) revision: u64,
     pub(super) missing_summary: Option<(Id, usize)>,
     next_scan: Option<Instant>,
     scan: Option<Receiver<Scan>>,
@@ -45,6 +46,7 @@ impl Availability {
     }
 
     fn summarize_missing(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         let mut missing = self.sources.iter().filter_map(|(&id, source)| (source.available == Some(false)).then_some(id));
         self.missing_summary = missing.next().map(|id| missing.fold((id, 1), |(first, count), next| (first.min(next), count + 1)));
     }
@@ -82,12 +84,14 @@ impl Availability {
             match task.try_recv() {
                 Ok(results) => {
                     self.scan = None;
+                    let mut presence_changed = false;
                     for (id, path, available) in results {
                         if let Some(source) = self.sources.get_mut(&id).filter(|source| source.path == path) {
+                            presence_changed |= source.available.unwrap_or(true) != available;
                             source.available = Some(available);
                         }
                     }
-                    self.summarize_missing();
+                    if presence_changed { self.summarize_missing(); }
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => self.scan = None,
