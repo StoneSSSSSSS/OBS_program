@@ -145,6 +145,12 @@ impl Workbench {
                         action = Some(Action::Help);
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Start");
+                    exact_seconds(ui, &mut state.start);
+                    ui.label("End (exclusive)");
+                    exact_seconds(ui, &mut state.end);
+                });
                 if state.overlay.is_none() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Position");
@@ -184,12 +190,6 @@ impl Workbench {
                         if let Some(style) = &mut state.overlay { overlay_style(ui, style); }
                         ui.label(if state.overlay.is_some() { "Title text" } else { "Caption text" });
                         ui.add(egui::TextEdit::multiline(&mut state.text).desired_width(f32::INFINITY).desired_rows(2));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Start");
-                            exact_seconds(ui, &mut state.start);
-                            ui.label("End (exclusive)");
-                            exact_seconds(ui, &mut state.end);
-                        });
                         if let Some(style) = state.overlay {
                             let range = Span { start: ticks(state.start), end: ticks(state.end) };
                             self.title_monitor.show(ui, project, self.revision, &state.text,
