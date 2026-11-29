@@ -140,9 +140,9 @@ impl Workbench {
         let sound_selected = matches!(state.properties, Some(Properties::Sound { .. }));
         let compact_sound = sound_selected && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
         let compact_project = self.selected.is_none() && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
-        let compact_shot_timing = matches!(state.properties, Some(Properties::Shot { .. }))
-            && state.shot_tab == ShotTab::Timing && ui.available_height() < 200.0;
-        let compact_header = compact_sound || compact_project || compact_shot_timing;
+        let compact_shot = matches!(state.properties, Some(Properties::Shot { .. }))
+            && matches!(state.shot_tab, ShotTab::Timing | ShotTab::Framing) && ui.available_height() < 200.0;
+        let compact_header = compact_sound || compact_project || compact_shot;
         if compact_header {
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().button_padding.y = 3.0;
@@ -749,25 +749,37 @@ fn framing_fields(ui: &mut Ui, transform: &mut VisualTransform) {
         }
     });
     if let Framing::Fill { horizontal, vertical } = &mut transform.framing {
-        let compact = ui.available_width() < 220.0;
-        let inline = ui.available_width() >= 174.0;
-        for (label, value, hint) in [
+        let axes = [
             ("Horizontal Focus", horizontal, "0% left · 50% center · 100% right"),
             ("Vertical Focus", vertical, "0% top · 50% center · 100% bottom"),
-        ] {
-            let field = |ui: &mut Ui| {
-                let axis = ui.label(if compact { RichText::new(label).small() } else { RichText::new(label) });
-                if compact {
-                    ui.spacing_mut().interact_size.y = 26.0;
-                    ui.spacing_mut().button_padding.y = 4.0;
+        ];
+        if ui.available_width() >= 360.0 {
+            ui.columns(2, |columns| {
+                for (column, (label, value, hint)) in columns.iter_mut().zip(axes) {
+                    focus_control(column, label, value, hint, false);
                 }
-                ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(26.0, 180.0);
-                ui.add(egui::Slider::new(value, 0..=100).suffix("%"))
-                    .labelled_by(axis.id).on_hover_text(hint);
-            };
-            if inline { ui.horizontal(field); } else { ui.scope(field); }
+            });
+        } else {
+            let inline = ui.available_width() >= 174.0;
+            for (label, value, hint) in axes {
+                focus_control(ui, label, value, hint, inline);
+            }
         }
     }
+}
+
+fn focus_control(ui: &mut Ui, label: &str, value: &mut u8, hint: &str, inline: bool) {
+    let compact = ui.available_width() < 220.0;
+    let field = |ui: &mut Ui| {
+        let axis = ui.label(if compact { RichText::new(label).small() } else { RichText::new(label) });
+        if compact {
+            ui.spacing_mut().interact_size.y = 26.0;
+            ui.spacing_mut().button_padding.y = 4.0;
+        }
+        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(26.0, 180.0);
+        ui.add(egui::Slider::new(value, 0..=100).suffix("%")).labelled_by(axis.id).on_hover_text(hint);
+    };
+    if inline { ui.horizontal(field); } else { ui.scope(field); }
 }
 
 fn gain_field(ui: &mut Ui, value: &mut f64) {
@@ -1039,6 +1051,22 @@ mod tests {
                 assert!(framing.shows(label), "{label} missing from still Framing");
             }
         }
+    }
+
+    #[test]
+    fn short_wide_portrait_inspector_keeps_both_focus_values_visible() {
+        let mut fixture = Fixture::new();
+        fixture.width = 420.0;
+        fixture.height = 146.0;
+        fixture.native_scale = 1.25;
+        fixture.editor.history.project.shots[0].visual_transform.framing = Framing::Fit;
+        fixture.frame(Vec::new());
+        fixture.click("Framing");
+        let view = fixture.click("Fill");
+        for label in ["Mode", "Fill", "Horizontal Focus", "Vertical Focus"] {
+            assert!(view.shows(label), "{label} is clipped: {:?}", view.visible_text);
+        }
+        assert_eq!(view.visible_text.iter().filter(|(label, _)| label == "50").count(), 2);
     }
 
     fn sound_occurrence(fixture: &mut Fixture, name: &str, duration: u64) -> Selection {
