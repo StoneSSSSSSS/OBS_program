@@ -112,6 +112,16 @@ pub(super) struct Inspector {
 }
 
 impl Inspector {
+    pub(super) fn audition_draft_gain(&self, id: cv_core::editor::Id, revision: u64) -> Option<f64> {
+        if self.selection != Some(Selection::Sound(id)) || self.revision != Some(revision) {
+            return None;
+        }
+        match &self.properties {
+            Some(Properties::Sound { gain, .. }) => Some(*gain),
+            _ => None,
+        }
+    }
+
     pub(super) fn keep_audition_gain(&mut self, id: cv_core::editor::Id, gain: f64, revision: u64) {
         if self.selection != Some(Selection::Sound(id)) { return; }
         if let Some(Properties::Sound { gain: original, .. }) = &mut self.original {
@@ -247,7 +257,7 @@ impl Workbench {
                     if compare
                         .on_hover_text("Loop a short passage to compare two music gains").clicked()
                     {
-                        if let Err(error) = self.begin_music_audition(id, *gain) {
+                        if let Err(error) = self.begin_music_audition(id, Some(*gain)) {
                             state.validation_error = Some(format!("{error:#}"));
                         }
                     }

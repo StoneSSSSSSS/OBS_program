@@ -260,7 +260,7 @@ pub struct Workbench {
     bin_lanes: bin_lanes::BinLanes,
     timeline: timeline::Timeline,
     inspector: inspector::Inspector,
-    music_audition: Option<music_audition::Audition>,
+    music_audition: Option<music_audition::MusicAudition>,
     playhead: u64,
     preview: preview::Preview,
     export: preview::Export,
@@ -609,6 +609,7 @@ impl Workbench {
                     ui.close();
                     self.collect(frame, ui.ctx());
                 }
+                self.music_audition_menu(ui);
             });
             if ui.add_enabled(self.imports.is_none(), egui::Button::new("Import Media…"))
                 .on_hover_text("Ctrl+I · or drop files into the Editor").clicked()

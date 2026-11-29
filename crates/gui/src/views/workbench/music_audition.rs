@@ -1,8 +1,8 @@
 //! Repeated A/B listening over a private preview of the selected music occurrence.
-use super::{precise_clock, preview, Workbench};
+use super::{clock, filename, preview, Notice, Workbench};
 use crate::{native_player::{EditorSegment, NativePlayer}, theme};
 use anyhow::{ensure, Context as _, Result};
-use cv_core::editor::{Id, Project, SoundRole, Span, TICKS_PER_SECOND};
+use cv_core::editor::{Id, Project, Sound, SoundRole, Span, TICKS_PER_SECOND};
 use eframe::egui::{self, RichText};
 use std::{sync::Arc, time::Duration};
 
@@ -14,13 +14,19 @@ enum Choice {
     Alternate,
 }
 
+pub(super) enum MusicAudition {
+    ChooseOccurrence,
+    Compare(Box<Audition>),
+}
+
 pub(super) struct Audition {
     sound: Id,
+    target: String,
     passage: Span,
     excerpt: Project,
     original_gain: f64,
     alternate_gain: f64,
-    choice: Choice,
+    listening: Choice,
     original: Option<Arc<EditorSegment>>,
     alternate: Option<Arc<EditorSegment>>,
     task: Option<preview::Worker<Arc<EditorSegment>>>,
@@ -30,7 +36,7 @@ pub(super) struct Audition {
 }
 
 impl Audition {
-    fn new(project: &Project, sound: Id, at: u64, draft_gain: f64) -> Result<Self> {
+    fn new(project: &Project, sound: Id, at: u64, draft_gain: Option<f64>) -> Result<Self> {
         let music = project.sounds.iter().find(|clip| clip.id == sound && clip.role == SoundRole::Music)
             .context("Choose a Music occurrence to compare.")?;
         let end = music.at + music.range.len();
@@ -48,37 +54,33 @@ impl Audition {
         excerpt.canvas.height = 360;
         excerpt.captions.clear();
         let original_gain = music.gain;
-        let alternate_gain = if draft_gain != original_gain {
-            draft_gain
-        } else if original_gain > 0.0 {
-            original_gain / 2.0
-        } else {
-            0.125
-        };
+        let alternate_gain = draft_gain.filter(|&gain| gain != original_gain)
+            .unwrap_or_else(|| if original_gain > 0.0 { original_gain / 2.0 } else { 0.125 });
         Ok(Self {
-            sound, passage, excerpt, original_gain, alternate_gain, choice: Choice::Original,
-            original: None, alternate: None, task: None, player: None, playing: false, error: None,
+            sound, target: music_label(project, music), passage, excerpt, original_gain, alternate_gain,
+            listening: Choice::Original, original: None, alternate: None, task: None,
+            player: None, playing: false, error: None,
         })
     }
 
-    fn gain(&self) -> f64 {
-        match self.choice {
-            Choice::Original => self.original_gain,
-            Choice::Alternate => self.alternate_gain,
-        }
+    fn passage_label(&self) -> String {
+        format!("Loop {} to {}", clock(self.passage.start), clock(self.passage.end))
     }
 
-    fn variant(&self) -> Result<Project> {
+    fn variant(&self, choice: Choice) -> Result<Project> {
         let mut project = self.excerpt.clone();
         let music = project.sounds.iter_mut().find(|clip| clip.id == self.sound)
             .context("The passage does not contain the selected music.")?;
-        music.gain = self.gain();
+        music.gain = match choice {
+            Choice::Original => self.original_gain,
+            Choice::Alternate => self.alternate_gain,
+        };
         Ok(project)
     }
 
     fn play(&mut self, ctx: &egui::Context, choice: Choice) {
         if self.task.is_some() { return; }
-        self.choice = choice;
+        self.listening = choice;
         self.error = None;
         let cached = match choice {
             Choice::Original => &self.original,
@@ -88,7 +90,7 @@ impl Audition {
             self.play_segment(ctx, segment);
         } else {
             self.stop();
-            match self.variant().and_then(|project| preview::render_audition(ctx, project)) {
+            match self.variant(choice).and_then(|project| preview::render_audition(ctx, project)) {
                 Ok(task) => self.task = Some(task),
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
@@ -111,7 +113,7 @@ impl Audition {
             self.task = None;
             match result {
                 Ok(segment) => {
-                    match self.choice {
+                    match self.listening {
                         Choice::Original => self.original = Some(segment.clone()),
                         Choice::Alternate => self.alternate = Some(segment.clone()),
                     }
@@ -134,7 +136,7 @@ impl Audition {
 
     fn set_alternate(&mut self, gain: f64) {
         if self.alternate_gain != gain {
-            if self.choice == Choice::Alternate { self.stop(); }
+            if self.listening == Choice::Alternate { self.stop(); }
             self.alternate = None;
             self.alternate_gain = gain;
             self.error = None;
@@ -148,23 +150,99 @@ impl Drop for Audition {
     }
 }
 
+fn music_occurrences(project: &Project) -> impl Iterator<Item = &Sound> {
+    project.sounds.iter().filter(|sound| sound.role == SoundRole::Music)
+}
+
+fn music_label(project: &Project, sound: &Sound) -> String {
+    let name = project.asset(sound.asset).map_or_else(|| "Missing media".into(), |asset| filename(&asset.path));
+    format!("{} · {name}", clock(sound.at))
+}
+
 impl Workbench {
-    pub(super) fn begin_music_audition(&mut self, sound: Id, draft_gain: f64) -> Result<()> {
+    pub(super) fn music_audition_menu(&mut self, ui: &mut egui::Ui) {
+        if music_occurrences(&self.history.project).next().is_none() { return; }
+        ui.separator();
+        if ui.button("Compare Music Gain…").clicked() {
+            ui.close();
+            if let Err(error) = self.open_music_audition() {
+                self.notice = Some(Notice::Error(format!("{error:#}")));
+            }
+        }
+    }
+
+    fn open_music_audition(&mut self) -> Result<()> {
+        let (first, has_more) = {
+            let mut music = music_occurrences(&self.history.project);
+            let Some(first) = music.next().map(|sound| sound.id) else { return Ok(()); };
+            (first, music.next().is_some())
+        };
+        if has_more {
+            self.pause();
+            self.music_audition = Some(MusicAudition::ChooseOccurrence);
+            Ok(())
+        } else {
+            self.begin_project_music_audition(first)
+        }
+    }
+
+    fn begin_project_music_audition(&mut self, id: Id) -> Result<()> {
+        let draft_gain = self.inspector.audition_draft_gain(id, self.revision);
+        self.begin_music_audition(id, draft_gain)
+    }
+
+    pub(super) fn begin_music_audition(&mut self, sound: Id, draft_gain: Option<f64>) -> Result<()> {
         let audition = Audition::new(&self.history.project, sound, self.playhead, draft_gain)?;
         self.pause();
-        self.music_audition = Some(audition);
+        self.music_audition = Some(MusicAudition::Compare(Box::new(audition)));
         Ok(())
     }
 
+    fn music_occurrence_prompt(&mut self, ctx: &egui::Context) {
+        let mut chosen = None;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("editor-music-audition-choice")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 36.0).clamp(180.0, 340.0));
+            ui.heading("Choose Music to Compare");
+            let project = &self.history.project;
+            let mut music: Vec<_> = music_occurrences(project).collect();
+            music.sort_unstable_by_key(|sound| (sound.at, sound.id));
+            egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
+                for (index, sound) in music.into_iter().enumerate() {
+                    let label = format!("#{} · {:.1}% · {}", index + 1, sound.gain * 100.0, music_label(project, sound));
+                    if ui.add(egui::Button::new(label.as_str()).truncate()).on_hover_text(label.as_str()).clicked() {
+                        chosen = Some(sound.id);
+                    }
+                }
+            });
+            cancel = ui.button("Cancel").clicked();
+        });
+        if cancel || modal.should_close() {
+            self.music_audition = None;
+            ctx.request_repaint();
+        } else if let Some(id) = chosen {
+            if let Err(error) = self.begin_project_music_audition(id) {
+                self.music_audition = None;
+                self.notice = Some(Notice::Error(format!("{error:#}")));
+            }
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn music_audition_prompt(&mut self, ctx: &egui::Context) {
-        let Some(audition) = &mut self.music_audition else { return; };
+        if matches!(self.music_audition, Some(MusicAudition::ChooseOccurrence)) {
+            self.music_occurrence_prompt(ctx);
+            return;
+        }
+        let Some(MusicAudition::Compare(audition)) = &mut self.music_audition else { return; };
         audition.poll(ctx);
-        let mut apply = false;
+        let mut decision = None;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("editor-music-audition")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 36.0).clamp(180.0, 340.0));
             ui.heading("Compare Music Gain");
-            ui.label(format!("Loop {} to {}", precise_clock(audition.passage.start), precise_clock(audition.passage.end)));
+            ui.add(egui::Label::new(audition.target.as_str()).truncate()).on_hover_text(audition.target.as_str());
+            ui.label(audition.passage_label());
             ui.horizontal_wrapped(|ui| {
                 let field = ui.label("Alternate gain");
                 let mut percent = audition.alternate_gain * 100.0;
@@ -194,26 +272,33 @@ impl Workbench {
             } else if audition.task.is_some() {
                 ui.label("Preparing the passage…");
             } else if audition.playing {
-                ui.label(match audition.choice { Choice::Original => "Original · Looping", Choice::Alternate => "Alternate · Looping" });
+                ui.label(match audition.listening { Choice::Original => "Original · Looping", Choice::Alternate => "Alternate · Looping" });
             } else {
                 ui.label("Choose a gain to hear the passage.");
             }
             ui.horizontal_wrapped(|ui| {
-                let apply_label = match audition.choice { Choice::Original => "Apply Original", Choice::Alternate => "Apply Alternate" };
-                apply = ui.add_enabled(audition.task.is_none(), egui::Button::new(apply_label)).clicked();
+                let can_choose = audition.task.is_none();
+                if ui.add_enabled(can_choose, egui::Button::new("Keep Original")).clicked() {
+                    decision = Some(Choice::Original);
+                }
+                if ui.add_enabled(can_choose, egui::Button::new("Use Alternate")).clicked() {
+                    decision = Some(Choice::Alternate);
+                }
                 cancel = ui.button("Cancel").clicked();
             });
         });
-        if apply || cancel || modal.should_close() {
-            self.finish_music_audition(ctx, apply);
+        if cancel || modal.should_close() {
+            self.finish_music_audition(ctx, None);
+        } else if decision.is_some() {
+            self.finish_music_audition(ctx, decision);
         }
     }
 
-    fn finish_music_audition(&mut self, ctx: &egui::Context, apply: bool) {
-        let Some(audition) = self.music_audition.take() else { return; };
-        let (id, gain, original) = (audition.sound, audition.gain(), audition.original_gain);
+    fn finish_music_audition(&mut self, ctx: &egui::Context, decision: Option<Choice>) {
+        let Some(MusicAudition::Compare(audition)) = self.music_audition.take() else { return; };
+        let (id, gain, original) = (audition.sound, audition.alternate_gain, audition.original_gain);
         drop(audition);
-        if !apply || gain == original { return; }
+        if decision != Some(Choice::Alternate) || gain == original { return; }
         if self.change(ctx, |project| {
             let target = project.sounds.iter_mut().find(|sound| sound.id == id && sound.role == SoundRole::Music)
                 .context("Choose a Music occurrence to apply this gain.")?;
@@ -255,21 +340,69 @@ mod tests {
     #[test]
     fn the_two_variants_share_a_bounded_passage_and_preserve_other_audio() -> Result<()> {
         let (project, selected) = tutorial_project()?;
-        let mut audition = Audition::new(&project, selected, 3 * S, 0.25)?;
+        let audition = Audition::new(&project, selected, 3 * S, Some(0.25))?;
         assert_eq!(audition.passage, Span { start: 3 * S, end: 8 * S });
-        let mut expected = audition.variant()?;
+        let mut expected = audition.variant(Choice::Original)?;
         assert_eq!(expected.duration(), 5 * S);
         assert_eq!(expected.sounds[1].gain, 0.75);
         assert_eq!(expected.sounds[1].range.start, S);
         assert_eq!(expected.sounds[1].audio_fade, project.sounds[1].audio_fade);
         assert_eq!(expected.sounds[2].role, SoundRole::Effect);
         assert_eq!(expected.sounds[0].gain, 0.125);
-        audition.choice = Choice::Alternate;
         expected.sounds[0].gain = 0.25;
-        assert!(audition.variant()? == expected);
+        assert!(audition.variant(Choice::Alternate)? == expected);
 
-        let near_end = Audition::new(&project, selected, 12 * S, 0.25)?;
+        let near_end = Audition::new(&project, selected, 12 * S, Some(0.25))?;
         assert_eq!(near_end.passage, Span { start: 6 * S, end: 11 * S });
+        Ok(())
+    }
+
+    #[test]
+    fn passage_label_shows_milliseconds_without_changing_exact_ticks() -> Result<()> {
+        let (project, selected) = tutorial_project()?;
+        let start = 3 * S + 2_345;
+        let audition = Audition::new(&project, selected, start, None)?;
+        assert_eq!(audition.passage_label(), "Loop 00:03.000 to 00:08.000");
+        assert_eq!(audition.passage, Span { start, end: start + 5 * S });
+        assert_eq!(audition.excerpt.sounds[0].range.start, start - S);
+        Ok(())
+    }
+
+    #[test]
+    fn project_command_uses_the_only_music_or_asks_which_occurrence() -> Result<()> {
+        let (mut project, first) = tutorial_project()?;
+        let mut editor = Workbench::default();
+        let mut voice_and_effects = project.clone();
+        voice_and_effects.sounds.retain(|sound| sound.role != SoundRole::Music);
+        editor.open_in_workbench(voice_and_effects, None, false);
+        editor.open_music_audition()?;
+        assert!(editor.music_audition.is_none());
+
+        editor.open_in_workbench(project.clone(), None, false);
+        editor.playhead = 3 * S;
+        editor.open_music_audition()?;
+        let Some(MusicAudition::Compare(audition)) = &editor.music_audition else {
+            panic!("one Music occurrence should open the comparison");
+        };
+        assert_eq!(audition.sound, first);
+        assert!(editor.selected.is_none());
+
+        let second = project.add_sound(project.sounds[0].asset, SoundRole::Music, 4 * S)?;
+        let voice = project.sounds[1].id;
+        editor.open_in_workbench(project, None, false);
+        editor.selected = Some(Selection::Sound(first));
+        editor.playhead = 3 * S;
+        editor.open_music_audition()?;
+        assert!(matches!(editor.music_audition, Some(MusicAudition::ChooseOccurrence)));
+        editor.selected = Some(Selection::Sound(voice));
+        editor.begin_project_music_audition(second)?;
+        let Some(MusicAudition::Compare(audition)) = &editor.music_audition else {
+            panic!("the chosen Music occurrence should open the comparison");
+        };
+        assert_eq!(audition.sound, second);
+        assert_eq!(audition.passage.start, 4 * S);
+        assert_eq!(editor.playhead, 3 * S);
+        assert!(editor.selected == Some(Selection::Sound(voice)));
         Ok(())
     }
 
@@ -281,9 +414,12 @@ mod tests {
         editor.selected = Some(Selection::Sound(selected));
         editor.playhead = 3 * S;
         editor.export.qa_saved(PathBuf::from("previous export.mp4"));
-        editor.begin_music_audition(selected, 0.25)?;
-        editor.music_audition.as_mut().unwrap().choice = Choice::Alternate;
-        editor.finish_music_audition(&egui::Context::default(), false);
+        editor.begin_music_audition(selected, Some(0.25))?;
+        let Some(MusicAudition::Compare(audition)) = &mut editor.music_audition else {
+            panic!("comparison should be open");
+        };
+        audition.listening = Choice::Alternate;
+        editor.finish_music_audition(&egui::Context::default(), None);
         assert!(editor.music_audition.is_none());
         assert!(editor.history.project == project);
         assert!(!editor.history.can_undo());
@@ -295,20 +431,24 @@ mod tests {
     }
 
     #[test]
-    fn applying_the_alternate_is_a_single_persistent_gain_edit() -> Result<()> {
+    fn explicit_decisions_ignore_the_last_preview_and_alternate_is_one_edit() -> Result<()> {
         let (project, selected) = tutorial_project()?;
         let mut editor = Workbench::default();
         let ctx = egui::Context::default();
         editor.open_in_workbench(project.clone(), None, false);
         editor.selected = Some(Selection::Sound(selected));
         editor.playhead = 3 * S;
-        editor.begin_music_audition(selected, 0.25)?;
-        editor.finish_music_audition(&ctx, true);
+        editor.begin_music_audition(selected, Some(0.25))?;
+        let Some(MusicAudition::Compare(audition)) = &mut editor.music_audition else {
+            panic!("comparison should be open");
+        };
+        audition.listening = Choice::Alternate;
+        editor.finish_music_audition(&ctx, Some(Choice::Original));
+        assert!(editor.history.project == project);
         assert!(!editor.history.can_undo(), "keeping Original is a no-op");
 
-        editor.begin_music_audition(selected, 0.25)?;
-        editor.music_audition.as_mut().unwrap().choice = Choice::Alternate;
-        editor.finish_music_audition(&ctx, true);
+        editor.begin_music_audition(selected, Some(0.25))?;
+        editor.finish_music_audition(&ctx, Some(Choice::Alternate));
         let mut expected = project.clone();
         expected.sounds[0].gain = 0.25;
         assert!(editor.history.project == expected);
@@ -322,7 +462,7 @@ mod tests {
 
         editor.undo(&ctx);
         assert!(editor.history.project == project);
-        assert!(!editor.history.can_undo(), "Apply should add one history entry");
+        assert!(!editor.history.can_undo(), "Use Alternate should add one history entry");
         Ok(())
     }
 }
