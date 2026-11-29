@@ -272,6 +272,12 @@ fn embedded_audio(clip: &MediaClip) -> Result<Option<BackgroundAudioTrack>> {
 }
 
 fn build(project: &Project, work: &Path, control: &RenderControl) -> Result<MediaComposition> {
+    build_with_picture_lead_in(project, work, control, 0)
+}
+
+fn build_with_picture_lead_in(
+    project: &Project, work: &Path, control: &RenderControl, first_picture_lead_in: u64,
+) -> Result<MediaComposition> {
     let composition = MediaComposition::new()?;
     let clips = composition.Clips()?;
     let tracks = composition.BackgroundAudioTracks()?;
@@ -314,10 +320,20 @@ fn build(project: &Project, work: &Path, control: &RenderControl) -> Result<Medi
                                         }
                                     }
                                 }
-                                return visual_transforms::video(
-                                    &file, &clip, range, shot.visual_transform, project.canvas,
+                                // Only the first visible picture can have a new in-point
+                                // from slicing a playback proxy. Its original audio trim
+                                // has already been applied above.
+                                let lead_in = if shot_at == 0 && range.start >= first_picture_lead_in {
+                                    first_picture_lead_in
+                                } else {
+                                    0
+                                };
+                                let prep = Span { start: range.start - lead_in, end: range.end };
+                                let (picture, staged) = visual_transforms::video(
+                                    &file, &clip, prep, shot.visual_transform, project.canvas,
                                     &work.join(format!("picture-{}.mp4", shot.id)), control,
-                                );
+                                )?;
+                                return Ok((picture, Span { start: lead_in, end: staged.end }));
                             }
                             return Ok((clip, range));
                         }
@@ -460,6 +476,33 @@ fn render_native(
 
 /// Render an H.264/AAC MP4, publishing a complete file without overwriting.
 pub fn render(project: &Project, destination: &Path, control: &RenderControl) -> Result<()> {
+    render_with_picture_lead_in(project, destination, control, 0)
+}
+
+/// Render a disposable playback window. A preceding picture phase is used
+/// only for staging the first shot's framing. Proxy video and audio still
+/// start at the requested project frame.
+pub fn render_preview_window(
+    project: &Project, window: Span, destination: &Path, control: &RenderControl,
+) -> Result<()> {
+    let lead_in = playback_picture_lead_in(project, window.start);
+    let segment = project.slice(window)?;
+    render_with_picture_lead_in(&segment, destination, control, lead_in)
+}
+
+/// Amount of framing context preceding a playback window. Playback uses a
+/// full repeat of the source and project clocks that is exact in 100 ns ticks.
+pub fn playback_picture_lead_in(project: &Project, start: u64) -> u64 {
+    const MAX_PHASE_PERIOD: u64 = 126 * TICKS_PER_SECOND;
+    let fps = project.canvas.fps;
+    let aligned = align_framed_preview_start(project, start, start, MAX_PHASE_PERIOD, true);
+    let snapped = cv_core::editor::frame_tick(cv_core::editor::frame_number(aligned, fps), fps);
+    if aligned.abs_diff(snapped) <= 1 { start - aligned } else { 0 }
+}
+
+fn render_with_picture_lead_in(
+    project: &Project, destination: &Path, control: &RenderControl, first_picture_lead_in: u64,
+) -> Result<()> {
     project.validate()?;
     ensure!(project.duration() > 0, "The editor timeline is empty");
     control.check()?;
@@ -472,7 +515,7 @@ pub fn render(project: &Project, destination: &Path, control: &RenderControl) ->
     let work = tempfile::Builder::new().prefix(".clipvault-editor-").tempdir_in(parent)?;
     let staged = work.path().join("render.mp4");
     {
-        let composition = build(project, work.path(), control)?;
+        let composition = build_with_picture_lead_in(project, work.path(), control, first_picture_lead_in)?;
         render_native(&composition, &staged, project.canvas, color::can_normalize(project), control)?;
     }
     control.check()?;
@@ -555,13 +598,13 @@ pub fn thumbnail(project: &Project, at: u64, width: u32, height: u32) -> Result<
 /// Keep a playback window on the shot's original phase when it takes at most
 /// a short additional lead-in.
 pub fn framed_preview_start(project: &Project, at: u64, nominal_start: u64) -> u64 {
-    align_framed_preview_start(project, at, nominal_start, TICKS_PER_SECOND)
+    align_framed_preview_start(project, at, nominal_start, TICKS_PER_SECOND, false)
 }
 
 // A 30000/1001 source in a 24 fps project repeats phases after 1001 output frames.
 const MAX_THUMBNAIL_PHASE_PERIOD: u64 = 42 * TICKS_PER_SECOND;
 
-fn align_framed_preview_start(project: &Project, at: u64, nominal_start: u64, max_extra: u64) -> u64 {
+fn align_framed_preview_start(project: &Project, at: u64, nominal_start: u64, max_extra: u64, integral_ticks: bool) -> u64 {
     let mut shot_start = 0;
     for shot in &project.shots {
         let end = shot_start + shot.range.len();
@@ -575,7 +618,14 @@ fn align_framed_preview_start(project: &Project, at: u64, nominal_start: u64, ma
                             return shot_start;
                         }
                         let fps = project.canvas.fps;
-                        if let Some(period) = scrub::phase_period_frames(&asset.path, fps) {
+                        if let Some(mut period) = scrub::phase_period_frames(&asset.path, fps) {
+                            if integral_ticks {
+                                let repeats = (1..=u64::from(fps)).find(|repeats| {
+                                    (u128::from(*repeats) * u128::from(period) * u128::from(TICKS_PER_SECOND))
+                                        % u128::from(fps) == 0
+                                }).unwrap();
+                                period *= repeats;
+                            }
                             let period_ticks = cv_core::editor::frame_tick(period, fps);
                             if period_ticks <= max_extra {
                                 let frames_before = offset as u128 * u128::from(fps) / u128::from(TICKS_PER_SECOND);
@@ -599,7 +649,7 @@ fn thumbnail_winrt(project: &Project, at: u64, width: u32, height: u32) -> Resul
     fs::create_dir_all(&scratch)?;
     let work = tempfile::Builder::new().prefix("frame-").tempdir_in(scratch)?;
     let window = Span {
-        start: align_framed_preview_start(project, at, at.saturating_sub(TICKS_PER_SECOND / 2), MAX_THUMBNAIL_PHASE_PERIOD),
+        start: align_framed_preview_start(project, at, at.saturating_sub(TICKS_PER_SECOND / 2), MAX_THUMBNAIL_PHASE_PERIOD, false),
         end: at.saturating_add(TICKS_PER_SECOND / 2).min(project.duration()),
     };
     let mut nearby = project.slice(window)?;

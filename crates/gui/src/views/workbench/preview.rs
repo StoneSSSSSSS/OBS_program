@@ -24,6 +24,7 @@ pub(super) use meter::{MINI_WIDTH as MINI_METER_WIDTH, RAIL_WIDTH as MIX_METER_W
 
 const PROXY_LENGTH: u64 = 12 * TICKS_PER_SECOND;
 const OPENING_PROXY_LENGTH: u64 = 4 * TICKS_PER_SECOND;
+const FRAMED_OPENING_PROXY_LENGTH: u64 = 8 * TICKS_PER_SECOND;
 const FINAL_SEEK_TAIL: u64 = 2 * TICKS_PER_SECOND;
 const PROXY_HANDLE_MS: u64 = 150;
 const THUMBNAIL_EDGE: usize = 640;
@@ -395,7 +396,8 @@ impl Preview {
         let total = project.duration();
         if total == 0 || self.task.is_some() || self.next_proxy.is_some() { return; }
         let fps = project.canvas.fps;
-        let span = if let Some(proxy) = &self.proxy {
+        let opening = self.proxy.is_none();
+        let mut span = if let Some(proxy) = &self.proxy {
             let Some(next) = successor_span(total, proxy.span.end, fps) else { return; };
             next
         } else {
@@ -409,13 +411,23 @@ impl Preview {
                 // Keep the proxy on the original project grid when adding lead-in.
                 rendered.start = aligned;
             }
+            if opening && editor::playback_picture_lead_in(&project, rendered.start) > 3 * TICKS_PER_SECOND / 2 {
+                // Leave more playback time to prepare the next exact-phase segment.
+                let limit = span.start.saturating_add(FRAMED_OPENING_PROXY_LENGTH);
+                let frame = TICKS_PER_SECOND.div_ceil(u64::from(fps));
+                span.end = if total.saturating_sub(limit) < frame { total } else { limit };
+                rendered.end = render_span(span, total, fps).end;
+            }
             let folder = cv_core::paths::data_dir().join("editor-preview");
             fs::create_dir_all(&folder)?;
             let proxy = Arc::new(EditorSegment {
                 span, render_start: rendered.start, project_end: total, path: unique_output(&folder, "mp4"),
             });
-            let segment = if rendered.start == 0 && rendered.end == total { project } else { project.slice(rendered)? };
-            editor::render(&segment, &proxy.path, control)?;
+            if rendered.start == 0 && rendered.end == total {
+                editor::render(&project, &proxy.path, control)?;
+            } else {
+                editor::render_preview_window(&project, rendered, &proxy.path, control)?;
+            }
             Ok(proxy)
         });
         match task {

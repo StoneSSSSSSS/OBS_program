@@ -383,3 +383,131 @@ fn cancelled_export_keeps_its_destination_and_late_cancel_preserves_results() ->
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "uses private long synthetic fractional playback fixtures"]
+fn observe_sustained_long_fractional_playback() -> Result<()> {
+    use cv_core::editor::{Canvas, Framing};
+
+    let root = std::env::var_os("CLIPVAULT_LONG_FRACTIONAL_FIXTURES")
+        .context("Missing isolated fractional evidence fixture")?;
+    let root = PathBuf::from(root);
+    let run_length = 10 * TICKS_PER_SECOND;
+    for (label, input, fps, start, first, after) in [
+        ("2997-24", "Court wide 2997 130s.mp4", 24, 1455, 30, 3012),
+        ("23976-30", "Court wide 23976 130s.mp4", 30, 1794, 36, 3570),
+    ] {
+        let mut project = Project::default();
+        project.canvas = Canvas { width: 180, height: 320, fps };
+        let shot_start = frame_tick(first, fps);
+        let shot_end = frame_tick(after, fps);
+        project.color([180, 15, 160], shot_start)?;
+        let input = root.join("fixture/inputs").join(input);
+        let id = project.import(input.clone(), editor::probe(&input)?)?;
+        project.append(id)?;
+        let seek = TICKS_PER_SECOND / 5;
+        project.shots[1].range = Span { start: seek, end: seek + shot_end - shot_start };
+        project.shots[1].gain = 0.0;
+        project.shots[1].visual_transform.framing = Framing::Fill { horizontal: 100, vertical: 50 };
+        project.color([105, 60, 210], 2 * TICKS_PER_SECOND)?;
+        let ctx = egui::Context::default();
+        let mut preview = Preview::default();
+        let mut availability = Availability::default();
+        availability.sync(&project.assets);
+        let mut at = frame_tick(start, fps);
+        preview.seek(&ctx, &project, 1, at);
+        await_thumbnail(&mut preview, &ctx, &project, 1, at, &mut availability)?;
+        let held = preview.texture.as_ref().context("Paused preview is missing")?.id();
+        let end = at + run_length;
+        let launched = Instant::now();
+        let mut displayed: Option<u64> = None;
+        let mut segment: Option<u64> = None;
+        let mut n = 0;
+        let mut checked = 0;
+        preview.start(&ctx, &project, 1, at);
+        assert!(preview.preparing(at));
+        assert_eq!(preview.texture.as_ref().unwrap().id(), held);
+        assert_eq!(preview.displayed, Some((1, at)));
+        loop {
+            preview.poll(&ctx, &project, 1, &mut at, &mut availability);
+            ctx.tex_manager().write().take_delta().clear();
+            anyhow::ensure!(preview.error.is_none(), "Playback error {:?}", preview.error);
+            anyhow::ensure!(launched.elapsed() < Duration::from_secs(45), "Playback stalled in {label}");
+            if let Some(proxy) = preview.proxy.as_ref() {
+                if segment != Some(proxy.span.start) {
+                    segment = Some(proxy.span.start);
+                    eprintln!("SUST-SEGMENT {label} {} {} {} {:?}",
+                        proxy.span.start, proxy.span.end, proxy.render_start, launched.elapsed());
+                }
+            }
+            if let Some(image) = preview.player.as_ref().and_then(|player| player.frame()) {
+                let stamp = ticks(image.at_seconds);
+                let frame = frame_number(stamp, fps);
+                if displayed != Some(frame) && frame >= start && stamp <= end {
+                    if displayed.is_none() {
+                        eprintln!("SUST-START {label} {} {:?}", frame + 1, launched.elapsed());
+                    }
+                    let pixels = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.rgba.clone())
+                        .context("Incomplete native frame")?;
+                    let pixels = image::imageops::resize(&pixels, 108, 192, image::imageops::FilterType::Triangle);
+                    let mut digits = String::new();
+                    const MARKS: [(u32, u32); 7] = [(2, 0), (4, 2), (4, 6), (2, 8), (0, 6), (0, 2), (2, 4)];
+                    const MASKS: [u8; 10] = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
+                    for digit in 0..3 {
+                        let mut mask = 0;
+                        for (bit, (x, y)) in MARKS.into_iter().enumerate() {
+                            let p = pixels.get_pixel(43 + (digit * 7 + x) * 2, 8 + y * 2);
+                            if p.0[..3].iter().map(|&v| u16::from(v)).sum::<u16>() > 405 {
+                                mask |= 1 << bit;
+                            }
+                        }
+                        digits.push(MASKS.iter().position(|&v| v == mask)
+                            .map_or('?', |position| char::from(b'0' + position as u8)));
+                    }
+                    let expected = match (label, frame + 1) {
+                        ("2997-24", 1456) => Some("286"),
+                        ("2997-24", 1459) => Some("289"),
+                        ("2997-24", 1540) => Some("091"),
+                        ("2997-24", 1633) => Some("207"),
+                        ("2997-24", 1634) => Some("208"),
+                        ("23976-30", 1795) => Some("210"),
+                        ("23976-30", 1797) => Some("211"),
+                        ("23976-30", 1802) => Some("216"),
+                        ("23976-30", 2011) => Some("083"),
+                        ("23976-30", 2013) => Some("084"),
+                        _ => None,
+                    };
+                    if let Some(expected) = expected {
+                        assert_eq!(digits, expected, "Playback preview at project frame #{}", frame + 1);
+                        checked += 1;
+                    }
+                    n += 1;
+                    eprintln!("SUST-FRAME {label} {} {digits}", frame + 1);
+                    displayed = Some(frame);
+                }
+                if stamp >= end { break; }
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        eprintln!("SUST-DONE {label} {n} {:?}", launched.elapsed());
+        assert!(n > fps * 8, "Not enough output frames observed");
+        assert!(checked >= 4, "Not enough independently decoded frame checks observed");
+        if let Some(task) = preview.task.take() {
+            task.worker.control.cancel();
+            let cancelling = Instant::now();
+            while task.worker.result().is_none() {
+                anyhow::ensure!(cancelling.elapsed() < Duration::from_secs(15), "Preview render did not cancel");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let owned_paths: Vec<_> = preview.proxy.iter().chain(preview.next_proxy.iter())
+            .map(|segment| segment.path.clone()).collect();
+        preview.reset();
+        let closing = Instant::now();
+        while owned_paths.iter().any(|path| path.exists()) {
+            anyhow::ensure!(closing.elapsed() < Duration::from_secs(5), "Preview retained an owned proxy");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
+}
