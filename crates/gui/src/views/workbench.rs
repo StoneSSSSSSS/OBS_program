@@ -2550,15 +2550,16 @@ mod workbench_tests {
                         region(ui, "long-project-clock", stage, |ui| editor.stage_card(ui, theme::TEXT));
                     });
                     output.textures_delta.clear();
-                    let find = |needle: &str| {
+                    let find = |labels: &[&str]| {
                         output.shapes.iter().find_map(|shape| match &shape.shape {
-                            egui::Shape::Text(t) if t.galley.text().contains(needle) && !t.galley.elided
+                            egui::Shape::Text(t) if labels.contains(&t.galley.text()) && !t.galley.elided
                                 && shape.clip_rect.expand(1.0).contains_rect(t.visual_bounding_rect()) => Some(t.visual_bounding_rect()),
                             _ => None,
-                        }).unwrap_or_else(|| panic!("{needle} missing at width {width} and scale {scale}"))
+                        }).unwrap_or_else(|| panic!("{labels:?} missing at width {width} and scale {scale}"))
                     };
-                    let next = find(if width >= 550.0 { "Next Frame" } else { "│›" });
-                    let clock = find("6045");
+                    let next = find(&[if width >= 550.0 { "Next Frame" } else { "│›" }]);
+                    let (labels, _) = transport_labels(ticks(241.76), ticks(256.76), 6044, 25);
+                    let clock = find(&labels.each_ref().map(String::as_str));
                     assert!((next.center().y - clock.center().y).abs() < 3.0, "clock wrapped at {width}/{scale}");
                     (next, clock)
                 };
