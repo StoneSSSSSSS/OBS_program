@@ -42,6 +42,7 @@
 - [x] Exercise the Workbench, preview and Wiki from 360 to 1300 logical points. Across 32 scenarios, the Windows sweep passed 1,662 rendered frames at each of 100%, 125% and 150% scale, plus pointer checks. It covers compact and portrait editing, Focus Preview, frame controls, the timeline, the Inspector, the Media Bin and stacked notices.
 - [x] Save an edit to a 347-character Windows project path, preserve the original file during a sharing denial, and retry and reopen after releasing the lock. In the subtitle editor, save and reopen the Large setting and compare Standard and Large captions in the actual preview and exported MP4.
 - [x] Reuse the timeline track layout when the project and media availability stay the same. In three Windows release-mode runs with 4,000 picture clips and five visible, preparing the tracks and locating intersecting clips 240 times took 0.48–0.68 ms including the initial build. Rebuilding and scanning every time took 121–150 ms. This benchmark measures timeline preparation only.
+- [ ] Make mixed-rate Editor previews and exports use the source picture that covers each requested time. Check paused frames, moving previews and final MP4s independently against decoded original footage at the first and last frames, after off-grid trims and across adjacent splits. Confirm audio stays aligned.
 - [ ] Finish independent editing challenges and document the outcome of each retest. [Review briefs and rubric](docs/editor-challenges.md)
 
 ## Next verification

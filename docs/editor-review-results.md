@@ -19,6 +19,8 @@ Each first-time tester receives one editing brief, a separate running Windows ap
 
 A fresh community-announcement editor scored 97/100. Their square movie delivered 255 frames, two titles, two stills and an audible cue at 5.500 seconds. The reopened project and ten sources matched. They wanted to keep the title picture visible while editing, see the insertion time when adding a cue, and find the Square preset in the opening of the montage guide.
 
+An independent check then decoded the original 25 fps cameras and compared their presentation intervals with every moving picture in the 24 fps scoreboard export. The export used a different picture for 42 of 126 court frames and 48 of 96 counter frames. For example, the 1.250-second trim falls inside source frame 031, which runs from 1.240 to 1.280 seconds. The export began with 030. All sampled camera-audio windows remained aligned. Earlier long 29.97→24 and 23.976→30 preview tests compared the preview with the exported reference. Rechecking those references against the original source identified differences on 1,917 of 2,982 and 2,189 of 3,534 moving pictures respectively.
+
 The preceding portrait trailer scored 96/100. It verified 216 pictures and reported that project frame 132 showed counter 106 in the preview and 105 in export. The later scoreboard project exercises different framing and trim phases.
 
 The preceding edge reviewer scored 98/100. A moved handoff retained all 175 pictures, both cues and its source hashes. That reviewer requested a comparison before substituting unrelated media and clearer retry choices after cancelling a render.
