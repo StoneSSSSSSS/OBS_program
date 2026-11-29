@@ -27,8 +27,11 @@ const AUDIO_BUFFER_MS: u32 = 100;
 const PLAYER_QUEUE_MS: u32 = 45;
 const VIDEO_CLOCK: f64 = 10_000_000.0;
 
+mod meter;
 #[cfg(test)]
 mod tests;
+
+use meter::OutputMeter;
 
 #[derive(Clone, PartialEq)]
 pub struct PreviewMix {
@@ -64,6 +67,7 @@ pub struct NativeState {
     pub next_frame_pos: Option<f64>,
     pub error: Option<String>,
     pub audio_tracks: usize,
+    pub(crate) mix_peak: [f32; 2],
     pub info: Option<Arc<MediaInfo>>,
 }
 
@@ -655,6 +659,7 @@ struct Playback {
     next_segment: Option<Media>,
     output: Option<AudioOutput>,
     editor_preview: bool,
+    meter: Option<OutputMeter>,
     next_audio: f64,
     last_tick: Instant,
     output_retry: Instant,
@@ -671,6 +676,7 @@ impl Playback {
             state: NativeState { paused: true, ..Default::default() },
             media: None, next_segment: None, output: None, editor_preview, next_audio: 0.0, last_tick: Instant::now(),
             output_retry: Instant::now(), speed: 1.0, volume: 1.0,
+            meter: editor_preview.then(OutputMeter::default),
             mix: PreviewMix::default(), serial: 0,
         }
     }
@@ -679,8 +685,16 @@ impl Playback {
         if let Some(output) = &mut self.output {
             output.reset();
         }
+        self.clear_meter();
         self.next_audio = self.state.position * RATE;
         self.last_tick = Instant::now();
+    }
+
+    fn clear_meter(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            meter.clear();
+            self.state.mix_peak = [0.0; 2];
+        }
     }
 
     fn open_media(&self, path: PathBuf, live: bool, segment: Option<Arc<EditorSegment>>) -> Result<Media> {
@@ -842,6 +856,9 @@ impl Playback {
                 } else {
                     (|| -> Result<Option<f64>> {
                         let padding = out.padding()?;
+                        if let Some(meter) = &mut self.meter {
+                            self.state.mix_peak = meter.audible_peak(padding);
+                        }
                         let audible = (self.next_audio - padding as f64 * self.speed) / RATE;
                         // Editor proxies can take longer to decode between audio refills.
                         let queue_ms = if self.editor_preview { AUDIO_BUFFER_MS } else { PLAYER_QUEUE_MS };
@@ -864,6 +881,9 @@ impl Playback {
                                 pcm.extend(next.pcm(at, self.speed, (frames - first_frames) as usize, self.volume)?);
                             }
                             out.write(&pcm)?;
+                            if let Some(meter) = &mut self.meter {
+                                meter.submit(&pcm);
+                            }
                             self.next_audio += frames as f64 * self.speed;
                         }
                         Ok(Some(audible))
@@ -878,6 +898,10 @@ impl Playback {
                 Err(e) => {
                     self.state.error = Some(format!("Audio playback interrupted: {e:#}"));
                     self.output = None;
+                    if let Some(meter) = &mut self.meter {
+                        meter.clear();
+                        self.state.mix_peak = [0.0; 2];
+                    }
                     self.output_retry = now + Duration::from_secs(2);
                     self.state.position + elapsed * self.speed
                 }
@@ -897,6 +921,10 @@ impl Playback {
                     self.state.paused = true;
                     if let Some(out) = &mut self.output {
                         out.reset();
+                    }
+                    if let Some(meter) = &mut self.meter {
+                        meter.clear();
+                        self.state.mix_peak = [0.0; 2];
                     }
                 }
             }

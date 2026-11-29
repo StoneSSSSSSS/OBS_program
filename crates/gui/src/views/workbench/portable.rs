@@ -19,6 +19,8 @@ pub(super) struct Collection {
 }
 
 impl Collection {
+    pub(super) fn has_status(&self) -> bool { self.status.is_some() }
+
     pub(super) fn running(&self) -> bool {
         matches!(self.status, Some(Status::Running(_)))
     }
@@ -74,8 +76,8 @@ impl Collection {
         });
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, error_details: &mut Option<String>) -> bool {
-        let Some(status) = &self.status else { return false; };
+    pub(super) fn show(&mut self, ui: &mut Ui, error_details: &mut Option<String>) {
+        let Some(status) = &self.status else { return; };
         let mut dismiss = false;
         ui.horizontal(|ui| match status {
             Status::Running(_) => {
@@ -106,7 +108,6 @@ impl Collection {
         if dismiss {
             self.status = None;
         }
-        true
     }
 }
 

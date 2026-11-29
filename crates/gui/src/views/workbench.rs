@@ -19,6 +19,7 @@ use std::{
 };
 
 const PROJECT_EXTENSION: &str = "cvproj";
+const MEDIA_ROW_HEIGHT: f32 = 32.0;
 const COMPACT_WIDTH: f32 = 600.0;
 const PREVIEW_DIVIDER_HEIGHT: f32 = 13.0;
 
@@ -159,6 +160,12 @@ impl Generator {
             },
         }
     }
+}
+
+enum OutputRow {
+    Notice,
+    Export,
+    Collection,
 }
 
 enum Notice {
@@ -510,10 +517,47 @@ impl Workbench {
     }
 
     fn output_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        let mut row = self.collection.show(ui, &mut self.error_details);
+        // Notices share a single row so a save or export result never moves the tools below.
+        let primary_notice = self.imports.is_some() || self.relink_task.is_some()
+            || self.notice.as_ref().is_some_and(|notice| !matches!(notice, Notice::Info(_)));
+        let mut rows = [
+            primary_notice.then_some(OutputRow::Notice),
+            self.export.has_status().then_some(OutputRow::Export),
+            self.collection.has_status().then_some(OutputRow::Collection),
+            (!primary_notice && self.notice.is_some()).then_some(OutputRow::Notice),
+        ].into_iter().flatten().peekable();
+
+        let height = 21.0;
+        let rect = Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width(), height));
+        ui.add_space(height);
+        if let Some(primary) = rows.next() {
+            region(ui, "editor-activity", rect, |ui| {
+                ui.spacing_mut().interact_size.y = height;
+                ui.spacing_mut().button_padding.y = 1.0;
+                ui.horizontal_centered(|ui| {
+                    if rows.peek().is_some() {
+                        ui.menu_button("Activity", |ui| {
+                            ui.set_max_width((ui.ctx().viewport_rect().width() - 24.0).min(460.0));
+                            for row in rows { self.draw_output_row(ui, frame, row); }
+                        }).response.on_hover_text("Other Editor notices and results");
+                    }
+                    self.draw_output_row(ui, frame, primary);
+                });
+            });
+        }
+    }
+
+    fn draw_output_row(&mut self, ui: &mut Ui, frame: &eframe::Frame, row: OutputRow) {
+        match row {
+            OutputRow::Notice => self.notice_status(ui, frame),
+            OutputRow::Export => self.export_status(ui, frame),
+            OutputRow::Collection => self.collection.show(ui, &mut self.error_details),
+        }
+    }
+
+    fn export_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let mut choose_export = false;
         if let Some(status) = self.export.status() {
-            row = true;
             ui.horizontal(|ui| match status {
                 preview::ExportStatus::Running(progress, name) => {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
@@ -543,21 +587,23 @@ impl Workbench {
                 }
             });
         }
+        if choose_export { self.export(frame, ui.ctx()); }
+    }
+
+    fn notice_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let mut choose_export = false;
         if self.imports.is_some() {
-            row = true;
             ui.label("Importing media…");
         } else if self.relink_task.is_some() {
-            row = true;
             ui.label("Relinking media…");
         } else if let Some(notice) = &self.notice {
-            row = true;
             match notice {
                 Notice::MissingMedia(id) => {
                     let id = *id;
                     if let Some(asset) = self.history.project.asset(id) {
                         let name = filename(&asset.path);
                         let path = asset.path.display().to_string();
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
                             if ui.button("Relink Media…").clicked() { self.relink(id, frame, ui.ctx()); }
                             ui.add(egui::Label::new(format!("Missing for export: {name}")).truncate()).on_hover_text(path);
                         });
@@ -577,7 +623,6 @@ impl Workbench {
             }
         }
         if choose_export { self.export(frame, ui.ctx()); }
-        if !row && ui.ctx().viewport_rect().height() >= 590.0 { ui.add_space(17.0); }
     }
 
     fn details_window(&mut self, ctx: &egui::Context) {
@@ -626,7 +671,14 @@ impl Workbench {
             if narrow { ui.spacing_mut().button_padding.x = 6.0; }
             let small = narrow || self.dock_open || !self.history.project.captions.is_empty();
             let thumbnail = if small { egui::vec2(50.0, 28.0) } else { egui::vec2(70.0, 40.0) };
-            let (picture, open) = ui.allocate_exact_size(thumbnail, Sense::click());
+            // Use the same space as the thumbnail so narrow transports retain their controls.
+            let (mut picture, open) = ui.allocate_exact_size(thumbnail, Sense::click());
+            if self.history.project.duration() > 0 {
+                let meter_left = picture.right() - preview::MINI_METER_WIDTH;
+                let meter = Rect::from_min_max(egui::pos2(meter_left, picture.top()), picture.right_bottom());
+                picture.max.x = meter_left - 3.0;
+                self.preview.mix_meter(ui, meter, true);
+            }
             self.preview.picture(ui, picture, &self.history.project, accent, self.revision, self.playhead);
             open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Expand Preview"));
             if open.on_hover_text("Expand preview").clicked() { self.preview_expanded = true; }
@@ -686,7 +738,8 @@ impl Workbench {
         };
         let canvas = self.history.project.canvas;
         let picture_width = (height - 20.0) * canvas.width as f32 / canvas.height as f32;
-        let width = (picture_width + 20.0).clamp(180.0, available.x - 310.0 - gap);
+        let mix_width = if self.history.project.duration() > 0 { preview::MIX_METER_WIDTH } else { 0.0 };
+        let width = (picture_width + 20.0 + mix_width).clamp(180.0, available.x - 310.0 - gap);
         let (row, _) = ui.allocate_exact_size(egui::vec2(available.x, height), Sense::hover());
         let stage = Rect::from_min_size(row.min, egui::vec2(width, row.height()));
         let tools = Rect::from_min_max(stage.right_top() + egui::vec2(gap, 0.0), row.right_bottom());
@@ -749,7 +802,7 @@ impl Workbench {
             let bin = Rect::from_min_size(row.min, egui::vec2(bin_w, height));
             let inspector = Rect::from_min_size(egui::pos2(row.right() - insp_w, row.top()), egui::vec2(insp_w, height));
             let stage = Rect::from_min_max(bin.right_top() + egui::vec2(gap, 0.0), inspector.left_bottom() - egui::vec2(gap, 0.0));
-            region(ui, "editor-bin", bin, |ui| card(ui, |ui| self.bin(ui, frame)));
+            region(ui, "editor-bin", bin, |ui| card(ui, |ui| self.bin(ui, frame, false)));
             region(ui, "editor-stage", stage, |ui| self.stage_card(ui, accent));
             region(ui, "editor-inspector", inspector, |ui| card(ui, |ui| self.inspector(ui)));
         } else {
@@ -781,7 +834,7 @@ impl Workbench {
 
     fn dock_contents(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         match self.dock {
-            Dock::Media => self.bin(ui, frame),
+            Dock::Media => self.bin(ui, frame, true),
             Dock::Inspector => self.inspector(ui),
         }
     }
@@ -875,9 +928,17 @@ impl Workbench {
     }
 
     fn preview_picture(&mut self, ui: &mut Ui, accent: Color32, height: f32) {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+        let (mut rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
         let has_picture = self.history.project.duration() > 0;
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, has_picture, "Toggle preview playback"));
+        if has_picture {
+            let mini = rect.height() < 73.0 || rect.width() < 145.0;
+            let width = if mini { preview::MINI_METER_WIDTH } else { preview::MIX_METER_WIDTH };
+            let meter_left = rect.right() - width;
+            let meter = Rect::from_min_max(egui::pos2(meter_left, rect.top()), rect.right_bottom());
+            rect.max.x = meter_left - 3.0;
+            self.preview.mix_meter(ui, meter, mini);
+        }
         self.preview.picture(ui, rect, &self.history.project, accent, self.revision, self.playhead);
         if response.clicked() { self.toggle_play(ui.ctx()); }
     }
@@ -990,15 +1051,50 @@ impl Workbench {
         if target.is_some() || !open || ctx.input(|i| i.key_pressed(Key::Escape)) { self.seek_input = None; }
     }
 
-    fn bin(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+    fn bin(&mut self, ui: &mut Ui, frame: &eframe::Frame, tabbed: bool) {
         let short_dock = self.dock_open && ui.ctx().viewport_rect().height() < 590.0 && ui.available_width() < 600.0;
         let selected = self.selected_asset.and_then(|id| self.history.project.asset(id));
-        if !short_dock {
+        let eligible = selected.is_some_and(|asset| !self.availability.missing(asset.id));
+        let audio_asset = selected.filter(|asset| asset.info.kind == AssetKind::Audio);
+        // Keep the lane and placement button together in a narrow sidebar.
+        let sidebar = ui.available_width() < 345.0 && !short_dock;
+        let other_placement = audio_asset.is_some() && self.playhead != 0;
+        let placement_in_header = sidebar && !tabbed;
+        let mut add = None;
+        let mut add_position = None;
+        let mut relink = None;
+        let can_relink = selected.is_some() && self.relink_task.is_none();
+        let mut relink_button = |ui: &mut Ui| {
+            let label = if short_dock { "Relink Media…" } else { "Relink…" };
+            let button = ui.add_enabled(can_relink, egui::Button::new(label).small());
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_relink, "Relink Media…"));
+            if button.on_hover_text("Relink the selected media file").clicked() { relink = self.selected_asset; }
+        };
+        let placement_menu = |ui: &mut Ui| {
+            let mut start = false;
+            ui.add_enabled_ui(eligible, |ui| {
+                let menu = ui.menu_button("▾", |ui| {
+                    if ui.button("Start at 00:00").on_hover_text("Place this sound at the beginning of the project").clicked() {
+                        start = true;
+                        ui.close();
+                    }
+                }).response;
+                menu.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, eligible, "Other sound placement"));
+                menu.on_hover_text("Other sound placement");
+            });
+            start
+        };
+        if !tabbed {
             ui.horizontal(|ui| {
                 ui.strong("Media Bin");
-                if let Some(asset) = selected {
-                    ui.add(egui::Label::new(filename(&asset.path)).truncate())
-                        .on_hover_text(asset.path.display().to_string());
+                if !self.history.project.assets.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        relink_button(ui);
+                        if placement_in_header && other_placement && placement_menu(ui) {
+                            add = self.selected_asset;
+                            add_position = Some(0);
+                        }
+                    });
                 }
             });
         }
@@ -1010,9 +1106,6 @@ impl Workbench {
             return;
         }
 
-        let mut add = None;
-        let mut add_position = None;
-        let mut relink = None;
         let hovered_file = ui.input(|i| !i.raw.hovered_files.is_empty());
         if hovered_file {
             ui.label("Drop files to import");
@@ -1020,7 +1113,6 @@ impl Workbench {
         // A sidebar bin can be narrower than the compact editor even on a tall monitor.
         let compact = ui.available_width() < 345.0
             || (ui.ctx().viewport_rect().height() < 590.0 && ui.available_width() < 600.0);
-        let audio_asset = selected.filter(|asset| asset.info.kind == AssetKind::Audio);
         let mut lane_picker = |ui: &mut Ui| {
             if let Some(asset) = audio_asset {
                 let role = self.bin_lanes.role(&self.history.project, asset.id);
@@ -1030,56 +1122,57 @@ impl Workbench {
             }
         };
         ui.horizontal_wrapped(|ui| {
+            if tabbed && sidebar {
+                ui.spacing_mut().button_padding.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
             if compact {
                 lane_picker(ui);
             }
-            let eligible = selected.is_some_and(|asset| !self.availability.missing(asset.id));
-            let audio = selected.is_some_and(|asset| asset.info.kind == AssetKind::Audio);
-            if audio {
+            if audio_asset.is_some() {
                 let time = clock(self.playhead);
-                if ui.add_enabled(eligible, egui::Button::new(format!("Add at {time}")))
-                    .on_hover_text("Place the selected sound at the playhead").clicked() { add = self.selected_asset; }
-                if self.playhead != 0 {
-                    ui.add_enabled_ui(eligible, |ui| {
-                        ui.menu_button("▾", |ui| {
-                            if ui.button("Start at 00:00").on_hover_text("Place this sound at the beginning of the project").clicked() {
-                                add = self.selected_asset;
-                                add_position = Some(0);
-                                ui.close();
-                            }
-                        }).response.on_hover_text("Other sound placement");
-                    });
+                let label = if sidebar { "Add here".into() } else { format!("Add at {time}") };
+                let button = ui.add_enabled(eligible, egui::Button::new(label));
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, eligible, "Add sound at the playhead"));
+                if button.on_hover_text(format!("Place the selected sound at the playhead ({time})")).clicked() {
+                    add = self.selected_asset;
+                }
+                if !placement_in_header && other_placement && placement_menu(ui) {
+                    add = self.selected_asset;
+                    add_position = Some(0);
                 }
             } else if ui.add_enabled(eligible, egui::Button::new("Add to Timeline")).clicked() { add = self.selected_asset; }
-            if ui.add_enabled(selected.is_some() && self.relink_task.is_none(), egui::Button::new("Relink Media…")).clicked() {
-                relink = self.selected_asset;
-            }
+            if tabbed { relink_button(ui); }
         });
         if !compact {
             lane_picker(ui);
         }
         ui.separator();
         let assets = &self.history.project.assets;
-        egui::ScrollArea::vertical().id_salt("editor-media-list").max_height(ui.available_height().max(1.0)).show_rows(ui, 35.0, assets.len(), |ui, rows| {
-            for asset in &assets[rows] {
-                let missing = self.availability.missing(asset.id);
-                let response = media_row(ui, asset, self.selected_asset == Some(asset.id), missing);
-                response.dnd_set_drag_payload(timeline::BinAsset(asset.id));
-                if response.clicked() || response.drag_started() { self.selected_asset = Some(asset.id); }
-                if response.double_clicked() && !missing { add = Some(asset.id); }
-                response.context_menu(|ui| {
-                    ui.set_max_width(320.0);
-                    let name = filename(&asset.path);
-                    let path = asset.path.display().to_string();
-                    ui.add(egui::Label::new(RichText::new(&name).strong()).wrap());
-                    ui.add(egui::Label::new(&path).wrap().selectable(true));
-                    if ui.button("Copy filename").clicked() { ui.ctx().copy_text(name); ui.close(); }
-                    if ui.button("Copy full path").clicked() { ui.ctx().copy_text(path); ui.close(); }
-                    if ui.add_enabled(self.relink_task.is_none(), egui::Button::new("Relink Media…")).clicked() {
-                        self.selected_asset = Some(asset.id); relink = Some(asset.id); ui.close();
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            egui::ScrollArea::vertical().id_salt("editor-media-list").max_height(ui.available_height().max(1.0))
+                .show_rows(ui, MEDIA_ROW_HEIGHT, assets.len(), |ui, rows| {
+                    for asset in &assets[rows] {
+                        let missing = self.availability.missing(asset.id);
+                        let response = media_row(ui, asset, self.selected_asset == Some(asset.id), missing);
+                        response.dnd_set_drag_payload(timeline::BinAsset(asset.id));
+                        if response.clicked() || response.drag_started() { self.selected_asset = Some(asset.id); }
+                        if response.double_clicked() && !missing { add = Some(asset.id); }
+                        response.context_menu(|ui| {
+                            ui.set_max_width(320.0);
+                            let name = filename(&asset.path);
+                            let path = asset.path.display().to_string();
+                            ui.add(egui::Label::new(RichText::new(&name).strong()).wrap());
+                            ui.add(egui::Label::new(&path).wrap().selectable(true));
+                            if ui.button("Copy filename").clicked() { ui.ctx().copy_text(name); ui.close(); }
+                            if ui.button("Copy full path").clicked() { ui.ctx().copy_text(path); ui.close(); }
+                            if ui.add_enabled(self.relink_task.is_none(), egui::Button::new("Relink Media…")).clicked() {
+                                self.selected_asset = Some(asset.id); relink = Some(asset.id); ui.close();
+                            }
+                        });
                     }
                 });
-            }
         });
 
         if let Some(id) = add { self.place_asset(id, add_position, None, ui.ctx()); }
@@ -1663,7 +1756,7 @@ fn media_row(ui: &mut Ui, asset: &Asset, selected: bool, missing: bool) -> egui:
         format!("{kind} · {}", clock(asset.info.duration))
     };
     let response = ui.push_id(asset.id, |ui| {
-        let size = egui::vec2(ui.available_width(), 35.0);
+        let size = egui::vec2(ui.available_width(), MEDIA_ROW_HEIGHT);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, format!("{name}, {meta}")));
         let painter = ui.painter_at(rect);

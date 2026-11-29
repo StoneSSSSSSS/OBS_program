@@ -18,6 +18,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod meter;
+
+pub(super) use meter::{MINI_WIDTH as MINI_METER_WIDTH, RAIL_WIDTH as MIX_METER_WIDTH};
+
 const PROXY_LENGTH: u64 = 12 * TICKS_PER_SECOND;
 const OPENING_PROXY_LENGTH: u64 = 4 * TICKS_PER_SECOND;
 const FINAL_SEEK_TAIL: u64 = 2 * TICKS_PER_SECOND;
@@ -164,6 +168,7 @@ pub(super) struct Preview {
     error: Option<String>,
     offline_source: Option<Id>,
     playing: bool,
+    mix_peak: [f32; 2],
     wait_seek: Option<(u64, Instant)>,
     next_thumb: Option<Instant>,
 }
@@ -183,6 +188,7 @@ impl Preview {
 
     pub(super) fn pause(&mut self) {
         self.playing = false;
+        self.mix_peak = [0.0; 2];
         if let Some(task) = &mut self.task { task.cancel(); }
         if let Some(player) = &self.player { player.set_paused(true); }
     }
@@ -234,6 +240,7 @@ impl Preview {
 
     pub(super) fn start(&mut self, ctx: &egui::Context, project: &Project, revision: u64, at: u64) {
         self.playing = true;
+        self.mix_peak = [0.0; 2];
         self.error = None;
         self.promote_proxy();
         if let Some((proxy, player)) = self.proxy.as_ref().zip(self.player.as_ref()) {
@@ -323,6 +330,7 @@ impl Preview {
                 });
                 if !waiting {
                     self.wait_seek = None;
+                    self.mix_peak = state.mix_peak;
                     *at = current;
                     if state.ended { self.pause(); }
                 }
@@ -446,6 +454,10 @@ impl Preview {
         } else {
             self.texture = Some(ctx.load_texture("clipvault-composed-preview", image, egui::TextureOptions::LINEAR));
         }
+    }
+
+    pub(super) fn mix_meter(&self, ui: &Ui, rect: Rect, mini: bool) {
+        meter::draw(ui, rect, self.mix_peak, mini);
     }
 
     pub(super) fn picture(&self, ui: &Ui, rect: Rect, project: &Project, accent: Color32, revision: u64, at: u64) {
@@ -581,6 +593,8 @@ pub(super) struct Export {
 }
 
 impl Export {
+    pub(super) fn has_status(&self) -> bool { self.task.is_some() || self.completed.is_some() }
+
     pub(super) fn idle(&self) -> bool { self.task.is_none() }
 
     pub(super) fn qa_saved(&mut self, path: PathBuf) { self.completed = Some(Ok(path)); }
