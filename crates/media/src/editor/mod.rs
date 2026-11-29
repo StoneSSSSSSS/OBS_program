@@ -30,6 +30,7 @@ use std::{
 use windows::{
     core::{HSTRING, PCWSTR},
     Foundation::{AsyncOperationProgressHandler, AsyncStatus, TimeSpan},
+    Graphics::Imaging::ImageStream,
     Media::{
         Editing::{
             BackgroundAudioTrack, MediaClip, MediaComposition, MediaTrimmingPreference,
@@ -165,6 +166,41 @@ pub fn probe(path: &Path) -> Result<AssetInfo> {
             }),
     };
     result.with_context(|| format!("Cannot import {}", path.display()))
+}
+
+/// Decodes a small source picture in memory for the replacement prompt.
+/// Call on a media worker. Composed timeline previews use a separate entry point.
+pub fn source_thumbnail(path: &Path, info: AssetInfo, max_edge: u32) -> Result<RgbaImage> {
+    ensure!(info.kind != AssetKind::Audio, "Audio has no source picture");
+    ensure!((1..=512).contains(&max_edge), "Invalid source picture size");
+    let _apartment = Apartment::enter()?;
+    let file = storage_file(path)?;
+    if info.kind == AssetKind::Image {
+        return stills::thumbnail(&file, max_edge);
+    }
+
+    let (width, height) = thumbnail_dimensions(info.width, info.height, max_edge)?;
+    let clip = MediaClip::CreateFromFileAsync(&file)?.get()?;
+    let duration = positive_ticks(clip.OriginalDuration()?)?.min(info.duration);
+    // Sample near the opening without walking the entire clip or sampling its end.
+    let at = (duration / 2).min(TICKS_PER_SECOND / 2);
+    let composition = MediaComposition::new()?;
+    composition.Clips()?.Append(&clip)?;
+    let thumbnail = composition.GetThumbnailAsync(
+        ticks(at)?, width as i32, height as i32, VideoFramePrecision::NearestFrame,
+    )?.get()?;
+    ensure!(thumbnail.Size()? <= 4 * 1024 * 1024, "The replacement picture is too large");
+    let image = read_thumbnail(&thumbnail)?;
+    ensure!(image.width() <= max_edge && image.height() <= max_edge, "Invalid source picture dimensions");
+    Ok(image)
+}
+
+fn thumbnail_dimensions(width: u32, height: u32, max_edge: u32) -> Result<(u32, u32)> {
+    ensure!(width > 0 && height > 0, "The source has no picture dimensions");
+    let largest = u64::from(width.max(height));
+    let edge = u64::from(max_edge).min(largest);
+    let scale = |size| ((u64::from(size) * edge + largest / 2) / largest).max(1) as u32;
+    Ok((scale(width), scale(height)))
 }
 
 /// The renderer stopped before publishing in response to a cancellation request.
@@ -668,12 +704,37 @@ fn thumbnail_winrt(project: &Project, at: u64, width: u32, height: u32) -> Resul
         Err(_) if past_source_picture(project, at) => return black_frame(project, at, width, height),
         Err(error) => return Err(error).context("Read the composed preview frame"),
     };
+    let mut frame = read_thumbnail(&image)?;
+    captions::draw_at(&mut frame, project, at)?;
+    Ok(frame)
+}
+
+fn read_thumbnail(image: &ImageStream) -> Result<RgbaImage> {
     let size = u32::try_from(image.Size()?).context("Preview frame is too large")?;
     let reader = DataReader::CreateDataReader(&image.GetInputStreamAt(0)?)?;
     ensure!(reader.LoadAsync(size)?.get()? == size, "The preview frame is incomplete");
     let mut bytes = vec![0; size as usize];
     reader.ReadBytes(&mut bytes)?;
-    let mut frame = image::load_from_memory(&bytes)?.to_rgba8();
-    captions::draw_at(&mut frame, project, at)?;
-    Ok(frame)
+    Ok(image::load_from_memory(&bytes)?.to_rgba8())
+}
+
+#[cfg(test)]
+#[test]
+fn source_thumbnail_preserves_still_aspect_and_leaves_no_staged_files() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join("comparison.png");
+    let mut source = RgbaImage::from_pixel(180, 300, image::Rgba([20, 140, 180, 255]));
+    for (_, y, pixel) in source.enumerate_pixels_mut() {
+        if y < 150 { *pixel = image::Rgba([240, 180, 20, 255]); }
+    }
+    source.save(&path)?;
+    let info = probe(&path)?;
+    let picture = source_thumbnail(&path, info, 120)?;
+    assert_eq!(picture.dimensions(), (72, 120));
+    let top = picture.get_pixel(36, 25);
+    let bottom = picture.get_pixel(36, 95);
+    assert!(top[0] > top[2] && bottom[2] > bottom[0]);
+    assert_eq!(fs::read_dir(scratch.path())?.count(), 1);
+    assert_eq!(image::open(path)?.to_rgba8(), source);
+    Ok(())
 }

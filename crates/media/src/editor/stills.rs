@@ -28,19 +28,37 @@ pub(super) fn probe(file: &StorageFile) -> Result<AssetInfo> {
     })
 }
 
-pub(super) fn decode(file: &StorageFile, canvas: Canvas, orientation: VisualTransform) -> Result<RgbaImage> {
-    let decoder = decoder(file)?;
-    let width = decoder.OrientedPixelWidth()?;
-    let height = decoder.OrientedPixelHeight()?;
-    let transform = BitmapTransform::new()?;
+fn decode_rgba(decoder: &BitmapDecoder, transform: &BitmapTransform, width: u32, height: u32) -> Result<RgbaImage> {
     let data = decoder.GetPixelDataTransformedAsync(
         BitmapPixelFormat::Rgba8,
         BitmapAlphaMode::Straight,
-        &transform,
+        transform,
         ExifOrientationMode::RespectExifOrientation,
         ColorManagementMode::ColorManageToSRgb,
     )?.get()?.DetachPixelData()?;
-    let image = RgbaImage::from_raw(width, height, data.to_vec()).context("Invalid decoded image dimensions")?;
+    RgbaImage::from_raw(width, height, data.to_vec()).context("Invalid decoded image dimensions")
+}
+
+pub(super) fn thumbnail(file: &StorageFile, max_edge: u32) -> Result<RgbaImage> {
+    let decoder = decoder(file)?;
+    let width = decoder.PixelWidth()?;
+    let height = decoder.PixelHeight()?;
+    let (scaled_width, scaled_height) = super::thumbnail_dimensions(width, height, max_edge)?;
+    let transform = BitmapTransform::new()?;
+    transform.SetScaledWidth(scaled_width)?;
+    transform.SetScaledHeight(scaled_height)?;
+    let (output_width, output_height) = if decoder.OrientedPixelWidth()? == width {
+        (scaled_width, scaled_height)
+    } else {
+        (scaled_height, scaled_width)
+    };
+    decode_rgba(&decoder, &transform, output_width, output_height)
+}
+
+pub(super) fn decode(file: &StorageFile, canvas: Canvas, orientation: VisualTransform) -> Result<RgbaImage> {
+    let decoder = decoder(file)?;
+    let image = decode_rgba(&decoder, &BitmapTransform::new()?,
+        decoder.OrientedPixelWidth()?, decoder.OrientedPixelHeight()?)?;
     let image = super::visual_transforms::image(image, orientation);
     let (width, height) = image.dimensions();
     if let Framing::Fill { horizontal, vertical } = orientation.framing {

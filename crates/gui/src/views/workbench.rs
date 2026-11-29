@@ -7,6 +7,7 @@ mod music_audition;
 mod portable;
 mod preview;
 mod recovery;
+mod relink_review;
 mod timeline;
 mod title_monitor;
 
@@ -233,6 +234,7 @@ struct PendingRelink {
     id: Id,
     original: PathBuf,
     replacement: RelinkReplacement,
+    picture: relink_review::Picture,
 }
 
 pub struct Workbench {
@@ -1565,7 +1567,8 @@ impl Workbench {
                     match self.history.project.validate_relink(id, &replacement.path, replacement.info) {
                         Ok(()) => {
                             self.notice = None;
-                            self.pending_relink = Some(PendingRelink { id, original, replacement, already_used });
+                            let picture = relink_review::Picture::start(ctx, &replacement.path, replacement.info);
+                            self.pending_relink = Some(PendingRelink { id, original, replacement, already_used, picture });
                         }
                         Err(error) => self.notice = Some(Notice::Error(format!("{error:#}"))),
                     }
@@ -1600,45 +1603,20 @@ impl Workbench {
     fn relink_prompt(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.replace.is_some() || self.generator.is_some() || self.captions.open
             || self.seek_input.is_some() || self.error_details.is_some() { return; }
-        let Some(pending) = self.pending_relink.as_ref() else { return; };
+        let Some(pending) = &mut self.pending_relink else { return; };
         let id = pending.id;
-        if !self.relink_source_matches(id, &pending.original) {
+        let Some(original) = self.history.project.asset(id).filter(|asset| asset.path == pending.original) else {
             self.pending_relink = None;
             return;
-        }
-        let mut retry = false;
-        let mut confirm = false;
-        let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::unique("editor-duplicate-relink")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 48.0).clamp(240.0, 395.0));
-            ui.heading(if pending.already_used { "Replacement already in use" } else { "Check this replacement" });
-            let original = self.history.project.asset(id).expect("source still matches");
-            for (label, path, info) in [
-                ("Original source", &pending.original, original.info),
-                ("Replacement file", &pending.replacement.path, pending.replacement.info),
-            ] {
-                ui.label(label);
-                ui.add(egui::Label::new(RichText::new(filename(path)).strong()).wrap())
-                    .on_hover_text(path.display().to_string());
-                ui.small(relink_description(info));
+        };
+        match relink_review::show(ctx, pending, original.info) {
+            Some(relink_review::Decision::Accept) => self.confirm_relink(ctx),
+            Some(relink_review::Decision::Retry) => {
+                self.pending_relink = None;
+                self.relink(id, frame, ctx);
             }
-            if pending.already_used {
-                ui.label("The replacement already serves another Media Bin item.");
-            } else {
-                ui.label("The filename or media properties differ. Check that this is the intended source.");
-            }
-            ui.horizontal_wrapped(|ui| {
-                retry = ui.button("Choose Another File…").clicked();
-                cancel = ui.button("Cancel").clicked();
-                let accept = if pending.already_used { "Use for Both" } else { "Use Replacement" };
-                confirm = ui.button(accept).clicked();
-            });
-        });
-        if confirm {
-            self.confirm_relink(ctx);
-        } else if retry || cancel || modal.should_close() {
-            self.pending_relink = None;
-            if retry { self.relink(id, frame, ctx); }
+            Some(relink_review::Decision::Cancel) => self.pending_relink = None,
+            None => {}
         }
     }
 
