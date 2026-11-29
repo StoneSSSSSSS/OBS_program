@@ -35,7 +35,7 @@ struct Track {
 }
 
 pub struct FlatWriter {
-    tmp_path: PathBuf,
+    destination_existed: bool,
     tmp: BufWriter<File>,
     data_len: u64,
     tracks: Vec<Track>,
@@ -45,13 +45,18 @@ pub struct FlatWriter {
     movie_timescale: u32,
 }
 
+fn destination_folder(path: &Path) -> io::Result<PathBuf> {
+    path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()
+}
+
 impl FlatWriter {
     /// Start writing; `dest` is only created by [`FlatWriter::finish`].
     pub fn new(dest: &Path, tracks: &[TrackSpec], created_unix_s: u64) -> io::Result<FlatWriter> {
-        let tmp_path = dest.with_extension("cvpart");
-        let tmp = BufWriter::with_capacity(1 << 20, File::create(&tmp_path)?);
+        let folder = destination_folder(dest)?;
+        let destination_existed = dest.try_exists()?;
+        let tmp = BufWriter::with_capacity(1 << 20, tempfile::tempfile_in(folder)?);
         Ok(FlatWriter {
-            tmp_path,
+            destination_existed,
             tmp,
             data_len: 0,
             tracks: tracks.iter().map(|s| Track { spec: s.clone(), samples: Vec::new(), chunks: Vec::new(), edit: None, preserved_timing: None }).collect(),
@@ -116,7 +121,6 @@ impl FlatWriter {
     /// Write the final file. Tracks without samples are dropped.
     pub fn finish(mut self, dest: &Path, meta: Option<&[u8]>) -> io::Result<u64> {
         self.tmp.flush()?;
-        drop(self.tmp);
         self.tracks.retain(|t| !t.samples.is_empty());
         let mut head = Buf::default();
         write_ftyp(&mut head, false);
@@ -151,11 +155,14 @@ impl FlatWriter {
             head.u32((self.data_len + 8) as u32);
             head.bytes(b"mdat");
         }
-        let out_tmp = dest.with_extension("cvwrite");
+        let folder = destination_folder(dest)?;
+        let name = dest.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing MP4 filename"))?;
+        let target = folder.join(name);
+        let mut completed = tempfile::NamedTempFile::new_in(folder)?;
         {
-            let mut out = BufWriter::with_capacity(1 << 20, File::create(&out_tmp)?);
+            let mut out = BufWriter::with_capacity(1 << 20, completed.as_file_mut());
             out.write_all(&head.0)?;
-            let mut src = File::open(&self.tmp_path)?;
+            let src = self.tmp.get_mut();
             src.seek(SeekFrom::Start(0))?;
             let mut buf = vec![0u8; 1 << 20];
             loop {
@@ -166,20 +173,19 @@ impl FlatWriter {
                 out.write_all(&buf[..n])?;
             }
             out.flush()?;
-            out.get_ref().sync_all().ok();
+            out.get_ref().sync_all()?;
         }
-        let _ = std::fs::remove_file(&self.tmp_path);
-        if dest.exists() {
-            std::fs::remove_file(dest)?;
+        if self.destination_existed {
+            completed.persist(target)?;
+        } else {
+            completed.persist_noclobber(target)?;
         }
-        std::fs::rename(&out_tmp, dest)?;
         Ok(head.len() as u64 + self.data_len)
     }
 
     /// Throw away the partial output.
     pub fn abort(self) {
-        drop(self.tmp);
-        let _ = std::fs::remove_file(&self.tmp_path);
+        drop(self); // Closing the anonymous temporary file discards it.
     }
 }
 

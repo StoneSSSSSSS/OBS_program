@@ -7,6 +7,62 @@ use std::process::Command;
 const SPS: [u8; 27] = [0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C, 0x60, 0xC6, 0x58];
 const PPS: [u8; 6] = [0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
 
+#[test]
+fn simultaneous_flat_writes_keep_other_files_intact() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let movie = folder.path().join("holiday.mp4");
+    let other_part = movie.with_extension("cvpart");
+    let other_write = movie.with_extension("cvwrite");
+    std::fs::write(&other_part, b"existing partial")?;
+    std::fs::write(&other_write, b"existing work")?;
+    let specs = tracks();
+    let mut first = FlatWriter::new(&movie, &specs[..1], 0)?;
+    let mut second = FlatWriter::new(&movie, &specs[..1], 0)?;
+    for (writer, bytes) in [(&mut first, &b"first"[..]), (&mut second, &b"second"[..])] {
+        writer.add(0, &SampleRef { data: bytes, duration: 3000, sync: true, cts: 0 })?;
+    }
+    assert_eq!(std::fs::read(&other_part)?, b"existing partial");
+    first.finish(&movie, None)?;
+    let before = std::fs::read(&movie)?;
+    assert!(second.finish(&movie, None).is_err(), "the second writer must preserve the first delivery");
+    assert_eq!(std::fs::read(&movie)?, before);
+    assert_eq!(std::fs::read(&other_write)?, b"existing work");
+    let check = Mp4Reader::open(&movie)?;
+    assert_eq!(check.read(&check.samples(0, 0, 3000)?[0])?, b"first");
+    let edit = FlatWriter::new(&movie, &specs[..1], 0)?;
+    edit.abort();
+    assert_eq!(std::fs::read(&movie)?, before);
+    assert_eq!(std::fs::read_dir(folder.path())?.count(), 3);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_mp4_replacement_preserves_the_existing_movie_and_can_retry() -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir()?;
+    let folder = (0..5).fold(root.path().to_owned(), |path, _| path.join("long export folder ".repeat(3).trim()));
+    std::fs::create_dir_all(&folder)?;
+    let movie = folder.join("Screening.mp4");
+    std::fs::write(&movie, b"prior approved delivery")?;
+    let locked = std::fs::OpenOptions::new().read(true).share_mode(1).open(&movie)?;
+    let specs = tracks();
+    let deliver = || -> std::io::Result<u64> {
+        let mut writer = FlatWriter::new(&movie, &specs[..1], 0)?;
+        writer.add(0, &SampleRef { data: b"finished picture", duration: 3000, sync: true, cts: 0 })?;
+        writer.finish(&movie, None)
+    };
+    assert!(deliver().is_err());
+    assert_eq!(std::fs::read(&movie)?, b"prior approved delivery");
+    assert_eq!(std::fs::read_dir(&folder)?.count(), 1);
+    drop(locked);
+    assert!(deliver()? > 0);
+    let check = Mp4Reader::open(&movie)?;
+    assert_eq!(check.read(&check.samples(0, 0, 3000)?[0])?, b"finished picture");
+    assert_eq!(std::fs::read_dir(&folder)?.count(), 1);
+    Ok(())
+}
+
 fn tracks() -> Vec<TrackSpec> {
     vec![
         TrackSpec {
