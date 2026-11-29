@@ -52,6 +52,25 @@ try {
 }
 ```
 
+## Check a mixed-rate scoreboard export
+
+Use the generated editor review kit. In a 1080 × 1920, 24 fps project, leave framing on Fit and arrange these four shots in order.
+
+| Shot | Source interval or still duration |
+| --- | --- |
+| Landscape alignment.png | 1.500 seconds |
+| Court wide.mp4 | From 1.250 to 6.500 seconds |
+| Frame counter.mp4 | From 0.000 to 4.000 seconds |
+| Portrait alignment.png | 1.750 seconds |
+
+Keep the embedded camera audio at its original level and export an MP4. The expected length is 12.500 seconds. Supply the generated input directory, the exported movie and a local FFmpeg executable to the independent checker.
+
+```powershell
+python -B scripts/check-scoreboard-cadence.py --ffmpeg "$ffmpeg" --inputs "$inputs" --movie "$movie"
+```
+
+The checker verifies the 24 fps timestamps, reads the numbers on the 222 moving pictures and compares the camera audio against the original trim. A failure lists the one-based project frame, the decoded source number and the expected source number. FFmpeg is used here to check the test output independently. ClipVault users can record and edit with the portable app.
+
 ## Edge-case review
 
 A separate reviewer can keep its earlier notes. Exercise an empty sequence, invalid trim, repeated source, missing or unsupported media, a destination collision, a cancelled export, a failed save, a long filename, a narrow window and keyboard focus in text fields. Check that a failed operation leaves existing files intact and can be retried. Report each case as passed, failed or untested with its evidence.
