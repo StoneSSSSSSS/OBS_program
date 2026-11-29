@@ -8,6 +8,7 @@ use crate::theme;
 use anyhow::Context as _;
 use cv_core::editor::{Asset, AssetKind, AudioFade, Id, Project, Sound, SoundRole, Source, Span, TICKS_PER_SECOND};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
+use std::{borrow::Cow, collections::HashMap};
 
 const TICK_HEIGHT: f32 = 28.0;
 const CARD_MARGIN: i8 = 8;
@@ -34,7 +35,15 @@ pub(super) fn height_for_tracks(ui: &Ui, portrait: bool, text_rows: usize, track
         + captions + if compact { 1.0 } else { 5.0 }
 }
 const LANE_HEIGHT: f32 = 35.0;
+const MIN_LANE_HEIGHT: f32 = 24.0;
 const ROLES: [SoundRole; 3] = [SoundRole::Music, SoundRole::Voice, SoundRole::Effect];
+
+fn track_viewport(available: f32, spacing: f32) -> (f32, f32) {
+    let gaps = 3.0 * spacing;
+    let row_height = ((available - gaps - 2.0) / 4.0).clamp(MIN_LANE_HEIGHT, LANE_HEIGHT);
+    let height = (4.0 * row_height + gaps + 2.0).min(available.max(row_height));
+    (row_height, height)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct BinAsset(pub Id);
@@ -101,11 +110,11 @@ struct Item {
 }
 
 impl Item {
-    fn sound(sound: &Sound, asset: &Asset, rgb: Color32) -> Self {
+    fn sound(sound: &Sound, asset: &Asset, rgb: Color32, repeated: bool) -> Self {
         Self {
             selection: Selection::Sound(sound.id), at: sound.at, range: sound.range, limit: asset.info.duration,
             label: filename(&asset.path), rgb,
-            audio: Some(AudioItem { asset: sound.asset, gain: sound.gain, fade: sound.audio_fade }),
+            audio: Some(AudioItem { asset: sound.asset, gain: sound.gain, fade: sound.audio_fade, repeated }),
         }
     }
 }
@@ -115,6 +124,7 @@ struct AudioItem {
     asset: Id,
     gain: f64,
     fade: Option<AudioFade>,
+    repeated: bool,
 }
 
 struct Lane {
@@ -393,18 +403,16 @@ impl Workbench {
         let mut select = None;
         let mut committed = None;
         let reveal_item = self.timeline.reveal_item.take();
-        let step = LANE_HEIGHT + ui.spacing().item_spacing.y;
-        let four_rows = 4.0 * step - ui.spacing().item_spacing.y + 2.0;
-        // The surrounding workbench can clip the bottom of this scroll area.
+        // Size tracks from the clipped viewport, regardless of which roles contain media.
         let available = ui.clip_rect().bottom() - ui.next_widget_position().y - f32::from(CARD_MARGIN);
-        let visible_height = four_rows.min(available.max(LANE_HEIGHT));
+        let (row_height, visible_height) = track_viewport(available, ui.spacing().item_spacing.y);
         egui::ScrollArea::vertical().id_salt("editor-track-scroll").max_height(visible_height)
-            .min_scrolled_height(LANE_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+            .min_scrolled_height(row_height).auto_shrink([false, true]).show(ui, |ui| {
                 // Use the ruler's horizontal transform for every lane, including when the rows scroll vertically.
                 let board_right = axis.right().min(ui.clip_rect().right());
                 for (lane_index, lane) in lanes.into_iter().enumerate() {
                     for (row_index, row) in lane.rows.into_iter().enumerate() {
-                        let (track, _) = ui.allocate_exact_size(egui::vec2(width, LANE_HEIGHT), Sense::hover());
+                        let (track, _) = ui.allocate_exact_size(egui::vec2(width, row_height), Sense::hover());
                         if reveal_item.is_some_and(|selected| row.iter().any(|item| item.selection == selected)) {
                             ui.scroll_to_rect(track, None);
                         }
@@ -438,7 +446,8 @@ impl Workbench {
                                 .intersect(content);
                             if !rect.is_positive() || rect.width() < 0.5 { continue; }
                             let id = ui.make_persistent_id(("editor-item", item.selection.id()));
-                            let clip = ui.interact(rect, id, Sense::click_and_drag());
+                            let target = rect.expand2(egui::vec2(0.0, (MIN_LANE_HEIGHT - rect.height()).max(0.0) * 0.5));
+                            let clip = ui.interact(target.intersect(content), id, Sense::click_and_drag());
                             let selected = self.selected == Some(item.selection);
                             let sound_details = item.audio.map(|audio| sound_summary(item.at, audio.gain, &item.label));
                             clip.widget_info(|| egui::WidgetInfo::selected(
@@ -490,7 +499,8 @@ impl Workbench {
                                     }
                                 }
                             }
-                            let waveform = item.audio.filter(|_| rect.width() >= 4.0 && ui.clip_rect().intersects(rect))
+                            let waveform_room = rect.height() >= 22.0 || rect.width() < 14.0;
+                            let waveform = item.audio.filter(|_| waveform_room && rect.width() >= 4.0 && ui.clip_rect().intersects(rect))
                                 .and_then(|sound| self.history.project.asset(sound.asset))
                                 .filter(|asset| asset.info.kind == AssetKind::Audio && !self.availability.missing(asset.id))
                                 .and_then(|asset| self.timeline.waves.visible(&asset.path, asset.info.duration));
@@ -629,14 +639,20 @@ impl Workbench {
         let Some(selection) = self.selected else { return; };
         let at = match selection { Selection::Shot(_) => self.snap(self.playhead), Selection::Sound(_) => self.playhead };
         if let Some(id) = self.change(ctx, |project| project.split(selection.id(), at)) {
-            self.selected = Some(match selection { Selection::Shot(_) => Selection::Shot(id), Selection::Sound(_) => Selection::Sound(id) });
+            match selection {
+                Selection::Shot(_) => self.selected = Some(Selection::Shot(id)),
+                Selection::Sound(_) => self.select_added_sound(id, ctx),
+            }
         }
     }
 
     fn duplicate(&mut self, ctx: &egui::Context) {
         let Some(selection) = self.selected else { return; };
         if let Some(id) = self.change(ctx, |project| project.duplicate(selection.id())) {
-            self.selected = Some(match selection { Selection::Shot(_) => Selection::Shot(id), Selection::Sound(_) => Selection::Sound(id) });
+            match selection {
+                Selection::Shot(_) => self.selected = Some(Selection::Shot(id)),
+                Selection::Sound(_) => self.select_added_sound(id, ctx),
+            }
         }
     }
 
@@ -680,12 +696,25 @@ impl Workbench {
         self.jump_to_time(target, ctx);
     }
 
-    fn jump_to_time(&mut self, target: u64, ctx: &egui::Context) {
+    pub(super) fn select_added_sound(&mut self, id: Id, ctx: &egui::Context) {
+        self.selected = Some(Selection::Sound(id));
+        self.timeline.reveal_item = self.selected;
+        if let Some(at) = self.history.project.sounds.iter().find(|sound| sound.id == id).map(|sound| sound.at) {
+            self.reveal_time(at);
+        }
+        ctx.request_repaint();
+    }
+
+    fn reveal_time(&mut self, target: u64) {
         if let Some(window) = self.timeline.window.as_mut() {
             if target < window.start || target >= window.start.saturating_add(window.span) {
                 window.start = target.saturating_sub(window.span / 3).min(self.history.project.duration().saturating_sub(window.span));
             }
         }
+    }
+
+    fn jump_to_time(&mut self, target: u64, ctx: &egui::Context) {
+        self.reveal_time(target);
         self.seek(target, ctx);
     }
 }
@@ -705,8 +734,12 @@ fn shot_name(project: &Project, source: &Source) -> String {
 }
 
 fn sound_summary(at: u64, gain: f64, name: &str) -> String {
-    let gain = egui::emath::format_with_decimals_in_range(gain * 100.0, 0..=1);
-    format!("{} · {gain}% · {name}", precise_clock(at))
+    format!("{} · {} · {name}", precise_clock(at), gain_label(gain))
+}
+
+fn gain_label(gain: f64) -> String {
+    let percent = egui::emath::format_with_decimals_in_range(gain * 100.0, 0..=1);
+    format!("{percent}%")
 }
 
 fn lanes(project: &Project) -> Vec<Lane> {
@@ -728,6 +761,10 @@ fn lanes(project: &Project) -> Vec<Lane> {
         item
     }).collect();
     let mut result = vec![Lane { role: None, rows: vec![video] }];
+    let mut occurrences = HashMap::new();
+    for sound in &project.sounds {
+        *occurrences.entry(sound.asset).or_insert(0) += 1;
+    }
     for (role, rgb) in ROLES.into_iter().zip([Color32::from_gray(82), Color32::from_gray(67), Color32::from_gray(94)]) {
         let mut items = project.sounds.iter().filter(|sound| sound.role == role).collect::<Vec<_>>();
         items.sort_by_key(|sound| (sound.at, sound.id));
@@ -737,7 +774,8 @@ fn lanes(project: &Project) -> Vec<Lane> {
             let index = rows.iter().position(|row| row.last().is_none_or(|last| last.at.saturating_add(last.range.len()) <= sound.at))
                 .unwrap_or(rows.len());
             if rows.len() == index { rows.push(Vec::new()); }
-            rows[index].push(Item::sound(sound, asset, rgb));
+            let repeated = occurrences.get(&sound.asset).is_some_and(|count| *count > 1);
+            rows[index].push(Item::sound(sound, asset, rgb, repeated));
         }
         result.push(Lane { role: Some(role), rows });
     }
@@ -797,6 +835,31 @@ fn paint_track(ui: &Ui, track: Rect, content: Rect, label: &str, row: usize, emp
     }
 }
 
+fn item_label(item: &Item, fits: impl Fn(&str) -> bool) -> Cow<'_, str> {
+    let name = item.label.as_str();
+    let Some(audio) = item.audio else { return Cow::Borrowed(name); };
+    let stem = std::path::Path::new(name).file_stem().and_then(|name| name.to_str()).unwrap_or(name);
+    if audio.gain != 1.0 {
+        let gain = gain_label(audio.gain);
+        for base in [name, stem] {
+            let label = format!("{base} · {gain}");
+            if fits(&label) { return Cow::Owned(label); }
+        }
+        if (audio.repeated || (!fits(name) && !fits(stem))) && fits(&gain) {
+            return Cow::Owned(gain);
+        }
+    }
+    if fits(name) { return Cow::Borrowed(name); }
+    if audio.repeated {
+        let start = egui::emath::format_with_decimals_in_range(super::seconds(item.at), 0..=2);
+        let start = format!("{start}s");
+        let label = format!("{stem} · {start}");
+        if fits(&label) { return Cow::Owned(label); }
+        if fits(&start) { return Cow::Owned(start); }
+    }
+    Cow::Borrowed(stem)
+}
+
 fn paint_item(
     ui: &Ui,
     rect: Rect,
@@ -814,21 +877,18 @@ fn paint_item(
     }
     if rect.width() >= 14.0 {
         let color = if theme::on_fill(item.rgb) == Color32::WHITE { Color32::WHITE } else { Color32::BLACK };
-        let mut label = item.label.as_str();
         let font = FontId::proportional(12.0);
-        let padding = if rect.width() < 70.0 { 3.0 } else { 6.0 };
+        let handles = selected && rect.width() >= 35.0;
+        let padding = if rect.width() >= 70.0 { 6.0 } else if handles { 5.0 } else { 3.0 };
         let available = rect.width() - 2.0 * padding;
-        if matches!(item.selection, Selection::Sound(_))
-            && painter.layout_no_wrap(label.to_owned(), font.clone(), color).size().x > available {
-            label = std::path::Path::new(label).file_stem().and_then(|name| name.to_str()).unwrap_or(label);
-        }
-        let mut text = egui::text::LayoutJob::simple(label.to_owned(), font, color, available);
+        let label = item_label(item, |text| painter.layout_no_wrap(text.to_owned(), font.clone(), color).size().x <= available);
+        let mut text = egui::text::LayoutJob::simple(label.into_owned(), font, color, available);
         text.wrap.max_rows = 1;
         text.wrap.break_anywhere = true;
         let galley = painter.layout_job(text);
         let y = if waveform.is_some() { rect.top() + 1.0 } else { rect.center().y - galley.size().y * 0.5 };
         painter.galley(Pos2::new(rect.left() + padding, y), galley, color);
-        if selected && rect.width() >= 35.0 {
+        if handles {
             for x in [rect.left() + 3.5, rect.right() - 3.5] {
                 painter.line_segment([Pos2::new(x, rect.center().y - 6.0), Pos2::new(x, rect.center().y + 6.0)], Stroke::new(2.5, accent));
             }
@@ -910,7 +970,7 @@ mod picker_tests {
         let mut time = 0.0;
         let mut draw = |editor: &mut Workbench| {
             time += 1.0 / 60.0;
-            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 148.0));
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 112.0));
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
                 editor.board(ui, 6 * TICKS_PER_SECOND, Color32::WHITE);
             });
@@ -922,6 +982,75 @@ mod picker_tests {
         editor.timeline.reveal_item = Some(Selection::Sound(effect));
         assert!((0..30).any(|_| draw(&mut editor)), "Effects should be visible within half a second of selection");
         assert!(editor.timeline.reveal_item.is_none());
+    }
+
+    #[test]
+    fn track_height_fits_four_rows_when_possible_and_stops_at_the_minimum() {
+        for (available, expected_height) in [(84.0, 24.0), (124.0, 24.5), (152.0, 31.5), (200.0, 35.0)] {
+            let (row_height, viewport) = track_viewport(available, 8.0);
+            assert_eq!(row_height, expected_height);
+            assert!(viewport <= available);
+            assert_eq!(viewport >= 4.0 * row_height + 24.0, available >= 120.0);
+        }
+        assert_eq!(track_viewport(8.0, 8.0), (24.0, 24.0));
+    }
+
+    #[test]
+    fn media_bin_sound_add_reveals_its_row_and_keeps_the_playhead() {
+        let mut editor = Workbench::default();
+        editor.history.project.color([55; 3], 11 * TICKS_PER_SECOND).unwrap();
+        let source = editor.history.project.import("Soft cue.wav".into(), cv_core::editor::AssetInfo {
+            kind: AssetKind::Audio, fps_milli: None, duration: TICKS_PER_SECOND / 2, width: 0, height: 0,
+        }).unwrap();
+        editor.bin_lanes.choose(source, SoundRole::Effect);
+        editor.timeline.window = Some(Window { start: 5 * TICKS_PER_SECOND, span: 3 * TICKS_PER_SECOND });
+        editor.playhead = 6 * TICKS_PER_SECOND;
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, theme::TEXT, 1.0);
+
+        editor.place_asset(source, Some(TICKS_PER_SECOND), None, &ctx);
+        let sound = &editor.history.project.sounds[0];
+        assert_eq!(sound.role, SoundRole::Effect);
+        assert!(editor.selected == Some(Selection::Sound(sound.id)));
+        assert!(editor.timeline.reveal_item == editor.selected);
+        assert_eq!(editor.timeline.window.as_ref().unwrap().start, 0);
+        assert_eq!(editor.playhead, 6 * TICKS_PER_SECOND);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 180.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            editor.board(ui, 11 * TICKS_PER_SECOND, Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if shape.clip_rect.contains_rect(text.visual_bounding_rect()) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        for label in ["Video", "Music", "Voice", "Effects"] {
+            assert!(labels.contains(&label), "missing {label} in {labels:?}");
+        }
+        assert_eq!(labels.iter().filter(|&&label| label == "Drop audio here").count(), 2);
+        assert!(editor.timeline.reveal_item.is_none());
+    }
+
+    #[test]
+    fn short_sound_repeats_show_start_or_adjusted_gain() {
+        let mut project = Project::default();
+        project.color([55; 3], 11 * TICKS_PER_SECOND).unwrap();
+        let source = project.import("Soft cue.wav".into(), cv_core::editor::AssetInfo {
+            kind: AssetKind::Audio, fps_milli: None, duration: TICKS_PER_SECOND / 2, width: 0, height: 0,
+        }).unwrap();
+        for start in [TICKS_PER_SECOND, 9 * TICKS_PER_SECOND / 2, 8 * TICKS_PER_SECOND] {
+            project.add_sound(source, SoundRole::Effect, start).unwrap();
+        }
+        project.sounds[1].gain = 0.5;
+        let lanes = lanes(&project);
+        let effects = &lanes.last().unwrap().rows[0];
+        let narrow: Vec<_> = effects.iter().map(|item| item_label(item, |text| text.len() <= 4)).collect();
+        assert_eq!(narrow, ["1s", "50%", "8s"]);
+        assert_eq!(item_label(&effects[0], |_| true), "Soft cue.wav");
+        assert_eq!(item_label(&effects[1], |_| true), "Soft cue.wav · 50%");
+        assert_eq!(sound_summary(effects[1].at, 0.5, &effects[1].label), "00:04.500 · 50% · Soft cue.wav");
     }
 
     #[test]

@@ -49,7 +49,7 @@ impl Workbench {
             self.close_waveform(ui.ctx());
             return;
         };
-        let item = Item::sound(sound, asset, theme::SURFACE3);
+        let item = Item::sound(sound, asset, theme::SURFACE3, false);
         let duration = self.history.project.duration();
 
         let close = ui.horizontal_wrapped(|ui| {
@@ -366,7 +366,7 @@ mod tests {
         })?;
         project.add_sound(asset, SoundRole::Music, SECOND)?;
         project.sounds[0].range = Span { start: SECOND / 2, end: 7 * SECOND / 4 };
-        let item = Item::sound(&project.sounds[0], project.asset(asset).unwrap(), theme::SURFACE3);
+        let item = Item::sound(&project.sounds[0], project.asset(asset).unwrap(), theme::SURFACE3, false);
         let ctx = egui::Context::default();
         editor.open_waveform(&item, SECOND, &ctx);
         assert!(editor.waveform_open());

@@ -1634,7 +1634,7 @@ impl Workbench {
                 let at = at.unwrap_or(self.playhead);
                 if let Some(sound_id) = self.change(ctx, |project| project.add_sound(id, role, at)) {
                     self.bin_lanes.choose(id, role);
-                    self.selected = Some(Selection::Sound(sound_id));
+                    self.select_added_sound(sound_id, ctx);
                 }
             }
             (_, Some(_)) => self.notice = Some(Notice::Error("Drop video and images on the Video lane".into())),
