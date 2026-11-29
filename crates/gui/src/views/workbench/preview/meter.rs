@@ -7,7 +7,7 @@ const FLOOR: f32 = -60.0;
 
 pub(super) fn draw(ui: &Ui, rect: Rect, peak: [f32; 2], mini: bool) {
     let db = peak.map(|sample| 20.0 * sample.log10());
-    let response = ui.interact(rect, ui.id().with("editor-mix-meter"), Sense::hover());
+    let response = ui.interact(rect, ui.scope_id().with("editor-mix-meter"), Sense::hover());
     response.on_hover_ui_at_pointer(|ui| {
         let level = |db: f32| if db.is_finite() { format!("{db:.1}") } else { "−∞".into() };
         ui.label(format!("Stereo mix peak (dBFS)\nL {}   R {}", level(db[0]), level(db[1])));
@@ -33,9 +33,9 @@ pub(super) fn draw(ui: &Ui, rect: Rect, peak: [f32; 2], mini: bool) {
         painter.rect_filled(track, 2.0, theme::SURFACE3);
         let top = level_y(db);
         for (lo, hi, color) in [
-            (FLOOR, -6.0, Color32::from_rgb(73, 190, 132)),
-            (-6.0, -1.0, Color32::from_rgb(231, 173, 81)),
-            (-1.0, 0.0, Color32::from_rgb(231, 92, 92)),
+            (FLOOR, -6.0, Color32::from_gray(156)),
+            (-6.0, -1.0, Color32::from_gray(207)),
+            (-1.0, 0.0, Color32::from_gray(248)),
         ] {
             let bottom = level_y(lo);
             let top = top.max(level_y(hi));

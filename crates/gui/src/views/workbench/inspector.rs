@@ -208,6 +208,8 @@ impl Workbench {
         if let Some(error) = &state.validation_error {
             ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap());
         }
+        // Keep the thumb visible when there are more Inspector fields below the fold.
+        ui.spacing_mut().scroll.floating = false;
         let kinetic = &mut ui.spacing_mut().scroll.kinetic;
         kinetic.decay_time = 0.0;
         kinetic.rubber_band = false;

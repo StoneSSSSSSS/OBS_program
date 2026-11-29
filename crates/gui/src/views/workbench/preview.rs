@@ -181,6 +181,10 @@ impl Preview {
             && (self.serial.is_none() || self.proxy.as_ref().is_none_or(|proxy| at >= proxy.span.end))
     }
 
+    pub(super) fn preparation_progress(&self) -> Option<f32> {
+        self.task.as_ref().filter(|task| !task.cancelled).map(|task| task.worker.control.progress())
+    }
+
     pub(super) fn playing_frame_time(&self, revision: u64) -> Option<u64> {
         self.displayed.filter(|&(frame_revision, _)| self.playing && frame_revision == revision)
             .map(|(_, at)| at)

@@ -358,11 +358,18 @@ impl Workbench {
             self.preview.poll(ui.ctx(), &self.history.project, self.revision, &mut self.playhead, &mut self.availability);
         }
 
+        let mut activity_in_header = false;
         ui.horizontal_wrapped(|ui| {
             ui.heading("Editor");
             ui.separator();
             ui.selectable_value(&mut self.tab, Tab::Workbench, "Workbench");
             ui.selectable_value(&mut self.tab, Tab::Wiki, "Wiki");
+            activity_in_header = self.tab == Tab::Workbench && ui.ctx().viewport_rect().height() < 430.0
+                && ui.available_rect_before_wrap().width() >= 74.0;
+            if activity_in_header {
+                let mut rows = self.output_rows().into_iter().flatten().peekable();
+                if rows.peek().is_some() { self.activity_menu(ui, frame, rows); }
+            }
         });
         ui.add_space(5.0);
         if self.tab == Tab::Wiki {
@@ -387,7 +394,7 @@ impl Workbench {
         {
             self.focused_preview(ui, ctx.accent, !short);
         } else {
-            self.editing_layout(ui, frame, ctx.accent);
+            self.editing_layout(ui, frame, ctx.accent, activity_in_header);
         }
 
         if self.seek_input.is_none() { self.shortcuts(ui, frame); }
@@ -436,7 +443,7 @@ impl Workbench {
         }
     }
 
-    fn editing_layout(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
+    fn editing_layout(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32, activity_in_header: bool) {
         self.commands(ui, frame);
         let compact = ui.available_width() < COMPACT_WIDTH;
         let expanded_portrait = self.preview_expanded && self.uses_portrait_workspace(ui);
@@ -450,7 +457,7 @@ impl Workbench {
                 }
             });
         }
-        self.output_status(ui, frame);
+        if !activity_in_header { self.output_status(ui, frame); }
         ui.add_space(6.0);
         if expanded_portrait {
             self.portrait_workspace(ui, frame, accent);
@@ -539,19 +546,29 @@ impl Workbench {
         });
     }
 
-    fn output_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        // Notices share a single row so a save or export result never moves the tools below.
-        let primary_notice = self.imports.is_some() || self.relink_task.is_some()
-            || self.notice.as_ref().is_some_and(|notice| !matches!(notice, Notice::Info(_)));
+    fn output_rows(&self) -> [Option<OutputRow>; 5] {
         let collection_conflict = self.collection.has_conflict() && self.export.idle();
-        let mut rows = [
+        let primary_notice = self.imports.is_some() || self.relink_task.is_some()
+            || self.notice.as_ref().is_some_and(|notice| !matches!(notice, Notice::Info(_))
+                || (self.export.idle() && !self.collection.running() && !collection_conflict));
+        [
             primary_notice.then_some(OutputRow::Notice),
             collection_conflict.then_some(OutputRow::Collection),
             self.export.has_status().then_some(OutputRow::Export),
             (!collection_conflict && self.collection.has_status()).then_some(OutputRow::Collection),
             (!primary_notice && self.notice.is_some()).then_some(OutputRow::Notice),
-        ].into_iter().flatten().peekable();
+        ]
+    }
 
+    fn activity_menu(&mut self, ui: &mut Ui, frame: &eframe::Frame, rows: impl Iterator<Item = OutputRow>) {
+        ui.menu_button("Activity", |ui| {
+            ui.set_max_width((ui.ctx().viewport_rect().width() - 24.0).min(460.0));
+            for row in rows { self.draw_output_row(ui, frame, row); }
+        }).response.on_hover_text("Project activity and results");
+    }
+
+    fn output_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let mut rows = self.output_rows().into_iter().flatten().peekable();
         let height = 21.0;
         let rect = Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width(), height));
         ui.add_space(height);
@@ -561,10 +578,7 @@ impl Workbench {
                 ui.spacing_mut().button_padding.y = 1.0;
                 ui.horizontal_centered(|ui| {
                     if rows.peek().is_some() {
-                        ui.menu_button("Activity", |ui| {
-                            ui.set_max_width((ui.ctx().viewport_rect().width() - 24.0).min(460.0));
-                            for row in rows { self.draw_output_row(ui, frame, row); }
-                        }).response.on_hover_text("Other Editor notices and results");
+                        self.activity_menu(ui, frame, rows);
                     }
                     self.draw_output_row(ui, frame, primary);
                 });
@@ -592,6 +606,7 @@ impl Workbench {
     fn collect(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
         self.pause();
         self.collection.pick(frame, ctx, self.file.as_deref(), &self.history.project);
+        if self.collection.running() && matches!(self.notice, Some(Notice::Info(_))) { self.notice = None; }
     }
 
     fn export_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -631,6 +646,7 @@ impl Workbench {
 
     fn notice_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let mut choose_export = false;
+        let mut dismiss = false;
         if self.imports.is_some() {
             ui.label("Importing media…");
         } else if self.relink_task.is_some() {
@@ -649,6 +665,7 @@ impl Workbench {
                     }
                 }
                 Notice::Info(message) => {
+                    dismiss = ui.small_button("Dismiss").on_hover_text("Hide this notice").clicked();
                     ui.add(egui::Label::new(RichText::new(message).color(theme::TEXT_DIM)).truncate()).on_hover_text(message);
                 }
                 Notice::Error(message) | Notice::ExportError(message) => {
@@ -661,6 +678,7 @@ impl Workbench {
                 }
             }
         }
+        if dismiss { self.notice = None; }
         if choose_export { self.export(frame, ui.ctx()); }
     }
 
@@ -958,8 +976,8 @@ impl Workbench {
             self.frame_buttons_with_labels(ui, duration, show_labels);
             self.transport_time(ui, false);
         };
-        if show_labels {
-            // Let the clock choose a shorter form before it would wrap below the preview.
+        if ui.available_width() >= 310.0 {
+            // Keep the clock on the same line as Play and shorten its readout to fit.
             ui.horizontal(transport);
         } else {
             ui.horizontal_wrapped(transport);
@@ -992,12 +1010,27 @@ impl Workbench {
 
     fn play_button(&mut self, ui: &mut Ui, duration: u64) {
         let preparing = self.preview.preparing(self.playhead);
-        let label = if preparing { "Preparing…" } else if self.preview.playing() { "Pause" } else { "Play" };
-        let response = ui.add_enabled(duration > 0, egui::Button::new(label));
-        if preparing {
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Preparing playback. Cancel preparation"));
-        }
-        let hint = if preparing { "Preparing playback · Click or press Space to cancel" } else { "Space" };
+        let waiting_label = if ui.available_width() < 490.0 { "Load…" } else { "Preparing…" };
+        let label = if preparing { waiting_label } else if self.preview.playing() { "Pause" } else { "Play" };
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(waiting_label.into(), font, Color32::WHITE).size().x)
+            + 2.0 * ui.spacing().button_padding.x;
+        let response = ui.add_enabled(duration > 0, egui::Button::new(label).min_size(egui::vec2(width.ceil(), 0.0)));
+        let hint = if preparing {
+            let progress = self.preview.preparation_progress();
+            if let Some(progress) = progress {
+                let track = response.rect.shrink2(egui::vec2(3.0, 2.0));
+                let start = track.left_bottom();
+                let end = start + egui::vec2(track.width() * progress, 0.0);
+                ui.painter().line_segment([start, end], egui::Stroke::new(2.0, theme::TEXT));
+            }
+            let hint = match progress {
+                Some(value) if value > 0.0 => format!("Preparing playback ({:.0}%) · Click or press Space to cancel", value * 100.0),
+                _ => "Preparing playback · Click or press Space to cancel".into(),
+            };
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &hint));
+            hint
+        } else { "Space".into() };
         if response.on_hover_text(hint).clicked() { self.toggle_play(ui.ctx()); }
     }
 
@@ -1040,7 +1073,7 @@ impl Workbench {
         let style = if compact { egui::TextStyle::Small } else { egui::TextStyle::Button };
         let (label, details) = match position.as_ref() {
             Some((labels, details)) => {
-                let available = ui.available_width() - 2.0 * ui.spacing().button_padding.x - 1.0;
+                let available = ui.available_rect_before_wrap().width() - 2.0 * ui.spacing().button_padding.x - 1.0;
                 let font = style.resolve(ui.style());
                 let label = ui.fonts_mut(|fonts| labels.iter().find(|label| {
                     fonts.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x <= available
@@ -2325,11 +2358,51 @@ mod workbench_tests {
                 _ => None,
             }).collect();
             let (previous, next) = if expanded { ("Previous Frame", "Next Frame") } else { ("‹│", "│›") };
-            for expected in ["Preparing…", previous, next] { assert!(texts.contains(&expected), "{texts:?}"); }
+            for expected in [if expanded { "Preparing…" } else { "Load…" }, previous, next] { assert!(texts.contains(&expected), "{texts:?}"); }
             assert!(!texts.iter().any(|text| text.starts_with("Loading frame") || text.starts_with("Preparing playback")));
         }
         editor.pause();
         assert!(!editor.preview.preparing(0));
+    }
+
+    #[test]
+    fn long_project_clock_stays_beside_the_frame_buttons_during_preparation() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut editor = Workbench::default();
+        editor.history.project.canvas.fps = 25;
+        editor.history.project.color([40; 3], ticks(256.76)).unwrap();
+        editor.playhead = ticks(241.76);
+        for scale in [1.0, 1.25, 1.5] {
+            theme::apply(&ctx, theme::TEXT, scale);
+            for width in [350.0, 425.0, 620.0] {
+                let stage = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.0));
+                let paint = |editor: &mut Workbench| {
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(stage), ..Default::default() }, |ui| {
+                        region(ui, "long-project-clock", stage, |ui| editor.stage_card(ui, theme::TEXT));
+                    });
+                    output.textures_delta.clear();
+                    let find = |needle: &str| {
+                        output.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.text().contains(needle) && !t.galley.elided
+                                && shape.clip_rect.expand(1.0).contains_rect(t.visual_bounding_rect()) => Some(t.visual_bounding_rect()),
+                            _ => None,
+                        }).unwrap_or_else(|| panic!("{needle} missing at width {width} and scale {scale}"))
+                    };
+                    let next = find(if width >= 550.0 { "Next Frame" } else { "│›" });
+                    let clock = find("6045");
+                    assert!((next.center().y - clock.center().y).abs() < 3.0, "clock wrapped at {width}/{scale}");
+                    (next, clock)
+                };
+                let idle = paint(&mut editor);
+                editor.toggle_play(&ctx);
+                assert!(editor.preview.preparing(editor.playhead));
+                let preparing = paint(&mut editor);
+                assert!((preparing.0.left() - idle.0.left()).abs() < 1.0);
+                assert!((preparing.1.left() - idle.1.left()).abs() < 1.0);
+                editor.pause();
+            }
+        }
     }
 
     #[test]
