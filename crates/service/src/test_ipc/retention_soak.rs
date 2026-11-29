@@ -19,6 +19,49 @@ fn status(profile: &TestProfile) -> Result<Status> {
     Ok(serde_json::from_value(profile.client.call(Request::Status, REQUEST_TIMEOUT)?)?)
 }
 
+struct DurableProgress {
+    written_ms: i64,
+    advanced_at: Instant,
+}
+
+impl DurableProgress {
+    fn observe(&mut self, recording: &cv_core::ipc::RecStatus, now: Instant) -> Result<bool> {
+        let readable = recording.active && recording.written_until_ms > recording.started_ms;
+        if readable && recording.written_until_ms > self.written_ms {
+            self.written_ms = recording.written_until_ms;
+            self.advanced_at = now;
+        }
+        ensure!(
+            now.duration_since(self.advanced_at) < Duration::from_secs(30),
+            "Recorder stopped advancing its durable output for 30 seconds (last committed timestamp {})",
+            self.written_ms
+        );
+        Ok(readable)
+    }
+}
+
+#[test]
+fn durable_progress_times_out_even_when_new_segments_claim_to_be_active() {
+    use cv_core::ipc::RecStatus;
+    let start = Instant::now();
+    let after = |seconds| start + Duration::from_secs(seconds);
+    let mut progress = DurableProgress { written_ms: 0, advanced_at: start };
+    let mut state = RecStatus { active: true, ..Default::default() };
+
+    assert!(!progress.observe(&state, after(5)).unwrap());
+    state.written_until_ms = 1_000;
+    assert!(progress.observe(&state, after(10)).unwrap());
+    // New segment timestamps alone must not count as durable pictures.
+    state.started_ms = 2_000;
+    state.written_until_ms = 2_000;
+    assert!(!progress.observe(&state, after(39)).unwrap());
+    assert!(progress.observe(&state, after(40)).is_err());
+
+    state.written_until_ms = 3_000;
+    assert!(progress.observe(&state, after(41)).unwrap());
+    assert!(progress.observe(&state, after(71)).is_err());
+}
+
 #[test]
 #[ignore = "Records an owned synthetic HWND for over ten real minutes in a fresh isolated QA profile"]
 fn owned_window_full_history_retention_soak() -> Result<()> {
@@ -85,8 +128,7 @@ fn owned_window_full_history_retention_soak() -> Result<()> {
     let mut following = None;
     let mut expired = None;
     let mut next_report = 0.0;
-    let mut last_written = 0;
-    let mut last_progress = armed;
+    let mut progress = DurableProgress { written_ms: 0, advanced_at: armed };
     let mut last_rollover = 0;
     let mut rollovers = 0_u64;
     let mut peak_drops = 0;
@@ -96,17 +138,12 @@ fn owned_window_full_history_retention_soak() -> Result<()> {
         let elapsed = armed.elapsed().as_secs_f64();
         while profile.events.try_recv().is_ok() {}
         ensure!(elapsed < target.max(BUDGET) + 80.0, "Soak did not converge after {elapsed:.1}s; engine={:?}", s.engine);
-        if !s.recording.active || s.recording.written_until_ms <= s.recording.started_ms {
-            ensure!(elapsed < 25.0 || s.recording.active,
-                "Native WGC recorder is inactive at {elapsed:.1}s; engine={:?}", s.engine);
+        ensure!(elapsed < 25.0 || s.recording.active,
+            "Native WGC recorder is inactive at {elapsed:.1}s; engine={:?}", s.engine);
+        if !progress.observe(&s.recording, Instant::now())? {
             thread::sleep(Duration::from_millis(150));
             continue;
         }
-        if s.recording.written_until_ms > last_written {
-            last_progress = Instant::now();
-            last_written = s.recording.written_until_ms;
-        }
-        ensure!(last_progress.elapsed() < Duration::from_secs(30), "Recorder stopped advancing its durable output at {elapsed:.2}s");
         if s.recording.started_ms != last_rollover {
             rollovers += u64::from(last_rollover != 0);
             last_rollover = s.recording.started_ms;
