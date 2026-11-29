@@ -104,7 +104,7 @@ impl Item {
         Self {
             selection: Selection::Sound(sound.id), at: sound.at, range: sound.range, limit: asset.info.duration,
             label: filename(&asset.path), rgb,
-            audio: Some(AudioItem { asset: sound.asset, gain: sound.gain as f32, fade: sound.audio_fade }),
+            audio: Some(AudioItem { asset: sound.asset, gain: sound.gain, fade: sound.audio_fade }),
         }
     }
 }
@@ -112,7 +112,7 @@ impl Item {
 #[derive(Clone, Copy)]
 struct AudioItem {
     asset: Id,
-    gain: f32,
+    gain: f64,
     fade: Option<AudioFade>,
 }
 
@@ -285,7 +285,7 @@ impl Workbench {
             Some(Selection::Sound(id)) => project.sounds.iter().find(|sound| sound.id == id)
                 .map(|sound| {
                     let name = project.asset(sound.asset).map(|asset| filename(&asset.path)).unwrap_or_default();
-                    format!("{} · {}% · {name}", precise_clock(sound.at), egui::emath::format_with_decimals_in_range(sound.gain * 100.0, 0..=1))
+                    sound_summary(sound.at, sound.gain, &name)
                 }),
             None => None,
         };
@@ -332,10 +332,11 @@ impl Workbench {
                     draw(ui, Selection::Shot(shot.id), at, Some(idx + 1), label);
                     at += shot.range.len();
                 }
-                for sound in &project.sounds {
+                let mut sounds = project.sounds.iter().collect::<Vec<_>>();
+                sounds.sort_unstable_by_key(|sound| (sound.at, sound.id));
+                for sound in sounds {
                     let name = project.asset(sound.asset).map(|asset| filename(&asset.path)).unwrap_or_default();
-                    let gain = egui::emath::format_with_decimals_in_range(sound.gain * 100.0, 0..=1);
-                    let label = format!("{} · {} · {gain}% · {name}", role_name(sound.role), precise_clock(sound.at));
+                    let label = format!("{} · {}", role_name(sound.role), sound_summary(sound.at, sound.gain, &name));
                     draw(ui, Selection::Sound(sound.id), sound.at, None, label);
                 }
                 if matches == 0 {
@@ -430,7 +431,10 @@ impl Workbench {
                             let id = ui.make_persistent_id(("editor-item", item.selection.id()));
                             let clip = ui.interact(rect, id, Sense::click_and_drag());
                             let selected = self.selected == Some(item.selection);
-                            clip.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &item.label));
+                            let sound_details = item.audio.map(|audio| sound_summary(item.at, audio.gain, &item.label));
+                            clip.widget_info(|| egui::WidgetInfo::selected(
+                                egui::Role::Button, true, selected, sound_details.as_deref().unwrap_or(&item.label),
+                            ));
                             if clip.clicked() || clip.double_clicked() { select = Some(Some(item.selection)); }
                             let can_open_waveform = self.can_open_waveform(&item);
                             if can_open_waveform {
@@ -488,11 +492,16 @@ impl Workbench {
                                 Selection::Sound(_) if can_open_waveform => "\nDouble-click to expand waveform",
                                 Selection::Sound(_) => "",
                             };
-                            let level = match (item.selection, &item.audio) {
-                                (Selection::Sound(_), Some(audio)) => format!(" · Gain {}%", egui::emath::format_with_decimals_in_range(f64::from(audio.gain) * 100.0, 0..=1)),
-                                _ => String::new(),
-                            };
-                            clip.on_hover_text(format!("{}\nStart {} · Duration {}{level}{instruction}", item.label, precise_clock(item.at), clock(item.range.len())));
+                            if let Some(details) = sound_details {
+                                let text = format!("{details}\nDuration {}{instruction}", precise_clock(item.range.len()));
+                                if clip.has_focus() && !clip.dragged() && ui.clip_rect().intersects(rect) {
+                                    egui::Tooltip::for_widget(&clip).show(|ui| { ui.label(text); });
+                                } else {
+                                    clip.on_hover_text(text);
+                                }
+                            } else {
+                                clip.on_hover_text(format!("{}\nStart {} · Duration {}{instruction}", item.label, precise_clock(item.at), clock(item.range.len())));
+                            }
                         }
                         focused_waveform::paint_cue_lines(ui, content, axis, window, &cues);
                         let x = window.x(axis, self.playhead);
@@ -686,6 +695,11 @@ fn shot_name(project: &Project, source: &Source) -> String {
     }
 }
 
+fn sound_summary(at: u64, gain: f64, name: &str) -> String {
+    let gain = egui::emath::format_with_decimals_in_range(gain * 100.0, 0..=1);
+    format!("{} · {gain}% · {name}", precise_clock(at))
+}
+
 fn lanes(project: &Project) -> Vec<Lane> {
     let mut at = 0;
     let video = project.shots.iter().enumerate().map(|(index, shot)| {
@@ -826,6 +840,47 @@ mod picker_tests {
             let egui::Shape::Text(text) = &shape.shape else { return None };
             Some((text.galley.text().to_owned(), text.visual_bounding_rect().center()))
         }).collect()
+    }
+
+    #[test]
+    fn orders_sound_picker_by_start_and_id_after_numbered_shots() {
+        let mut editor = Workbench::default();
+        let project = &mut editor.history.project;
+        project.title("Slate".into(), 6 * TICKS_PER_SECOND).unwrap();
+        let asset = project.import("Soft cue.wav".into(), cv_core::editor::AssetInfo {
+            kind: AssetKind::Audio, fps_milli: None, duration: TICKS_PER_SECOND / 2,
+            width: 0, height: 0,
+        }).unwrap();
+        project.add_sound(asset, SoundRole::Effect, 7 * TICKS_PER_SECOND).unwrap();
+        project.add_sound(asset, SoundRole::Effect, 4 * TICKS_PER_SECOND).unwrap();
+        project.title("Credits".into(), 3 * TICKS_PER_SECOND).unwrap();
+        project.add_sound(asset, SoundRole::Music, TICKS_PER_SECOND).unwrap();
+        project.add_sound(asset, SoundRole::Voice, 4 * TICKS_PER_SECOND).unwrap();
+        project.sounds[1].gain = 0.5;
+        project.sounds[3].gain = 0.25;
+        // Even if project storage lists the tied entries in reverse, their IDs break the tie.
+        project.sounds.swap(1, 3);
+
+        let ctx = egui::Context::default();
+        let labels = render(&ctx, &mut editor, vec![]);
+        let button = labels.iter().find(|(label, _)| label == "Select Item").unwrap().1;
+        for pressed in [true, false] {
+            render(&ctx, &mut editor, vec![egui::Event::PointerMoved(button), egui::Event::PointerButton {
+                pos: button, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        let mut rows: Vec<_> = render(&ctx, &mut editor, vec![]).into_iter()
+            .filter(|(label, _)| label.starts_with("Video ") || label.ends_with("Soft cue.wav"))
+            .collect();
+        rows.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        assert_eq!(rows.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), [
+            "Video 1 · 00:00.000 · Slate",
+            "Video 2 · 00:06.000 · Credits",
+            "Music · 00:01.000 · 100% · Soft cue.wav",
+            "Effects · 00:04.000 · 50% · Soft cue.wav",
+            "Voice · 00:04.000 · 25% · Soft cue.wav",
+            "Effects · 00:07.000 · 100% · Soft cue.wav",
+        ]);
     }
 
     #[test]

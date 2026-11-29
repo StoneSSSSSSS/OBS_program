@@ -210,7 +210,7 @@ fn paint_columns(
         let right = left + step;
         let to = window.tick(axis, if column + 1 == columns { clip.right() } else { right });
         let source = source_span(item, from, to);
-        let amplitude = (waveform.peak(source, sound.fade) * sound.gain).clamp(0.0, 1.0);
+        let amplitude = (waveform.peak(source, sound.fade) * sound.gain as f32).clamp(0.0, 1.0);
         if amplitude > 0.0 {
             // Square root keeps quiet accents legible in the short lane.
             let height = amplitude.sqrt() * half_height;
