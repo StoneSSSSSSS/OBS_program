@@ -4,6 +4,7 @@
 # Local recordings, exports, portable builds and visual test evidence
 /.clipvault-local/
 /ClipVault Release/
+/ClipVault/
 
 # Local handoff transcripts, launchers, media projects, libraries and recordings
 /*.jsonl

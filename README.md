@@ -4,7 +4,7 @@ ClipVault records your Windows screen and app audio, saves highlights and export
 
 ## Open ClipVault
 
-After a local release is built for this project, double-click **Open ClipVault** next to this README. Its target is `ClipVault Release\<revision>\clipvault.exe`. The portable archive is `.clipvault-local\ClipVault-Windows-x64.zip`.
+After a local release is built for this project, open the **ClipVault** folder next to this README and double-click **ClipVault.exe**. The **Open ClipVault** shortcut beside this README opens the same app. The portable archive is `.clipvault-local\ClipVault-Windows-x64.zip`.
 
 If you received the archive, extract the whole Windows app folder somewhere you can write and open **clipvault.exe**. Keep it beside `clipvault-service.exe`, the bundled Microsoft C++ runtime, and the assets folder. The window starts the background recorder. Closing the window lets the recorder continue. Use **Quit ClipVault service** in the tray when you want to stop capturing.
 
