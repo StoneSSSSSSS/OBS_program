@@ -11,11 +11,13 @@ If you received the archive, extract the whole Windows app folder somewhere you 
 ## Edit imported video, pictures and sound
 
 1. Choose **Editor → Workbench → Import Media…**. Add a video or still from the Media Bin to the timeline.
-2. Select a shot, set **Source In** and **Source Out**, then choose **Apply Changes**. Use **Play** or the frame buttons to check the cut.
-3. Add narration, music or effects to their lanes. Adjust **Start on Timeline** and **Gain** for the selected occurrence.
+2. Select a shot and open **Inspector → Timing**. Choose **Seconds** or **Frames**, set **Source In** and **Source Out**, and choose **Apply Changes**. Use the frame buttons to check the cut.
+3. Add narration, music or effects to their lanes. Adjust **Start on Timeline** and **Gain** for the selected occurrence. To hear two music levels over the same passage, open **Project → Compare Music Gain…** and choose **Keep Original** or **Use Alternate**.
 4. Use **Project → Save Project As…** for an editable project and **Export MP4…** for the finished video. To move an edit to another computer, choose **Project → Collect Portable Project…** and take the whole folder.
 
 Search **Editor → Wiki** for help with an individual task, including removing one frame, relinking moved media and mixing a voiceover. [Editor features](docs/editor-features.md)
+
+A current issue affects frame-accurate edits with mixed frame rates. In a 24 fps portrait project containing 25 fps footage, some exported pictures were one source frame earlier or later than the paused preview. [Reproduction and independent editor checks](docs/editor-review-results.md)
 
 ## Keep ten minutes on the 24/7 timeline
 
