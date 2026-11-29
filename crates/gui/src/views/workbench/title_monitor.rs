@@ -163,7 +163,7 @@ mod tests {
         let id = source.timed_text("Old".into(), range, Some(Default::default()))?;
         source.caption("Subtitle".into(), range)?;
         let original = source.clone();
-        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large, backing: TitleBacking::None };
+        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large, backing: TitleBacking::None, ..Default::default() };
         let (draft, at) = draft_scene(&source, "New\nheading", Placement::Over { id: Some(id), style, range })?;
         assert_eq!(at, frame_tick(13, 25));
         assert_eq!(draft.captions.len(), 2);

@@ -1,8 +1,11 @@
 use super::{precise_clock, seconds, ticks, Workbench};
 use crate::qa_driver;
-use cv_core::editor::{Caption, CaptionPosition, CaptionRun, CaptionSize, Id, OverlayStyle, Project, Span, TitleBacking, TitlePosition, TitleSize};
+use cv_core::editor::{
+    Caption, CaptionPosition, CaptionRun, CaptionSize, Id, OverlayStyle, Project, Span, TitleBacking,
+    TitlePosition, TitleSize, CAPTION_INSET_PERCENT, TITLE_PADDING_PERCENT, TITLE_SCALE_PERCENT,
+};
 use eframe::egui;
-use std::path::PathBuf;
+use std::{ops::RangeInclusive, path::PathBuf};
 
 #[derive(Default)]
 pub(super) struct Captions {
@@ -66,12 +69,6 @@ pub(super) fn overlay_style(ui: &mut egui::Ui, style: &mut OverlayStyle) {
         for (value, label) in [(TitlePosition::Top, "Top"), (TitlePosition::Center, "Center"), (TitlePosition::Bottom, "Bottom")] {
             ui.selectable_value(&mut style.position, value, label);
         }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Type size");
-        for (value, label) in [(TitleSize::Small, "Small"), (TitleSize::Medium, "Medium"), (TitleSize::Large, "Large")] {
-            ui.selectable_value(&mut style.size, value, label);
-        }
         egui::ComboBox::from_id_salt("title-backing")
             .width(86.0)
             .selected_text(match style.backing {
@@ -83,6 +80,25 @@ pub(super) fn overlay_style(ui: &mut egui::Ui, style: &mut OverlayStyle) {
                 ui.selectable_value(&mut style.backing, TitleBacking::None, "No backing");
             });
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Type size");
+        for (value, label) in [(TitleSize::Small, "Small"), (TitleSize::Medium, "Medium"), (TitleSize::Large, "Large")] {
+            ui.selectable_value(&mut style.size, value, label);
+        }
+        ui.separator();
+        ui.label("Scale").on_hover_text("Fine adjustment from 50% to 175% of the fitted preset. The text still fits the picture.");
+        ui.add(percent(&mut style.scale_percent, TITLE_SCALE_PERCENT));
+    });
+    if style.backing == TitleBacking::Black {
+        ui.horizontal(|ui| {
+            ui.label("Extra padding").on_hover_text("Add room inside the black backing, from 0% to 6% of the canvas height.");
+            ui.add(percent(&mut style.extra_padding_percent, TITLE_PADDING_PERCENT));
+        });
+    }
+}
+
+fn percent(value: &mut u8, range: RangeInclusive<u8>) -> egui::DragValue<'_> {
+    egui::DragValue::new(value).range(range).speed(0.5).suffix("%")
 }
 
 fn exact_seconds(ui: &mut egui::Ui, value: &mut f64) {
@@ -102,10 +118,22 @@ enum Action {
     Help,
     Position(CaptionPosition),
     Size(CaptionSize),
+    Inset(u8),
 }
 
 impl Workbench {
     pub(super) fn caption_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        self.caption_window_with(ctx, |saving| {
+            let dialog = rfd::FileDialog::new().set_parent(frame).add_filter("SubRip subtitles", &["srt"]);
+            if saving {
+                qa_driver::save_file(|| dialog.set_file_name("Subtitles.srt").save_file())
+            } else {
+                qa_driver::pick_file(|| dialog.pick_file())
+            }
+        });
+    }
+
+    fn caption_window_with(&mut self, ctx: &egui::Context, choose_srt: impl Fn(bool) -> Option<PathBuf>) {
         if !self.captions.open {
             self.captions.was_open = false;
             return;
@@ -128,12 +156,10 @@ impl Workbench {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("New at Playhead").clicked() { state.new_at(self.playhead); }
                     if ui.button("Import SRT…").clicked() {
-                        if let Some(path) = qa_driver::pick_file(|| rfd::FileDialog::new().set_parent(frame)
-                            .add_filter("SubRip subtitles", &["srt"]).pick_file()) { action = Some(Action::Import(path)); }
+                        if let Some(path) = choose_srt(false) { action = Some(Action::Import(path)); }
                     }
                     if ui.add_enabled(project.captions.iter().any(|cue| cue.overlay.is_none()), egui::Button::new("Export SRT…")).clicked() {
-                        if let Some(path) = qa_driver::save_file(|| rfd::FileDialog::new().set_parent(frame)
-                            .set_file_name("Subtitles.srt").add_filter("SubRip subtitles", &["srt"]).save_file()) { action = Some(Action::Export(path)); }
+                        if let Some(path) = choose_srt(true) { action = Some(Action::Export(path)); }
                     }
                 });
                 let valid = !state.text.trim().is_empty() && ticks(state.end) > ticks(state.start);
@@ -151,7 +177,9 @@ impl Workbench {
                     ui.label("End (exclusive)");
                     exact_seconds(ui, &mut state.end);
                 });
-                if state.overlay.is_none() {
+                if let Some(style) = &mut state.overlay {
+                    overlay_style(ui, style);
+                } else {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Position");
                         for (position, label) in [(CaptionPosition::Bottom, "Bottom"), (CaptionPosition::Top, "Top")] {
@@ -166,6 +194,13 @@ impl Workbench {
                             {
                                 action = Some(Action::Size(size));
                             }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Inset").on_hover_text("Distance from the selected picture edge, from 0% to 25% of canvas height.");
+                        let mut inset = project.caption_inset_percent;
+                        if ui.add(percent(&mut inset, CAPTION_INSET_PERCENT)).changed() && inset != project.caption_inset_percent {
+                            action = Some(Action::Inset(inset));
                         }
                     });
                 }
@@ -187,7 +222,6 @@ impl Workbench {
                             });
                         }
                         ui.separator();
-                        if let Some(style) = &mut state.overlay { overlay_style(ui, style); }
                         ui.label(if state.overlay.is_some() { "Title text" } else { "Caption text" });
                         ui.add(egui::TextEdit::multiline(&mut state.text).desired_width(f32::INFINITY).desired_rows(2));
                         if let Some(style) = state.overlay {
@@ -236,8 +270,51 @@ impl Workbench {
             Some(Action::Help) => { self.wiki.open_caption_guide(); self.tab = super::Tab::Wiki; }
             Some(Action::Position(position)) => { self.change(ctx, |p| { p.caption_position = position; Ok(()) }); }
             Some(Action::Size(size)) => { self.change(ctx, |p| { p.caption_size = size; Ok(()) }); }
+            Some(Action::Inset(inset)) => { self.change(ctx, |p| { p.caption_inset_percent = inset; Ok(()) }); }
             None => {}
         }
         self.captions = state;
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_window_keeps_timing_and_typography_visible_ahead_of_many_cues() {
+        for size in [egui::vec2(1180.0, 740.0), egui::vec2(688.0, 500.0)] {
+            let context = egui::Context::default();
+            let mut editor = Workbench::default();
+            for index in 0..10 {
+                let title = format!("Overlay {index}");
+                let start = index * 4_000_000;
+                editor.history.project.timed_text(title, Span { start, end: start + 12_000_000 }, Some(OverlayStyle::default())).unwrap();
+            }
+            let selected = editor.history.project.captions[0].clone();
+            editor.captions.open_cue(&selected);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut shapes = Vec::new();
+            for _ in 0..3 {
+                let mut output = context.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    editor.caption_window_with(ui.ctx(), |_| None);
+                });
+                output.textures_delta.clear();
+                shapes = output.shapes;
+            }
+            let visible = |name: &str| {
+                shapes.iter().find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else { return None; };
+                    let rect = text.visual_bounding_rect();
+                    (text.galley.text() == name && screen.contains_rect(rect) && shape.clip_rect.contains_rect(rect))
+                        .then_some(rect.top())
+                }).unwrap_or_else(|| panic!("{name} is missing or clipped at {size:?}"))
+            };
+            let list_top = visible("00:00.000   Title · Overlay 0");
+            for name in ["Start", "End (exclusive)", "Type size", "Scale", "Extra padding"] {
+                assert!(visible(name) < list_top, "{name} is below the cue list at {size:?}");
+            }
+        }
     }
 }

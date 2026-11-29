@@ -4,7 +4,33 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+use std::ops::RangeInclusive;
 use std::path::Path;
+
+pub const CAPTION_INSET_PERCENT: RangeInclusive<u8> = 0..=25;
+pub const DEFAULT_CAPTION_INSET_PERCENT: u8 = 6;
+pub const TITLE_SCALE_PERCENT: RangeInclusive<u8> = 50..=175;
+pub const TITLE_PADDING_PERCENT: RangeInclusive<u8> = 0..=6;
+
+pub(super) fn default_caption_inset() -> u8 {
+    DEFAULT_CAPTION_INSET_PERCENT
+}
+
+pub(super) fn is_default_caption_inset(value: &u8) -> bool {
+    *value == DEFAULT_CAPTION_INSET_PERCENT
+}
+
+fn default_title_scale() -> u8 {
+    100
+}
+
+fn is_default_title_scale(value: &u8) -> bool {
+    *value == default_title_scale()
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptionPosition { #[default] Bottom, Top }
@@ -35,12 +61,36 @@ pub enum TitleBacking {
     None,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayStyle {
     pub position: TitlePosition,
     pub size: TitleSize,
     #[serde(default)]
     pub backing: TitleBacking,
+    #[serde(default = "default_title_scale", skip_serializing_if = "is_default_title_scale")]
+    pub scale_percent: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub extra_padding_percent: u8,
+}
+
+impl Default for OverlayStyle {
+    fn default() -> Self {
+        Self {
+            position: TitlePosition::default(),
+            size: TitleSize::default(),
+            backing: TitleBacking::default(),
+            scale_percent: default_title_scale(),
+            extra_padding_percent: 0,
+        }
+    }
+}
+
+impl OverlayStyle {
+    pub(super) fn validate(self) -> Result<()> {
+        ensure!(TITLE_SCALE_PERCENT.contains(&self.scale_percent), "Choose a title scale from 50% to 175%.");
+        ensure!(TITLE_PADDING_PERCENT.contains(&self.extra_padding_percent), "Choose extra title padding from 0% to 6%.");
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +191,9 @@ impl Project {
     pub fn timed_text(&mut self, text: String, range: Span, overlay: Option<OverlayStyle>) -> Result<Id> {
         ensure!(!text.trim().is_empty(), "Enter the caption text.");
         range.check(i64::MAX as u64)?;
+        if let Some(style) = overlay {
+            style.validate()?;
+        }
         let id = self.allocate_id()?;
         self.captions.push(Caption { id, range, text, overlay });
         Ok(id)
@@ -209,7 +262,7 @@ mod tests {
         let mut p = Project::default();
         p.color([70; 3], 4 * S)?;
         let range = Span { start: S, end: 3 * S };
-        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large, backing: TitleBacking::None };
+        let style = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Large, backing: TitleBacking::None, ..Default::default() };
         p.timed_text("Opening title".into(), range, Some(style))?;
         p.caption("Sous-titre".into(), range)?;
         assert_eq!(p.shots.len(), 1);
@@ -233,6 +286,56 @@ mod tests {
         let loaded = Project::load(&saved)?;
         assert_eq!(loaded.captions[0].overlay, Some(OverlayStyle { backing: TitleBacking::Black, ..style }));
         assert_eq!(loaded.captions[1], p.captions[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn text_layout_defaults_round_trip_per_cue_and_reject_invalid_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("text-layout.cvproj");
+        let mut project = Project::default();
+        let span = Span { start: S, end: 3 * S };
+        project.timed_text("Opening\nAnnouncement".into(), span, Some(OverlayStyle::default()))?;
+        project.timed_text("Door closes".into(), span, Some(OverlayStyle::default()))?;
+        project.caption("Café sur écran.\nWelcome to the café.".into(), span)?;
+        project.save(&path)?;
+        let old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert!(old.get("caption_inset_percent").is_none());
+        assert!(old["captions"][0]["overlay"].get("scale_percent").is_none());
+        assert!(old["captions"][0]["overlay"].get("extra_padding_percent").is_none());
+        let mut project = Project::load(&path)?;
+        let legacy_srt = dir.path().join("legacy.srt");
+        project.export_srt(&legacy_srt)?;
+        assert_eq!(project.caption_inset_percent, DEFAULT_CAPTION_INSET_PERCENT);
+        assert_eq!(project.captions[0].overlay, Some(OverlayStyle::default()));
+        project.caption_inset_percent = 21;
+        let top = OverlayStyle { position: TitlePosition::Top, scale_percent: 122, extra_padding_percent: 3, ..Default::default() };
+        let middle = OverlayStyle { scale_percent: 86, backing: TitleBacking::None, ..Default::default() };
+        project.captions[0].overlay = Some(top);
+        project.captions[1].overlay = Some(middle);
+        project.save(&path)?;
+        let mut loaded = Project::load(&path)?;
+        assert_eq!(loaded, project);
+        let sliced = loaded.slice(Span { start: S, end: 2 * S })?;
+        assert_eq!(sliced.caption_inset_percent, 21);
+        assert_eq!(sliced.captions[0].overlay, Some(top));
+        assert_eq!(sliced.captions[1].overlay, Some(middle));
+        let exported = dir.path().join("adjusted.srt");
+        loaded.export_srt(&exported)?;
+        assert_eq!(std::fs::read(exported)?, std::fs::read(legacy_srt)?);
+
+        loaded.caption_inset_percent = 26;
+        assert!(loaded.validate().is_err());
+        loaded.caption_inset_percent = 21;
+        for style in [
+            OverlayStyle { scale_percent: 49, ..top },
+            OverlayStyle { scale_percent: 176, ..top },
+            OverlayStyle { extra_padding_percent: 7, ..top },
+        ] {
+            assert!(loaded.timed_text("Invalid".into(), span, Some(style)).is_err());
+            loaded.captions[0].overlay = Some(style);
+            assert!(loaded.save(&path).is_err());
+        }
         Ok(())
     }
 

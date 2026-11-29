@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGISu
 use windows::Media::Editing::{MediaClip, MediaComposition, MediaOverlay, MediaOverlayLayer};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 
-fn panel(project: &Project, text: &str, style: Option<OverlayStyle>) -> Result<(image::RgbaImage, u32, u32)> {
+fn panel(project: &Project, text: &str, style: Option<OverlayStyle>) -> Result<Option<(image::RgbaImage, u32, u32)>> {
     let canvas = project.canvas;
     let (height_percent, divisor) = match style.map(|style| style.size) {
         Some(TitleSize::Small) => (42, 20),
@@ -31,7 +31,8 @@ fn panel(project: &Project, text: &str, style: Option<OverlayStyle>) -> Result<(
         height: (canvas.height * height_percent / 100).max(1),
         fps: canvas.fps,
     };
-    let frame = title::draw_sized(size, text, (canvas.height / divisor).max(12) as i32)?;
+    let scale = style.map_or(100, |style| style.scale_percent);
+    let frame = title::draw_overlay(size, text, (canvas.height / divisor).max(12) as i32, scale)?;
     let (mut left, mut top, mut right, mut bottom) = (size.width, size.height, 0, 0);
     for (x, y, pixel) in frame.enumerate_pixels() {
         if pixel[0] > 12 {
@@ -41,30 +42,55 @@ fn panel(project: &Project, text: &str, style: Option<OverlayStyle>) -> Result<(
             bottom = bottom.max(y + 1);
         }
     }
-    let mut cropped = if right > left && bottom > top {
-        let x = left.saturating_sub((canvas.height / 45).max(2));
-        let y = top.saturating_sub((canvas.height / 95).max(2));
-        let w = right.saturating_add((canvas.height / 45).max(2)).min(size.width) - x;
-        let h = bottom.saturating_add((canvas.height / 95).max(2)).min(size.height) - y;
-        image::imageops::crop_imm(&frame, x, y, w, h).to_image()
-    } else { frame };
-    if style.is_some_and(|style| style.backing == TitleBacking::None) {
-        // White GDI text on black provides a grayscale coverage mask.
-        for pixel in cropped.pixels_mut() {
-            *pixel = image::Rgba([255, 255, 255, pixel[0]]);
+    if right <= left || bottom <= top {
+        return Ok(None);
+    }
+    let pad_x = (canvas.height / 45).max(2);
+    let pad_y = (canvas.height / 95).max(2);
+    let x = left.saturating_sub(pad_x);
+    let y = top.saturating_sub(pad_y);
+    let width = right.saturating_add(pad_x).min(size.width) - x;
+    let height = bottom.saturating_add(pad_y).min(size.height) - y;
+    let mut cropped = image::imageops::crop_imm(&frame, x, y, width, height).to_image();
+    let inset_percent = if style.is_some() { 6 } else { project.caption_inset_percent };
+    let inset = canvas.height * u32::from(inset_percent) / 100;
+    match style {
+        Some(style) if style.backing == TitleBacking::None => {
+            // White GDI text on black provides a grayscale coverage mask.
+            for pixel in cropped.pixels_mut() {
+                *pixel = image::Rgba([255, 255, 255, pixel[0]]);
+            }
         }
+        Some(style) if style.extra_padding_percent != 0 => {
+            let padding = canvas.height * u32::from(style.extra_padding_percent) / 100;
+            let pad_x = padding.min((canvas.width - width) / 2);
+            let available_height = match style.position {
+                TitlePosition::Center => canvas.height,
+                _ => canvas.height.saturating_sub(inset),
+            };
+            let pad_y = padding.min(available_height.saturating_sub(height) / 2);
+            let mut padded = image::RgbaImage::from_pixel(width + 2 * pad_x, height + 2 * pad_y, image::Rgba([0, 0, 0, 255]));
+            image::imageops::replace(&mut padded, &cropped, i64::from(pad_x), i64::from(pad_y));
+            cropped = padded;
+        }
+        _ => {}
     }
     let x = (canvas.width - cropped.width()) / 2;
-    let margin = canvas.height * 6 / 100;
-    let position = style.map(|s| s.position).unwrap_or(match project.caption_position {
-        CaptionPosition::Top => TitlePosition::Top, CaptionPosition::Bottom => TitlePosition::Bottom,
-    });
+    let room = canvas.height - cropped.height();
+    let position = style.map_or_else(
+        || match project.caption_position {
+            CaptionPosition::Top => TitlePosition::Top,
+            CaptionPosition::Bottom => TitlePosition::Bottom,
+        },
+        |style| style.position,
+    );
+    let inset = inset.min(room);
     let y = match position {
-        TitlePosition::Top => margin,
-        TitlePosition::Center => canvas.height.saturating_sub(cropped.height()) / 2,
-        TitlePosition::Bottom => canvas.height.saturating_sub(margin + cropped.height()),
+        TitlePosition::Top => inset,
+        TitlePosition::Center => room / 2,
+        TitlePosition::Bottom => room - inset,
     };
-    Ok((cropped, x, y))
+    Ok(Some((cropped, x, y)))
 }
 
 pub(super) fn draw_at(frame: &mut image::RgbaImage, project: &Project, at: u64) -> Result<()> {
@@ -77,7 +103,7 @@ pub(super) fn draw_at(frame: &mut image::RgbaImage, project: &Project, at: u64) 
 }
 
 fn draw_panel(frame: &mut image::RgbaImage, project: &Project, text: &str, style: Option<OverlayStyle>) -> Result<()> {
-    let (original, left, top) = panel(project, text, style)?;
+    let Some((original, left, top)) = panel(project, text, style)? else { return Ok(()); };
     let (w, h) = frame.dimensions();
     let sx = |n: u32| (u64::from(n) * u64::from(w) / u64::from(project.canvas.width)) as u32;
     let sy = |n: u32| (u64::from(n) * u64::from(h) / u64::from(project.canvas.height)) as u32;
@@ -136,7 +162,7 @@ pub(super) fn apply(composition: &MediaComposition, project: &Project, work: &Pa
         let start = overlay_boundary(range.start, project.canvas.fps, &shot_cuts);
         let end = overlay_boundary(range.end, project.canvas.fps, &shot_cuts);
         if end <= start { return Ok(()); }
-        let (frame, x, y) = panel(project, text, style)?;
+        let Some((frame, x, y)) = panel(project, text, style)? else { return Ok(()); };
         let area = Rect { X: x as f32, Y: y as f32, Width: frame.width() as f32, Height: frame.height() as f32 };
         // WinRT paints the overlay at its end timestamp as well as its start.
         let duration = (end - start).saturating_sub(1).max(1);
@@ -176,4 +202,60 @@ pub(super) fn apply(composition: &MediaComposition, project: &Project, work: &Pa
         layers.Append(&layer)?;
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inset_scale_and_backing_adjust_without_spilling_out_of_canvas() -> Result<()> {
+        let mut p = Project::default();
+        let text = "Première projection\nMeet at the café";
+        for position in [CaptionPosition::Top, CaptionPosition::Bottom] {
+            p.caption_position = position;
+            p.caption_inset_percent = 6;
+            let (original, x, legacy_y) = panel(&p, text, None)?.expect("legacy subtitle panel");
+            p.caption_inset_percent = 19;
+            let (moved, moved_x, moved_y) = panel(&p, text, None)?.expect("moved subtitle panel");
+            assert_eq!(original, moved);
+            assert_eq!(x, moved_x);
+            let delta = p.canvas.height * 19 / 100 - p.canvas.height * 6 / 100;
+            match position {
+                CaptionPosition::Top => assert_eq!(moved_y, legacy_y + delta),
+                CaptionPosition::Bottom => assert_eq!(legacy_y, moved_y + delta),
+            }
+        }
+
+        let base = OverlayStyle { position: TitlePosition::Top, ..Default::default() };
+        let (original, _, base_y) = panel(&p, text, Some(base))?.expect("legacy title panel");
+        let (larger, _, top_y) = panel(&p, text, Some(OverlayStyle { scale_percent: 130, ..base }))?.expect("large title panel");
+        assert!(larger.height() > original.height() && larger.width() > original.width());
+        assert_eq!(top_y, base_y, "Subtitle inset must not move a title");
+        let (padded, _, _) = panel(&p, text, Some(OverlayStyle { extra_padding_percent: 3, ..base }))?.expect("padded title panel");
+        let pad = p.canvas.height * 3 / 100;
+        assert_eq!(padded.dimensions(), (original.width() + 2 * pad, original.height() + 2 * pad));
+        assert_eq!(image::imageops::crop_imm(&padded, pad, pad, original.width(), original.height()).to_image(), original);
+        let clear = OverlayStyle { backing: TitleBacking::None, ..base };
+        assert_eq!(panel(&p, text, Some(clear))?, panel(&p, text, Some(OverlayStyle { extra_padding_percent: 6, ..clear }))?);
+
+        let long = format!("{}\n{}", "A very long word without much room ".repeat(20), text.repeat(20));
+        p.caption_inset_percent = 25;
+        for (width, height) in [(16, 16), (16, 256), (240, 640), (1920, 1080)] {
+            p.canvas = Canvas { width, height, fps: 25 };
+            for body in ["A", &long] {
+                for style in [None, Some(OverlayStyle { scale_percent: 175, extra_padding_percent: 6, ..base })] {
+                    let candidate = panel(&p, body, style)?;
+                    if body == "A" {
+                        assert!(candidate.is_some(), "a short overlay disappeared at {width}×{height}");
+                    }
+                    if let Some((overlay, x, y)) = candidate {
+                        assert!(x + overlay.width() <= width && y + overlay.height() <= height);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

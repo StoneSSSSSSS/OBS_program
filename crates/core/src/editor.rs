@@ -11,7 +11,11 @@ mod portable;
 #[cfg(windows)]
 pub use portable::CollectionDestinationOccupied;
 mod storage;
-pub use captions::{Caption, CaptionPosition, CaptionRun, CaptionSize, OverlayStyle, TitleBacking, TitlePosition, TitleSize};
+pub use captions::{
+    Caption, CaptionPosition, CaptionRun, CaptionSize, OverlayStyle, TitleBacking, TitlePosition,
+    TitleSize, CAPTION_INSET_PERCENT, DEFAULT_CAPTION_INSET_PERCENT, TITLE_PADDING_PERCENT,
+    TITLE_SCALE_PERCENT,
+};
 #[cfg(test)]
 mod tests;
 
@@ -215,6 +219,8 @@ pub struct Project {
     pub caption_position: CaptionPosition,
     #[serde(default, skip_serializing_if = "CaptionSize::is_standard")]
     pub caption_size: CaptionSize,
+    #[serde(default = "captions::default_caption_inset", skip_serializing_if = "captions::is_default_caption_inset")]
+    pub caption_inset_percent: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cues: Vec<u64>,
 }
@@ -225,7 +231,7 @@ impl Default for Project {
             format: "clipvault-editor".into(), version: 1, next_id: 1, name: "Untitled".into(),
             canvas: Canvas { width: 1280, height: 720, fps: 30 },
             assets: Vec::new(), shots: Vec::new(), sounds: Vec::new(), captions: Vec::new(), caption_position: CaptionPosition::default(),
-            caption_size: CaptionSize::default(), cues: Vec::new(),
+            caption_size: CaptionSize::default(), caption_inset_percent: DEFAULT_CAPTION_INSET_PERCENT, cues: Vec::new(),
         }
     }
 }
@@ -411,6 +417,7 @@ impl Project {
         let Canvas {width,height,fps} = self.canvas;
         ensure!(width >= 16 && height >= 16 && width <= 8192 && height <= 8192 && width % 2 == 0 && height % 2 == 0, "Choose even canvas dimensions from 16 to 8192.");
         ensure!((1..=120).contains(&fps), "Choose a frame rate from 1 to 120.");
+        ensure!(CAPTION_INSET_PERCENT.contains(&self.caption_inset_percent), "Choose a subtitle inset from 0% to 25%.");
         let mut ids = HashSet::new();
         let mut assets = HashMap::new();
         for asset in &self.assets {
@@ -451,6 +458,9 @@ impl Project {
             ensure!(ids.insert(cue.id), "A caption ID is duplicated.");
             ensure!(!cue.text.trim().is_empty(), "Enter the caption text.");
             cue.range.check(i64::MAX as u64)?;
+            if let Some(style) = cue.overlay {
+                style.validate()?;
+            }
         }
         self.validate_cues()?;
         ensure!(self.next_id > 0 && ids.iter().all(|id| *id > 0 && *id < self.next_id), "Invalid project item IDs.");

@@ -101,7 +101,7 @@ fn styled_titles_overlay_the_same_shot_and_coexist_with_subtitles() -> Result<()
         (40, 65, TitlePosition::Center, TitleSize::Small, TitleBacking::None),
     ] {
         let span = Span { start: frame_tick(start, 25), end: frame_tick(end, 25) };
-        project.timed_text("EXHIBIT".into(), span, Some(OverlayStyle { position, size, backing }))?;
+        project.timed_text("EXHIBIT".into(), span, Some(OverlayStyle { position, size, backing, ..Default::default() }))?;
     }
     project.caption("Sous-titre".into(), Span { start: 2 * S, end: 3 * S + S / 2 })?;
     let output = out.path().join("styled-titles.mp4");
@@ -389,6 +389,66 @@ fn off_grid_still_cut_matches_preview_at_caption_start_and_exclusive_end() -> Re
                 assert_eq!(r > g, at >= cut, "{path} picture at {at} ticks and {fps} fps");
                 assert_eq!(caption_ink > 100, cue.start <= at && at < cue.end,
                     "{path} caption at {at} ticks and {fps} fps: {caption_ink} bright pixels");
+            }
+        }
+    }
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "requires a Windows media profile and native encoders"]
+fn inset_and_two_independent_title_overlays_match_paused_proxy_and_mp4() -> Result<()> {
+    use cv_core::editor::{frame_tick, OverlayStyle, TitleBacking, TitlePosition, TitleSize};
+
+    let base = PathBuf::from(std::env::var_os("CLIPVAULT_DATA_DIR").context("choose a test profile")?);
+    let out = tempfile::tempdir_in(base)?;
+    let mut project = Project::default();
+    project.canvas = Canvas { width: 640, height: 360, fps: 25 };
+    project.caption_inset_percent = 13;
+    project.color([24, 142, 53], 4 * S)?;
+    let top = OverlayStyle { position: TitlePosition::Top, size: TitleSize::Small, scale_percent: 130, extra_padding_percent: 3, ..Default::default() };
+    let center = OverlayStyle { size: TitleSize::Small, scale_percent: 85, backing: TitleBacking::None, ..Default::default() };
+    project.timed_text("Première projection\nMeet at the café".into(), Span { start: S, end: 3 * S }, Some(top))?;
+    project.timed_text("Salle ouverte".into(), Span { start: 30 * S / 25, end: 60 * S / 25 }, Some(center))?;
+    project.caption("Bienvenue au café.".into(), Span { start: S, end: 45 * S / 25 })?;
+    let editable = out.path().join("dual.cvproj");
+    project.save(&editable)?;
+    let project = Project::load(&editable)?;
+    let published = out.path().join("published.mp4");
+    render(&project, &published, &RenderControl::default())?;
+    let proxy = out.path().join("proxy.mp4");
+    let proxy_start = frame_tick(12, 25);
+    render(&project.slice(Span { start: proxy_start, end: 4 * S })?, &proxy, &RenderControl::default())?;
+    let readers = [(Mp4Reader::open(&published)?, 0), (Mp4Reader::open(&proxy)?, proxy_start)];
+    let decode = |reader: &Mp4Reader, tick| -> Result<image::RgbImage> {
+        let video = reader.video().context("Missing subtitle and title test video")?;
+        let (img, _) = frame_at_time(reader, video, tick as f64 / S as f64 + 0.000001)?;
+        Ok(nv12_to_rgb(&img, 640))
+    };
+    let footprint = |img: &image::RgbImage, bounds: std::ops::Range<u32>| -> (u32, u32) {
+        let mut first = bounds.end;
+        let mut last = bounds.start;
+        for y in bounds {
+            if (60..580).filter(|&x| img.get_pixel(x, y).0.iter().all(|&channel| channel > 180)).count() > 1 {
+                first = first.min(y);
+                last = last.max(y + 1);
+            }
+        }
+        if first < last { (first, last) } else { (0, 0) }
+    };
+    let bands = |image: &image::RgbImage| [0..120, 120..235, 235..360].map(|zone| footprint(image, zone));
+    for index in [24, 25, 29, 30, 44, 45, 59, 60, 74, 75] {
+        let at = frame_tick(index, 25);
+        let still = image::DynamicImage::ImageRgba8(thumbnail(&project, at, 640, 360)?).to_rgb8();
+        let still = bands(&still);
+        let expected = [(25..75).contains(&index), (30..60).contains(&index), (25..45).contains(&index)];
+        assert_eq!(still.map(|(first, last)| first < last), expected, "preview frame {index}");
+        for (reader, offset) in &readers {
+            let actual = bands(&decode(reader, at - offset)?);
+            assert_eq!(actual.map(|(first, last)| first < last), expected, "native frame {index}");
+            for ((first, last), (real_first, real_last)) in still.into_iter().zip(actual) {
+                assert!(first.abs_diff(real_first) < 4 && last.abs_diff(real_last) < 4, "frame {index}: {still:?} vs {actual:?}");
             }
         }
     }
