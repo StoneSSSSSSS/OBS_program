@@ -386,7 +386,7 @@ fn frame_steps_follow_visible_variable_rate_frames_and_clamp_at_trim() -> Result
 fn converts_nv12_directly_to_rgba() {
     let frame = DecodedFrame { pts_hns: 0, width: 4, height: 2,
         nv12: vec![16, 235, 81, 145, 145, 81, 235, 16, 128, 128, 90, 240] };
-    let direct = rgba_from_nv12(&frame);
+    let direct = rgba_from_nv12(&frame, false);
     let reference = cv_media::mf::h264dec::nv12_to_rgb(&frame, 0).into_raw();
     assert_eq!(direct.len(), 32);
     for (actual, expected) in direct.chunks_exact(4).zip(reference.chunks_exact(3)) {
@@ -395,6 +395,14 @@ fn converts_nv12_directly_to_rgba() {
             assert!(actual.abs_diff(*expected) <= 1);
         }
     }
+}
+
+#[test]
+fn displays_an_sd_composition_with_601_coefficients() {
+    let frame = DecodedFrame {
+        pts_hns: 0, width: 2, height: 2, nv12: vec![64, 64, 64, 64, 108, 89],
+    };
+    assert_eq!(rgba_from_nv12(&frame, true), [0, 95, 15, 255].repeat(4));
 }
 
 #[test]
@@ -891,7 +899,7 @@ fn exact_seek_preserves_the_picture_until_the_next_keyframe_starts() -> Result<(
         let decoded = (0..32).find_map(|_| media.picture(position).transpose()).transpose()?.context("No picture")?;
         let frame = VideoFrame {
             serial: 0, at_seconds: at, width: decoded.width as usize, height: decoded.height as usize,
-            rgba: rgba_from_nv12(&decoded),
+            rgba: rgba_from_nv12(&decoded, false),
         };
         let actual = displayed_frame(&frame);
         if actual != expected {

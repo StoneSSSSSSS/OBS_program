@@ -11,6 +11,13 @@ pub struct ColorDescription {
 
 impl ColorDescription {
     pub const BT709_LIMITED: Self = Self { primaries: 1, transfer: 1, matrix: 1, full_range: false };
+    pub const EDITOR_SD: Self = Self { matrix: 5, ..Self::BT709_LIMITED };
+
+    /// Windows' SDR composition keeps its BT.709 working primaries and transfer,
+    /// and uses BT.601 YUV coefficients at standard-definition output heights.
+    pub fn windows_editor_sdr(height: u32) -> Self {
+        if height <= 576 { Self::EDITOR_SD } else { Self::BT709_LIMITED }
+    }
 }
 
 /// A recognized MP4 color box, including legacy declarations and ICC profiles.

@@ -43,6 +43,7 @@ use windows::{
     },
     Storage::{Streams::DataReader, StorageFile},
     Win32::{
+        Media::MediaFoundation::{MFVideoTransferMatrix_BT601, MF_MT_YUV_MATRIX},
         Storage::FileSystem::MoveFileW,
         System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
     },
@@ -392,7 +393,13 @@ fn render_native(
     let profile = profile(canvas)?;
     if normalize_color {
         let values = profile.Video()?.Properties()?;
-        for (key, value) in crate::mf::h264::BT709_LIMITED_ATTRIBUTES {
+        let signal = crate::mp4::ColorDescription::windows_editor_sdr(canvas.height);
+        for (key, mut value) in crate::mf::h264::BT709_LIMITED_ATTRIBUTES {
+            if key == MF_MT_YUV_MATRIX && signal == crate::mp4::ColorDescription::EDITOR_SD {
+                // The profile signals the composition's coefficients. Changing this
+                // attribute alone does not change the pixels that Windows renders.
+                value = MFVideoTransferMatrix_BT601.0 as u32;
+            }
             values.Insert(key, &windows::Foundation::PropertyValue::CreateUInt32(value)?)?;
         }
     }

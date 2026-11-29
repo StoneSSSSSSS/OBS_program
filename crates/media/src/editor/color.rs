@@ -1,4 +1,4 @@
-//! Request a BT.709 composition only for source colors that Windows can normalize.
+//! Signal the native SDR composition only for source colors that Windows can normalize.
 
 use crate::{
     h264::avcc_matches_color,
@@ -26,7 +26,8 @@ fn supported_source(path: &Path) -> bool {
     }
     let Codec::H264 { avcc, color: Some(color) } = &track.codec else { return false };
     let Some(color) = color.description() else { return false };
-    matches!(color, ColorDescription { primaries: 1, transfer: 1, matrix: 1, .. }
+    matches!(color, ColorDescription::EDITOR_SD
+        | ColorDescription { primaries: 1, transfer: 1, matrix: 1, .. }
         | ColorDescription { primaries: 6, transfer: 6, matrix: 6, full_range: false })
         && avcc_matches_color(avcc, color)
 }
@@ -85,43 +86,76 @@ mod tests {
         Ok(color.as_ref().and_then(VideoColor::description))
     }
 
+    fn verify_picture(path: &Path, expected: [u8; 3]) -> Result<()> {
+        let reader = Mp4Reader::open(path)?;
+        let video = reader.video().context("Missing picture")?;
+        for at in [0.4, 1.4, 2.4] {
+            let (frame, _) = frame_at_time(&reader, video, at)?;
+            let (width, height) = (frame.width as usize, frame.height as usize);
+            let center = width * (height / 2) + width / 2;
+            let chroma = width * height + width * (height / 4) + (width / 2 & !1);
+            for (actual, reference) in [frame.nv12[center], frame.nv12[chroma], frame.nv12[chroma + 1]]
+                .into_iter().zip(expected)
+            {
+                assert!(actual.abs_diff(reference) <= 4, "at {at}s: {actual} vs {reference}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_editor_signals_the_converted_sdr_range_and_leaves_unknown_sources_unlabelled() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let limited = dir.path().join("limited.mp4");
         let full = dir.path().join("full.mp4");
+        let limited_601 = dir.path().join("limited-601.mp4");
+        let full_601 = dir.path().join("full-601.mp4");
         let unknown = dir.path().join("unknown.mp4");
         // Same solid picture encoded under each BT.709 nominal range.
         input(&limited, Some(ColorDescription::BT709_LIMITED), [100, 100, 154])?;
         input(&full, Some(ColorDescription { full_range: true, ..ColorDescription::BT709_LIMITED }), [98, 96, 158])?;
+        let bt601 = ColorDescription { primaries: 6, transfer: 6, matrix: 6, full_range: false };
+        input(&limited_601, Some(bt601), [102, 97, 156])?;
+        input(&full_601, Some(ColorDescription { full_range: true, ..bt601 }), [100, 93, 159])?;
         input(&unknown, None, [100, 100, 154])?;
+        assert!(!supported_source(&full_601));
         assert!(!supported_source(&unknown));
 
         let mut project = Project::default();
         project.canvas = Canvas { width: WIDTH, height: HEIGHT, fps: FPS };
-        for path in [&limited, &full] {
+        for path in [&limited, &full, &limited_601] {
             let id = project.import(path.clone(), super::super::probe(path)?)?;
             project.append(id)?;
         }
         let output = dir.path().join("normalized.mp4");
         assert!(can_normalize(&project));
         super::super::render(&project, &output, &super::super::RenderControl::default())?;
-        assert_eq!(description(&output)?, Some(ColorDescription::BT709_LIMITED));
-        let reader = Mp4Reader::open(&output)?;
-        let video = reader.video().context("Missing picture")?;
-        for at in [0.4, 1.4] {
-            let (frame, _) = frame_at_time(&reader, video, at)?;
-            let center = WIDTH as usize * (HEIGHT as usize / 2) + WIDTH as usize / 2;
-            let chroma = AREA + WIDTH as usize * (HEIGHT as usize / 4) + WIDTH as usize / 2;
-            for (actual, reference) in [frame.nv12[center], frame.nv12[chroma], frame.nv12[chroma + 1]]
-                .into_iter().zip([100, 100, 154])
-            {
-                assert!(actual.abs_diff(reference) <= 5, "at {at}s: {actual} vs {reference}");
-            }
-        }
+        assert_eq!(description(&output)?, Some(ColorDescription::EDITOR_SD));
+        verify_picture(&output, [102, 97, 156])?;
 
-        let id = project.import(unknown.clone(), super::super::probe(&unknown)?)?;
-        project.append(id)?;
+        let mut round_trip = Project::default();
+        round_trip.canvas = project.canvas;
+        let id = round_trip.import(output.clone(), super::super::probe(&output)?)?;
+        round_trip.append(id)?;
+        assert!(can_normalize(&round_trip));
+        let restored = dir.path().join("round-trip.mp4");
+        super::super::render(&round_trip, &restored, &super::super::RenderControl::default())?;
+        assert_eq!(description(&restored)?, Some(ColorDescription::EDITOR_SD));
+        verify_picture(&restored, [102, 97, 156])?;
+
+        // The native matrix changes at 576 lines, regardless of width.
+        project.canvas.height = 578;
+        let output = dir.path().join("normalized-hd.mp4");
+        super::super::render(&project, &output, &super::super::RenderControl::default())?;
+        assert_eq!(description(&output)?, Some(ColorDescription::BT709_LIMITED));
+        verify_picture(&output, [100, 100, 154])?;
+        project.canvas.height = HEIGHT;
+
+        for path in [full_601, unknown] {
+            let info = super::super::probe(&path)?;
+            let id = project.import(path, info)?;
+            project.append(id)?;
+        }
         assert!(!can_normalize(&project));
         let output = dir.path().join("unknown-output.mp4");
         super::super::render(&project, &output, &super::super::RenderControl::default())?;

@@ -8,7 +8,7 @@ use cv_core::model::AudioEdit;
 use cv_media::audioread::{TrackPcm, OUT_RATE};
 use cv_media::mf::h264dec::{DecodedFrame, VideoDecoder};
 use cv_media::mp4::reader::{Mp4Reader, Sample};
-use cv_media::mp4::Codec;
+use cv_media::mp4::{Codec, ColorDescription};
 use cv_media::probe::{mix_gains, probe_reader, MediaInfo};
 use eframe::egui;
 use parking_lot::Mutex;
@@ -945,26 +945,34 @@ impl Playback {
         self.state.last_frame = pts >= media.last_frame;
         let width = frame.width as usize;
         let height = frame.height as usize;
-        let rgba = rgba_from_nv12(&frame);
+        let codec = &media.reader.tracks[media.video].codec;
+        let signal = match codec {
+            Codec::H264 { color: Some(color), .. } => color.description(),
+            _ if media.editor_segment.is_some() => Some(ColorDescription::windows_editor_sdr(frame.height)),
+            _ => None,
+        };
+        let rgba = rgba_from_nv12(&frame, signal == Some(ColorDescription::EDITOR_SD));
         self.serial += 1;
         Ok(Some(VideoFrame { serial: self.serial, at_seconds: media.source_start_seconds() + media.frame_seconds(pts), width, height, rgba }))
     }
 }
 
-/// Write the texture pixels directly, using the same limited-range BT.709
-/// matrix as thumbnails. Each pair of adjacent pixels shares chroma.
-fn rgba_from_nv12(frame: &DecodedFrame) -> Vec<u8> {
+/// Write the texture pixels directly. The editor's SD proxies use BT.601
+/// coefficients, while the other limited-range playback paths use BT.709.
+fn rgba_from_nv12(frame: &DecodedFrame, bt601: bool) -> Vec<u8> {
     let width = frame.width as usize;
     let height = frame.height as usize;
     let (luma, chroma) = frame.nv12.split_at(width * height);
     let mut rgba = Vec::with_capacity(luma.len() * 4);
     let channel = |v: i32| (v >> 8).clamp(0, 255) as u8;
+    let (red_v, green_u, green_v, blue_u) =
+        if bt601 { (409, 100, 208, 516) } else { (459, 55, 136, 541) };
     for (row, y) in luma.chunks_exact(width).enumerate() {
         let uv = &chroma[row / 2 * width..][..width];
         for (y, uv) in y.chunks_exact(2).zip(uv.chunks_exact(2)) {
             let u = i32::from(uv[0]) - 128;
             let v = i32::from(uv[1]) - 128;
-            let (r, g, b) = (459 * v, -55 * u - 136 * v, 541 * u);
+            let (r, g, b) = (red_v * v, -green_u * u - green_v * v, blue_u * u);
             for &luma in y {
                 let luma = 298 * (i32::from(luma) - 16);
                 rgba.extend_from_slice(&[channel(luma + r), channel(luma + g), channel(luma + b), 255]);
