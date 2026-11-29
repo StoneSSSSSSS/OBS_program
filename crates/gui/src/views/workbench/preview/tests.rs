@@ -269,6 +269,31 @@ fn final_seek_in_a_short_program_uses_one_bounded_proxy() {
 }
 
 #[test]
+fn compact_seeking_overlay_identifies_the_held_and_requested_frames() -> Result<()> {
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    let mut project = Project::default();
+    project.canvas.fps = 24;
+    project.color([12; 3], 9 * TICKS_PER_SECOND)?;
+    let shown = frame_tick(29, 24);
+    let requested = frame_tick(30, 24);
+    let preview = Preview { displayed: Some((1, shown)), shown: Some((1, shown)), ..Preview::default() };
+    let rect = Rect::from_min_size(egui::pos2(12.0, 12.0), egui::vec2(138.0, 245.0));
+    let input = egui::RawInput { screen_rect: Some(rect.expand(12.0)), ..Default::default() };
+    let mut result = ctx.run_ui(input, |ui| {
+        preview.picture(ui, rect, &project, Color32::WHITE, 1, requested);
+    });
+    result.textures_delta.clear();
+    let label = result.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Showing frame 30\nSeeking frame 31…" => Some(text),
+        _ => None,
+    }).expect("both picture numbers");
+    assert_eq!(label.galley.rows.len(), 2);
+    assert!(rect.contains_rect(label.visual_bounding_rect()));
+    Ok(())
+}
+
+#[test]
 fn cancelled_export_keeps_its_destination_and_late_cancel_preserves_results() -> Result<()> {
     let destination = PathBuf::from("chosen.mp4");
     for (result, expected) in [

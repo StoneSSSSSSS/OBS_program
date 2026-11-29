@@ -493,12 +493,14 @@ impl Preview {
                 frame_number(shown_at, fps) != frame_number(target, fps)
             } else { self.shown != Some((revision, at)) };
             if frame_revision != revision {
-                Some((format!("Updating edit at {}…", super::precise_clock(at)), theme::TEXT))
+                Some((format!("Updating frame {}…", frame_number(target, fps) + 1), theme::TEXT))
             } else if !self.playing && seeking {
-                Some((format!("Showing {} · Seeking {}…", super::precise_clock(shown_at), super::precise_clock(target)), theme::TEXT))
+                Some((format!("Showing frame {}\nSeeking frame {}…",
+                    frame_number(shown_at, fps) + 1, frame_number(target, fps) + 1), theme::TEXT))
             } else { None }
         } else {
-            Some((format!("Loading frame at {}…", super::precise_clock(preview_time(project, at))), theme::TEXT))
+            let frame = frame_number(preview_time(project, at), project.canvas.fps) + 1;
+            Some((format!("Loading frame {frame}…"), theme::TEXT))
         };
         if let Some((message, color)) = message {
             let message = if rect.width() >= 110.0 { message }
@@ -510,7 +512,7 @@ impl Preview {
                 else { "Loading…".into() };
             let mut text = egui::text::LayoutJob::simple(message, FontId::proportional(13.0), color, (rect.width() - 16.0).max(1.0));
             text.wrap.max_rows = 2;
-            text.wrap.break_anywhere = true;
+            text.wrap.break_anywhere = self.error.is_some();
             let galley = painter.layout_job(text);
             let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
             let backdrop = Rect::from_min_size(pos, galley.size()).expand(4.0);
