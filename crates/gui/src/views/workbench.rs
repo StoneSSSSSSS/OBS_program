@@ -1924,7 +1924,10 @@ impl Workbench {
             rfd::FileDialog::new().set_parent(frame).set_title("Export MP4")
                 .set_directory(folder).add_filter("MP4 video", &["mp4"])
                 .set_file_name(suggest_output(&preferred, |p| Some(p) == alternate_for || p.exists())).save_file()
-        }) else { return; };
+        }) else {
+            self.notice = Some(Notice::Info("Export cancelled before rendering.".into()));
+            return;
+        };
         self.start_export(path, ctx);
     }
 
