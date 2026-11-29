@@ -71,7 +71,7 @@ Long clip titles stay in the library, including punctuation and emoji. ClipVault
 
 For development, use a Windows Rust toolchain with a linker and Windows SDK. Run `cargo check --workspace` for a source check and `cargo test -p clipvault-core --lib` for the logic suite. Physical display and microphone checks are opt-in. To run them in a dedicated Windows test session, use `cargo test --locked -p clipvault-media --lib capture::tests:: -- --ignored --test-threads=1`. These checks sample the primary display and default microphone in memory and play a short tone. Set `CLIPVAULT_DATA_DIR` to an isolated directory and configure test media folders when exercising the service.
 
-To build the two Windows executables from source, run `cargo build --release --locked` at the workspace root. Open `target\release\clipvault.exe` to run that build. For a per-user installation with shortcuts, run `scripts\install.ps1` from PowerShell after the release build finishes.
+To build the two Windows executables from source, run `cargo build --release --locked` at the workspace root. Run `scripts\package-portable.ps1` to refresh `ClipVault\ClipVault.exe`, the project shortcut and the portable ZIP. Use `-Binaries` if Cargo placed the release in a different directory. The packaging script leaves your recording service running. For a per-user installation with shortcuts, run `scripts\install.ps1` from PowerShell after the release build finishes.
 
 See [TODO.md](TODO.md) for the current rewrite and verification status.
 
