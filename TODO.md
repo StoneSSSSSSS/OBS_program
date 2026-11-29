@@ -47,11 +47,11 @@
 
 ## Recording issues from independent review
 
-- [ ] Preserve archive source files from the moment a clip or export enters the queue until the worker finishes or cancels. Exercise retention and Keep on both sides of a cut while the worker waits and while it reads.
+- [ ] Preserve archive source files from the moment a clip or export enters the queue until the worker finishes or cancels. A disposable Windows handle test held both sides of a cut, allowed the recorder to append, blocked moves and deletes, and allowed them after release. Run the same cases through ClipVault’s job queue, including cancellation during rendering.
 - [ ] Publish new recording filenames atomically. A disposable Windows test reproduced truncation when another writer created the selected name first. A candidate no-overwrite operation preserved the existing file across 16 simultaneous writers. The native muxer regression still needs to run.
-- [ ] During low-space cleanup, count bytes from eligible recordings that were actually removed. Check an older protected import, a locked recording and a saved-clip alias before deleting another file.
-- [ ] Exercise a multi-second encoder stall with no capture restart. Verify the archive represents the missing wall time and a cut spanning it reports the recorded intervals correctly.
-- [ ] Re-index a native archive under a different Windows time zone. Verify absolute capture time and explicitly renamed recordings, including files with a same-second suffix.
+- [ ] During low-space cleanup, count bytes from eligible recordings that were actually removed. Windows filesystem checks covered locked files, hardlinks and a junction into Exports. Removing one eligible fixture returned 65,536 bytes on its volume. Verify the service still meets its configured free-space target when earlier candidates cannot be removed.
+- [ ] Exercise a multi-second encoder stall with no capture restart. An independently constructed MP4 placed the first recovered picture at 5.000 seconds. The previous timing model placed it at 0.440 seconds. All 20 decoded pictures and all 94 AAC packets matched across the two files. Verify this timing through the recorder and cutter.
+- [ ] Re-index a native archive under a different Windows time zone. A Windows time-zone model reproduced a two-hour shift on a fresh scan of a Mountain recording in Eastern time. Verify the service preserves the absolute time of newly tagged recordings and honors explicit date changes. Older files without a catalog or capture-zone evidence can remain ambiguous.
 
 ## Next verification
 
