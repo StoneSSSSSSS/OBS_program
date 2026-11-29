@@ -552,9 +552,16 @@ pub fn thumbnail(project: &Project, at: u64, width: u32, height: u32) -> Result<
     thumbnail_winrt(project, at, width, height)
 }
 
-/// Keep a framed preview on the original shot's sampling phase when the
-/// in-point is close enough or the source and project grids repeat each second.
+/// Keep a playback window on the shot's original phase when it takes at most
+/// a short additional lead-in.
 pub fn framed_preview_start(project: &Project, at: u64, nominal_start: u64) -> u64 {
+    align_framed_preview_start(project, at, nominal_start, TICKS_PER_SECOND)
+}
+
+// A 30000/1001 source in a 24 fps project repeats phases after 1001 output frames.
+const MAX_THUMBNAIL_PHASE_PERIOD: u64 = 42 * TICKS_PER_SECOND;
+
+fn align_framed_preview_start(project: &Project, at: u64, nominal_start: u64, max_extra: u64) -> u64 {
     let mut shot_start = 0;
     for shot in &project.shots {
         let end = shot_start + shot.range.len();
@@ -567,8 +574,14 @@ pub fn framed_preview_start(project: &Project, at: u64, nominal_start: u64) -> u
                         if offset <= 3 * TICKS_PER_SECOND / 2 {
                             return shot_start;
                         }
-                        if scrub::has_whole_second_picture_grid(&asset.path) {
-                            return nominal_start - offset % TICKS_PER_SECOND;
+                        let fps = project.canvas.fps;
+                        if let Some(period) = scrub::phase_period_frames(&asset.path, fps) {
+                            let period_ticks = cv_core::editor::frame_tick(period, fps);
+                            if period_ticks <= max_extra {
+                                let frames_before = offset as u128 * u128::from(fps) / u128::from(TICKS_PER_SECOND);
+                                let cycles = frames_before as u64 / period;
+                                return shot_start + cv_core::editor::frame_tick(cycles * period, fps);
+                            }
                         }
                     }
                 }
@@ -586,7 +599,7 @@ fn thumbnail_winrt(project: &Project, at: u64, width: u32, height: u32) -> Resul
     fs::create_dir_all(&scratch)?;
     let work = tempfile::Builder::new().prefix("frame-").tempdir_in(scratch)?;
     let window = Span {
-        start: framed_preview_start(project, at, at.saturating_sub(TICKS_PER_SECOND / 2)),
+        start: align_framed_preview_start(project, at, at.saturating_sub(TICKS_PER_SECOND / 2), MAX_THUMBNAIL_PHASE_PERIOD),
         end: at.saturating_add(TICKS_PER_SECOND / 2).min(project.duration()),
     };
     let mut nearby = project.slice(window)?;

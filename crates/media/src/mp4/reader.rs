@@ -306,6 +306,10 @@ fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
 impl Mp4Reader {
     pub fn open(path: &Path) -> Result<Mp4Reader> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::open_file(path, file)
+    }
+
+    pub(crate) fn open_file(path: &Path, file: File) -> Result<Mp4Reader> {
         let mut r = Mp4Reader {
             path: path.to_path_buf(),
             file,

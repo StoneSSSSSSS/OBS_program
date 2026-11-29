@@ -217,3 +217,23 @@ fn bench_winrt_angle_join() -> Result<()> {
 fn bench_direct_angle_join() -> Result<()> {
     benchmark("Direct", thumbnail)
 }
+
+#[test]
+fn source_version_changes_when_a_file_grows_or_is_replaced() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join("clip.mp4");
+    let original = File::create(&path)?;
+    original.set_len(32)?;
+    let first = file_version(&original).unwrap();
+    assert_eq!(file_version(&File::open(&path)?), Some(first));
+
+    original.set_len(64)?;
+    let grown = file_version(&original).unwrap();
+    assert_ne!(first, grown);
+    fs::rename(&path, scratch.path().join("old.mp4"))?;
+    let replacement = File::create(&path)?;
+    replacement.set_len(64)?;
+    assert_ne!(file_version(&replacement), Some(grown));
+    assert_eq!(file_version(&original), Some(grown));
+    Ok(())
+}

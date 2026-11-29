@@ -9,14 +9,61 @@ use anyhow::Result;
 use cv_core::editor::{AssetKind, Project, Source, Span, TICKS_PER_SECOND};
 use image::{imageops, DynamicImage, Rgba, RgbaImage};
 
-/// Whether advancing the movie clock by one second repeats the source phase.
-pub(super) fn has_whole_second_picture_grid(path: &std::path::Path) -> bool {
-    let Ok(reader) = Mp4Reader::open(path) else { return false; };
-    let Some((track, samples)) = reader.editor_scrub_track() else { return false; };
-    let Some(first) = samples.first() else { return false; };
-    let step = u64::from(first.duration);
-    step != 0 && u64::from(track.timescale) % step == 0
-        && has_contiguous_pictures(samples, step)
+use parking_lot::{const_mutex, Mutex};
+use std::{collections::VecDeque, fs::File, os::windows::io::AsRawHandle, path::Path};
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+};
+
+type FileVersion = [u32; 7];
+type PictureCadence = (u64, u64);
+
+const CADENCE_CACHE_SIZE: usize = 16;
+static CADENCES: Mutex<VecDeque<(FileVersion, Option<PictureCadence>)>> = const_mutex(VecDeque::new());
+
+fn file_version(file: &File) -> Option<FileVersion> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The owned File keeps its handle valid for the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()? };
+    Some([
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+        info.nFileSizeHigh, info.nFileSizeLow,
+        info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime,
+    ])
+}
+
+fn inspect_cadence(reader: &Mp4Reader) -> Option<PictureCadence> {
+    let (track, samples) = reader.editor_scrub_track()?;
+    let step = u64::from(samples.first()?.duration);
+    let timescale = u64::from(track.timescale);
+    (step != 0 && timescale != 0 && has_contiguous_pictures(samples, step))
+        .then_some((step, timescale))
+}
+
+fn picture_cadence(path: &Path) -> Option<PictureCadence> {
+    let file = File::open(path).ok()?;
+    let version = file_version(&file)?;
+    {
+        let mut cache = CADENCES.lock();
+        if let Some(index) = cache.iter().position(|entry| entry.0 == version) {
+            let entry = cache.remove(index)?;
+            cache.push_front(entry);
+            return entry.1;
+        }
+    }
+
+    let reader = Mp4Reader::open_file(path, file.try_clone().ok()?).ok()?;
+    let cadence = inspect_cadence(&reader);
+    // Reject a file edited during the scan or replaced under the same path.
+    if file_version(&file) != Some(version) || file_version(&File::open(path).ok()?) != Some(version) {
+        return None;
+    }
+    let mut cache = CADENCES.lock();
+    cache.retain(|entry| entry.0 != version);
+    cache.push_front((version, cadence));
+    cache.truncate(CADENCE_CACHE_SIZE);
+    cadence
 }
 
 fn has_contiguous_pictures(samples: &[Sample], step: u64) -> bool {
@@ -24,6 +71,19 @@ fn has_contiguous_pictures(samples: &[Sample], step: u64) -> bool {
         sample.cts == 0 && u64::from(sample.duration) == step
             && sample.dts == i as u64 * step && sample.size != 0
     })
+}
+
+pub(super) fn phase_period_frames(path: &Path, project_fps: u32) -> Option<u64> {
+    let (step, timescale) = picture_cadence(path)?;
+    let cadence = step.checked_mul(u64::from(project_fps)).filter(|period| *period != 0)?;
+    let mut divisor = timescale;
+    let mut remainder = cadence;
+    while remainder != 0 {
+        let next = divisor % remainder;
+        divisor = remainder;
+        remainder = next;
+    }
+    Some(cadence / divisor)
 }
 
 pub(super) fn picture(project: &Project, at: u64, width: u32, height: u32) -> Result<Option<RgbaImage>> {
