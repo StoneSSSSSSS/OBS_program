@@ -156,6 +156,8 @@ The preceding sports test scored 83/100. Its 135-frame edit and original sound m
 
 ## Native verification
 
+After the voice editor’s process exited, a fresh copy of the packaged Windows editor opened both saved tutorial mixes in a new profile. The timeline showed 10% and 32% for the respective music beds. Re-exporting each project reproduced its earlier 300 decoded pictures and timestamps, plus all 576,000 presented stereo sample frames. The three source files and both editable projects retained their original hashes.
+
 The Windows release from `d562148` re-exported the exact 640 × 360 sports project that previously produced a dark green court. With each file’s declared color matrix, the green patch now matches RGB (0, 93, 14) on all 70 wide pictures. The old export produced (0, 79, 12). On all 50 replay pictures, the new patch is within one RGB level of the source in every channel. The two renders have identical decoded YUV pictures, frame timestamps and 230,400 presented stereo sample frames. The difference comes from the SD color matrix declared in the new output.
 
 A forced exit after duplicating the last shot in a three-shot project left an editable recovery copy. A fresh Windows app process recovered four shots, saved a new project, reopened it and exported 363 decodable pictures. All ten inputs and the original project retained their hashes. Saving the recovered edit cleared its temporary recovery copy.
