@@ -978,7 +978,7 @@ impl Workbench {
                     self.preview_scrub(ui, duration);
                 }
                 if self.history.project.captions.iter().any(|cue| cue.overlay.is_none()) {
-                    self.caption_readout(ui);
+                    self.caption_readout(ui, captions::ReadoutLayout::SingleLine);
                 }
                 if !focused {
                     ui.separator();
@@ -1062,13 +1062,13 @@ impl Workbench {
     fn compact_stage_card(&mut self, ui: &mut Ui, accent: Color32) {
         card(ui, |ui| {
             let transport_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-            let readout_height = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+            let readout_height = captions::compact_readout_height(ui) + ui.spacing().item_spacing.y;
             let transcript = self.history.project.captions.iter().any(|cue| cue.overlay.is_none())
                 && ui.available_height() >= 66.0 + transport_height + readout_height;
             let caption_height = if transcript { readout_height } else { 0.0 };
             let height = (ui.available_height() - transport_height - caption_height).max(42.0);
             self.preview_picture(ui, accent, height);
-            if transcript { self.caption_readout(ui); }
+            if transcript { self.caption_readout(ui, captions::ReadoutLayout::Compact); }
             ui.horizontal(|ui| {
                 if ui.available_width() < 360.0 { ui.spacing_mut().button_padding.x = 7.0; }
                 let duration = self.history.project.duration();
@@ -1092,17 +1092,18 @@ impl Workbench {
                 let audio_only = !self.history.project.sounds.is_empty() && self.history.project.visual_duration() == 0;
                 ui.strong(if audio_only { "Preview · Audio only" } else { "Preview" });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let short = ui.available_width() < 238.0;
+                    let short = ui.available_width() < if compact_header { 340.0 } else { 238.0 };
                     self.preview_size_button(ui, short);
                     self.frame_rate_menu(ui);
-                    if ui.available_width() >= 68.0 {
+                    // Subtitle text gets the remaining header width when vertical space is limited.
+                    if compact_header && ui.available_width() >= 124.0 {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            self.caption_readout(ui, captions::ReadoutLayout::Compact);
+                        });
+                        inline_caption = true;
+                    } else if ui.available_width() >= 68.0 {
                         let canvas = self.history.project.canvas;
                         ui.label(theme::small(format!("{}×{}", canvas.width, canvas.height)));
-                    }
-                    // Use spare header width in a short monitor to retain the picture and transport.
-                    if compact_header && ui.available_width() >= 124.0 {
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.caption_readout(ui));
-                        inline_caption = true;
                     }
                 });
             });
@@ -1110,17 +1111,22 @@ impl Workbench {
             // Leave the full transport buttons and card margin inside the focused monitor.
             let scrub_height = if self.preview_expanded { 39.0 } else { 0.0 };
             let gap = ui.spacing().item_spacing.y;
-            let (readout_height, readout_minimum) = if extended {
-                (ui.spacing().interact_size.y + gap, 154.0)
+            let (readout_height, readout_minimum, readout_layout) = if extended {
+                (ui.spacing().interact_size.y + gap, 154.0, captions::ReadoutLayout::SingleLine)
             } else {
-                let height = ui.text_style_height(&egui::TextStyle::Body) + gap;
-                (height, 66.0 + transport + height + 5.0)
+                let (row, layout) = if compact_header {
+                    (captions::compact_readout_height(ui), captions::ReadoutLayout::Compact)
+                } else {
+                    (ui.text_style_height(&egui::TextStyle::Body), captions::ReadoutLayout::SingleLine)
+                };
+                let height = row + gap;
+                (height, 66.0 + transport + height + 5.0, layout)
             };
             let transcript = has_captions && !inline_caption && ui.available_height() >= readout_minimum;
             let caption_height = if transcript { readout_height } else { 0.0 };
             let height = (ui.available_height() - transport - scrub_height - caption_height - 5.0).max(42.0);
             self.preview_picture(ui, accent, height);
-            if transcript { self.caption_readout(ui); }
+            if transcript { self.caption_readout(ui, readout_layout); }
             if self.preview_expanded { self.preview_scrub(ui, duration); }
             self.preview_transport(ui, duration);
         });
@@ -1181,12 +1187,12 @@ impl Workbench {
         if response.clicked() { self.toggle_play(ui.ctx()); }
     }
 
-    fn caption_readout(&mut self, ui: &mut Ui) {
+    fn caption_readout(&mut self, ui: &mut Ui, layout: captions::ReadoutLayout) {
         let project = &self.history.project;
         let fps = project.canvas.fps;
         let at = self.preview.playing_frame_time(self.revision).unwrap_or(self.playhead);
         let visible = preview_frame(at, project.duration(), fps).map_or(0, |frame| frame_tick(frame, fps));
-        self.captions.readout(ui, project, self.revision, visible);
+        self.captions.readout(ui, project, self.revision, visible, layout);
     }
 
     fn play_button(&mut self, ui: &mut Ui, duration: u64) {
@@ -2654,43 +2660,69 @@ mod workbench_tests {
     }
 
     #[test]
-    fn short_wide_preview_uses_header_space_for_the_caption_without_losing_picture_or_transport() {
+    fn compact_caption_readout_keeps_the_ferry_cue_and_two_lines_without_reflow() {
         use cv_core::editor::Span;
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        theme::apply(&ctx, Color32::LIGHT_BLUE, 1.0);
-        let mut editor = Workbench::default();
-        let end = 8 * TICKS_PER_SECOND;
-        editor.history.project.color([24; 3], end).unwrap();
-        editor.history.project.caption("Entrée libre".into(), Span { start: TICKS_PER_SECOND, end: 3 * TICKS_PER_SECOND }).unwrap();
-        let long = format!("Visita guiada\n{}", "Éléments accesibles · ".repeat(10));
-        editor.history.project.caption(long.clone(), Span { start: 3 * TICKS_PER_SECOND, end }).unwrap();
-        let stage = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(492.0, 187.0));
-        let input = egui::RawInput { screen_rect: Some(stage), ..Default::default() };
-        for (at, expected, elided) in [(2 * TICKS_PER_SECOND, "Entrée libre", false), (3 * TICKS_PER_SECOND, "Visita guiada", true)] {
-            editor.playhead = at;
-            let mut output = ctx.run_ui(input.clone(), |ui| {
-                region(ui, "short-preview", stage, |ui| editor.stage_card(ui, Color32::LIGHT_BLUE));
-            });
-            output.textures_delta.clear();
-            let mut caption_y = None;
-            let mut heading_y = None;
-            for shape in &output.shapes {
-                let egui::Shape::Text(text) = &shape.shape else { continue };
-                if text.galley.text().starts_with(expected) {
-                    assert_eq!(text.galley.elided, elided);
-                    assert!(shape.clip_rect.contains_rect(text.visual_bounding_rect()));
-                    caption_y = Some(text.visual_bounding_rect().center().y);
-                }
-                if text.galley.text() == "Preview" {
-                    heading_y = Some(text.visual_bounding_rect().center().y);
-                }
+        let s = TICKS_PER_SECOND;
+        let ordinary = "Have your ticket ready.";
+        let bilingual = "Préparez votre billet.\nHave your ticket ready.";
+        let long = "Très longue annonce pour le prochain embarquement · ".repeat(8);
+
+        // The first dimensions are the 125%-scaled Windows 1100×700 viewport and its preview card.
+        for (viewport_size, stage_size, open_label) in [
+            (egui::vec2(880.0, 560.0), egui::vec2(492.0, 187.0), "Expand Preview"),
+            (egui::vec2(760.0, 520.0), egui::vec2(388.0, 181.0), "Expand"),
+        ] {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            theme::apply(&ctx, Color32::LIGHT_BLUE, 1.0);
+            let mut editor = Workbench::default();
+            editor.history.project.color([24; 3], 8 * s).unwrap();
+            for (text, start, end) in [(ordinary, 1, 3), (bilingual, 3, 5), (long.as_str(), 5, 7)] {
+                editor.history.project.caption(text.into(), Span { start: start * s, end: end * s }).unwrap();
             }
-            assert!((caption_y.expect("caption readout") - heading_y.expect("preview title")).abs() < 6.0);
-            for control in ["Play", "‹│", "│›", "Expand Preview"] {
-                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.galley.text() == control && shape.clip_rect.contains_rect(text.visual_bounding_rect()))),
-                    "missing or clipped {control}");
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, viewport_size);
+            let stage = Rect::from_min_size(egui::pos2(80.0, 127.0), stage_size);
+            let inspector = Rect::from_min_size(stage.right_top() + egui::vec2(9.0, 0.0), egui::vec2(212.0, stage.height()));
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut previous = None;
+            for (at, expected, lines, elided) in [
+                (0, "—", 1, false), (frame_tick(89, 30), ordinary, 1, false),
+                (3 * s, bilingual, 2, false), (5 * s, long.as_str(), 2, true), (7 * s, "—", 1, false),
+            ] {
+                editor.playhead = at;
+                let mut output = ctx.run_ui(input.clone(), |ui| {
+                    region(ui, "short-preview", stage, |ui| editor.stage_card(ui, Color32::LIGHT_BLUE));
+                    region(ui, "test-inspector", inspector, |ui| { ui.label("Inspector"); });
+                });
+                output.textures_delta.clear();
+                let visible = |name: &str| {
+                    output.shapes.iter().find_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return None };
+                        let bounds = text.visual_bounding_rect();
+                        (text.galley.text() == name && shape.clip_rect.contains_rect(bounds))
+                            .then_some((bounds, text))
+                    }).unwrap_or_else(|| {
+                        let glyphs: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                            let egui::Shape::Text(t) = &shape.shape else { return None };
+                            Some((t.galley.text(), t.visual_bounding_rect(), shape.clip_rect))
+                        }).collect();
+                        panic!("Missing or clipped {name:?} in {viewport_size:?} at {at}: {glyphs:?}")
+                    })
+                };
+                let (caption, text) = visible(expected);
+                assert_eq!(text.galley.rows.len(), lines);
+                assert_eq!(text.galley.elided, elided);
+                let open = visible(open_label).0;
+                assert!(caption.left() >= stage.left() && caption.right() < open.left());
+                assert!((caption.center().y - open.center().y).abs() < 10.0);
+                let picture = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == Color32::BLACK && stage.contains_rect(rect.rect) => Some(rect.rect),
+                    _ => None,
+                }).expect("preview picture");
+                assert!(picture.height() >= 76.0, "preview picture shrank at {viewport_size:?}");
+                let geometry = [picture, visible("Play").0, visible("‹│").0, visible("│›").0, open, visible("Inspector").0];
+                if let Some(prior) = previous { assert_eq!(prior, geometry, "cue changed the layout"); }
+                previous = Some(geometry);
             }
         }
     }

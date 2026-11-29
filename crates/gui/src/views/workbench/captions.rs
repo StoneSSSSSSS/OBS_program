@@ -21,8 +21,18 @@ pub(super) struct Captions {
     message: String,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReadoutLayout {
+    SingleLine,
+    Compact,
+}
+
+pub(super) fn compact_readout_height(ui: &egui::Ui) -> f32 {
+    ui.spacing().interact_size.y.max(30.0)
+}
+
 impl Captions {
-    pub(super) fn readout(&mut self, ui: &mut egui::Ui, project: &Project, revision: u64, at: u64) {
+    pub(super) fn readout(&mut self, ui: &mut egui::Ui, project: &Project, revision: u64, at: u64, layout: ReadoutLayout) {
         if !self.readout.as_ref().is_some_and(|(rev, run, _)|
             *rev == revision && run.range.start <= at && at < run.range.end)
         {
@@ -31,22 +41,20 @@ impl Captions {
             self.readout = Some((revision, run, line));
         }
         if let Some((_, run, line)) = &self.readout {
-            ui.horizontal(|ui| {
-                ui.label(crate::theme::small("Caption"));
-                if line.is_empty() {
-                    ui.label("—");
-                } else {
-                    let response = ui.add(egui::Label::new(line).truncate().selectable(false).sense(egui::Sense::click()))
-                        .on_hover_text(&run.text);
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &run.text));
-                    egui::Popup::menu(&response).show(|ui| {
-                        ui.set_max_width(ui.ctx().content_rect().width().min(360.0) - 20.0);
-                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(&run.text).wrap().selectable(true));
-                        });
+            match layout {
+                ReadoutLayout::SingleLine => {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::theme::small("Caption"));
+                        if line.is_empty() {
+                            ui.label("—");
+                        } else {
+                            let response = ui.add(egui::Label::new(line).truncate().selectable(false).sense(egui::Sense::click()));
+                            show_full_caption(response, &run.text);
+                        }
                     });
                 }
-            });
+                ReadoutLayout::Compact => compact_readout(ui, &run.text),
+            }
         }
     }
 
@@ -86,6 +94,41 @@ impl Captions {
         self.end = self.start + 2.0;
         self.message.clear();
     }
+}
+
+fn compact_readout(ui: &mut egui::Ui, text: &str) {
+    let height = compact_readout_height(ui);
+    let active = !text.is_empty();
+    let sense = if active { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), sense);
+    let color = if active { crate::theme::TEXT } else { crate::theme::TEXT_DIM };
+    let display = if active { text } else { "—" };
+    let inner = rect.shrink2(egui::vec2(2.0, 0.0));
+    let mut job = egui::text::LayoutJob::simple(display.into(), egui::FontId::proportional(13.0), color, inner.width());
+    job.wrap.max_rows = 2;
+    job.sections[0].format.line_height = Some(height / 2.0);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    // Center the painted glyphs, including accents and descenders on the second line.
+    let y = rect.center().y - galley.mesh_bounds.center().y;
+    ui.painter_at(rect).galley(egui::pos2(inner.left(), y), galley, color);
+    if active {
+        if response.has_focus() {
+            ui.painter_at(rect).rect_stroke(rect.shrink(0.5), 3.0,
+                egui::Stroke::new(1.0, crate::theme::TEXT_DIM), egui::StrokeKind::Inside);
+        }
+        show_full_caption(response, text);
+    }
+}
+
+fn show_full_caption(response: egui::Response, text: &str) {
+    let response = response.on_hover_text(text);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_max_width(ui.ctx().content_rect().width().min(360.0) - 20.0);
+        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+            ui.add(egui::Label::new(text).wrap().selectable(true));
+        });
+    });
 }
 
 pub(super) fn overlay_style(ui: &mut egui::Ui, style: &mut OverlayStyle) {
