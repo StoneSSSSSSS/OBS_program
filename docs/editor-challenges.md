@@ -37,6 +37,21 @@ Run `scripts/start-editor-review.ps1 -Gui <clipvault.exe> -Brief <brief-name> -I
 3. Save screenshots for unexpected results and a reproducible action sequence. Separate a workflow observation from an idea for an enhancement.
 4. After a fix, rerun the output verification and give the brief to a fresh tester. Keep the original result alongside the retest.
 
+## Close the review
+
+Save the project, exports, screenshots and notes before ending the review. Each tester must close their assigned window after saving this evidence, including when the test is blocked. Keep the Evidence path, ProcessId and BuildSHA256 printed at launch. The stop script uses those values even if the review driver is disabled or unresponsive. It preserves the review folder and can be run again if the window has already exited. Earlier reviews use the same command with the values from their original launch.
+
+Run `scripts/stop-editor-review.ps1 -Run $review.Evidence -ProcessId $review.ProcessId -BuildSHA256 $review.BuildSHA256` for a manually launched review. In an orchestrator, put the test and evidence collection in `try` and close the review in `finally`.
+
+```powershell
+$review = .\scripts\start-editor-review.ps1 -Gui $gui -Brief $brief -Inputs $inputs -Driver
+try {
+    # Run the assigned test and save its evidence here.
+} finally {
+    .\scripts\stop-editor-review.ps1 -Run $review.Evidence -ProcessId $review.ProcessId -BuildSHA256 $review.BuildSHA256
+}
+```
+
 ## Edge-case review
 
 A separate reviewer can keep its earlier notes. Exercise an empty sequence, invalid trim, repeated source, missing or unsupported media, a destination collision, a cancelled export, a failed save, a long filename, a narrow window and keyboard focus in text fields. Check that a failed operation leaves existing files intact and can be retried. Report each case as passed, failed or untested with its evidence.

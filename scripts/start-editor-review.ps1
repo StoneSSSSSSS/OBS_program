@@ -14,8 +14,18 @@ $sourceDir = (Resolve-Path -LiteralPath $Inputs).Path
 if (!$sourceDir.StartsWith($localRoot + '\',[StringComparison]::OrdinalIgnoreCase)) {
     throw 'Place the synthetic input files inside .clipvault-local in this project.'
 }
+$qa = Join-Path $localRoot 'qa'
+$reviews = Join-Path $qa 'editor-reviews'
+foreach ($dir in $projectRoot, $localRoot, $qa, $reviews) {
+    if (!(Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+    $item = Get-Item -LiteralPath $dir -Force
+    if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected an ordinary review directory: $dir"
+    }
+}
 $runName = $Brief + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
-$run = Join-Path (Join-Path $localRoot 'qa\editor-reviews') $runName
+$run = Join-Path $reviews $runName
+[void](New-Item -ItemType Directory -Path $run)
 $folders = @('inputs', 'output', 'profile', 'tmp')
 if ($Driver) { $folders += 'driver' }
 foreach ($folder in $folders) {
@@ -50,12 +60,26 @@ if ($Driver) {
 foreach ($name in 'CLIPVAULT_RESIZE_CHECK','CLIPVAULT_INTERACTION_CHECK','CLIPVAULT_QA_CAPTURE_WINDOW','CLIPVAULT_SELFTEST') {
     $psi.EnvironmentVariables.Remove($name)
 }
+$buildHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $reviewExe).Hash
 $process = [Diagnostics.Process]::Start($psi)
-[pscustomobject]@{
-    ProcessId = $process.Id
-    BuildSHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $reviewExe).Hash
-    Inputs = Join-Path $run 'inputs'
-    Output = Join-Path $run 'output'
-    Evidence = $run
-    Driver = $driverDir
+try {
+    $identity = @{
+        ProcessId = $process.Id
+        BuildSHA256 = $buildHash
+        StartedAtUtcTicks = $process.StartTime.ToUniversalTime().Ticks
+    }
+    $identity | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'review-process.json') -Encoding utf8
+    [pscustomobject]@{
+        ProcessId = $identity.ProcessId
+        BuildSHA256 = $buildHash
+        Inputs = Join-Path $run 'inputs'
+        Output = Join-Path $run 'output'
+        Evidence = $run
+        Driver = $driverDir
+    }
+} catch {
+    if (!$process.HasExited) { $process.Kill() }
+    throw
+} finally {
+    $process.Dispose()
 }
