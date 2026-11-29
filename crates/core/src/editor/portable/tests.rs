@@ -133,7 +133,8 @@ fn leaves_existing_destination_files_and_folders_intact() -> Result<()> {
     fs::write(folder.join("keep.txt"), b"keep this folder")?;
     for destination in [&file, &folder] {
         let error = Project::default().collect_portable(destination, OsStr::new(NAME)).unwrap_err();
-        assert!(format!("{error:#}").contains("already exists"));
+        let occupied = error.downcast_ref::<CollectionDestinationOccupied>().expect("typed collision");
+        assert_eq!(&occupied.path, destination);
     }
     assert_eq!(fs::read(&file)?, b"keep this file");
     assert_eq!(fs::read(folder.join("keep.txt"))?, b"keep this folder");
@@ -151,7 +152,8 @@ fn publication_cannot_replace_a_folder_created_after_staging() -> Result<()> {
     fs::create_dir(&destination)?;
 
     let error = publish(staging, &destination).unwrap_err();
-    assert!(format!("{error:#}").contains("already exists"));
+    let occupied = error.downcast_ref::<CollectionDestinationOccupied>().expect("typed late collision");
+    assert_eq!(occupied.path, destination);
     assert_eq!(fs::read_dir(&destination)?.count(), 0);
     assert!(!staging_path.exists());
     Ok(())

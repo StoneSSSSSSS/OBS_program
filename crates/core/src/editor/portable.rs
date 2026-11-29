@@ -1,5 +1,5 @@
 use super::Project;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -11,6 +11,12 @@ use windows::{
     core::{HSTRING, PCWSTR},
     Win32::Storage::FileSystem::{MoveFileW, FILE_SHARE_READ},
 };
+
+#[derive(Debug, thiserror::Error)]
+#[error("A file or folder already exists at {}. Choose a new folder name.", .path.display())]
+pub struct CollectionDestinationOccupied {
+    pub path: PathBuf,
+}
 
 impl Project {
     /// Publish a copy of this edit and its Media Bin into a new folder.
@@ -75,7 +81,7 @@ fn copy_media(source: &Path, destination: &Path) -> Result<()> {
 
 fn require_new_destination(destination: &Path) -> Result<()> {
     match fs::symlink_metadata(destination) {
-        Ok(_) => bail!("A file or folder already exists at {}. Choose a new folder name.", destination.display()),
+        Ok(_) => Err(CollectionDestinationOccupied { path: destination.to_owned() }.into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("Check {}", destination.display())),
     }

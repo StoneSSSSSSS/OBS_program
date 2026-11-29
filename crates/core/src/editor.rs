@@ -2,12 +2,14 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod captions;
 mod cues;
 #[cfg(windows)]
 mod portable;
+#[cfg(windows)]
+pub use portable::CollectionDestinationOccupied;
 mod storage;
 pub use captions::{Caption, CaptionPosition, CaptionRun, CaptionSize, OverlayStyle, TitleBacking, TitlePosition, TitleSize};
 #[cfg(test)]
@@ -382,7 +384,7 @@ impl Project {
         Ok(())
     }
 
-    pub fn relink(&mut self, id: Id, path: PathBuf, info: AssetInfo) -> Result<()> {
+    pub fn validate_relink(&self, id: Id, path: &Path, info: AssetInfo) -> Result<()> {
         info.validate()?;
         ensure!(!path.as_os_str().is_empty(), "Choose a replacement file.");
         let original = self.asset(id).context("Choose a media item to relink.")?;
@@ -392,6 +394,11 @@ impl Project {
             let audio = self.sounds.iter().filter(|s| s.asset == id).map(|s| s.range.end);
             ensure!(visual.chain(audio).max().unwrap_or(0) <= info.duration, "The replacement is shorter than an existing edit.");
         }
+        Ok(())
+    }
+
+    pub fn relink(&mut self, id: Id, path: PathBuf, info: AssetInfo) -> Result<()> {
+        self.validate_relink(id, &path, info)?;
         let path = std::path::absolute(path)?;
         let asset = self.assets.iter_mut().find(|a| a.id == id).unwrap();
         asset.path = path;

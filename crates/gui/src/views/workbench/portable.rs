@@ -1,7 +1,7 @@
 use super::{filename, safe_name, PROJECT_EXTENSION};
 use crate::{qa_driver, theme};
 use anyhow::Result;
-use cv_core::editor::Project;
+use cv_core::editor::{CollectionDestinationOccupied, Project};
 use eframe::egui::{self, Ui};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 enum Status {
     Running(Receiver<Result<PathBuf>>),
     Saved(PathBuf),
+    Occupied(PathBuf),
     Failed(String),
 }
 
@@ -20,6 +21,10 @@ pub(super) struct Collection {
 
 impl Collection {
     pub(super) fn has_status(&self) -> bool { self.status.is_some() }
+
+    pub(super) fn has_conflict(&self) -> bool {
+        matches!(self.status, Some(Status::Occupied(_)))
+    }
 
     pub(super) fn running(&self) -> bool {
         matches!(self.status, Some(Status::Running(_)))
@@ -39,7 +44,10 @@ impl Collection {
         project: &Project,
     ) {
         let directory = cv_core::paths::data_dir();
-        let parent = current.and_then(Path::parent).unwrap_or(&directory);
+        let parent = match &self.status {
+            Some(Status::Occupied(path)) => path.parent(),
+            _ => None,
+        }.or_else(|| current.and_then(Path::parent)).unwrap_or(&directory);
         let project_file = current.and_then(Path::file_name).map(OsString::from)
             .unwrap_or_else(|| format!("ClipVault - {}.{PROJECT_EXTENSION}", safe_name(&project.name)).into());
         let Some(destination) = qa_driver::save_file(|| {
@@ -70,15 +78,19 @@ impl Collection {
         let Some(Status::Running(receive)) = &self.status else { return; };
         self.status = Some(match receive.try_recv() {
             Ok(Ok(path)) => Status::Saved(path),
-            Ok(Err(error)) => Status::Failed(format!("Could not collect portable project: {error:#}")),
+            Ok(Err(error)) => match error.downcast::<CollectionDestinationOccupied>() {
+                Ok(occupied) => Status::Occupied(occupied.path),
+                Err(error) => Status::Failed(format!("Could not collect portable project: {error:#}")),
+            },
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Status::Failed("Portable project worker stopped. Try again.".into()),
         });
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, error_details: &mut Option<String>) {
-        let Some(status) = &self.status else { return; };
+    pub(super) fn show(&mut self, ui: &mut Ui, error_details: &mut Option<String>, can_retry: bool) -> bool {
+        let Some(status) = &self.status else { return false; };
         let mut dismiss = false;
+        let mut retry = false;
         ui.horizontal(|ui| match status {
             Status::Running(_) => {
                 ui.spinner();
@@ -96,6 +108,16 @@ impl Collection {
                 let label = format!("Collected {}. Original project and media untouched.", filename(path));
                 ui.add(egui::Label::new(label).truncate()).on_hover_text(path.display().to_string());
             }
+            Status::Occupied(path) => {
+                retry = ui.add_enabled(can_retry, egui::Button::new("Choose New Folder…").small()).clicked();
+                if ui.small_button("Details").clicked() {
+                    *error_details = Some(format!("A file or folder already exists at {}. Choose a new folder name.", path.display()));
+                }
+                dismiss = ui.small_button("Dismiss").on_hover_text("Hide the collection error").clicked();
+                let label = format!("“{}” already exists", filename(path));
+                ui.add(egui::Label::new(egui::RichText::new(label).color(theme::DANGER)).truncate())
+                    .on_hover_text(path.display().to_string());
+            }
             Status::Failed(error) => {
                 dismiss = ui.small_button("Dismiss").on_hover_text("Hide the collection error").clicked();
                 if ui.small_button("Details").clicked() {
@@ -108,12 +130,26 @@ impl Collection {
         if dismiss {
             self.status = None;
         }
+        retry
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occupied_destination_is_a_retryable_status_with_the_path() {
+        let path = PathBuf::from("long/parent/Existing handoff");
+        let (sender, receiver) = mpsc::channel();
+        let mut collection = Collection { status: Some(Status::Running(receiver)) };
+        sender.send(Err(CollectionDestinationOccupied { path: path.clone() }.into())).unwrap();
+        collection.poll();
+        assert!(matches!(&collection.status, Some(Status::Occupied(occupied)) if occupied == &path));
+        assert!(!collection.running());
+        collection.clear_result();
+        assert!(!collection.has_status());
+    }
 
     #[test]
     fn changing_projects_clears_the_previous_receipt_and_keeps_a_copy_in_progress() {
