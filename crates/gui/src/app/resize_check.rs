@@ -58,7 +58,7 @@ const WORKBENCH_WIDTHS: &[f32] = &[
     842., 898., 900., 902., 990., 1048., 1050., 1052., 1120., 1180., 1250., 1300.,
 ];
 
-const PORTRAIT_WIDTHS: &[f32] = &[780., 899., 900., 1048., 1180., 1250.];
+const PORTRAIT_WIDTHS: &[f32] = &[780., 899., 900., 904., 1048., 1180., 1250.];
 const COMPACT_STATUS_WIDTHS: &[f32] = &[500., 552., 608., 640., 670.];
 const PORTRAIT_MONITOR_WIDTHS: &[f32] = &[820., 904., 1048.];
 
@@ -270,6 +270,12 @@ fn inspect(
                     }
                 }
             }
+        }
+        if page == "workbench_portrait" && (902.0..=906.0).contains(&rect.width()) && rect.height() < 620.0 {
+            for expected in ["Expand Preview", "Inspector", "Play", "Time", "Video", "Music"] {
+                require_visible(&lines, &opaque, expected, &mut issues);
+            }
+            require_preview_geometry(ctx, 130.0, 230.0, true, &mut issues);
         }
         if page == "workbench_portrait_expanded" {
             for expected in ["Restore Preview", "Focus Preview", "Play", "‹│", "│›", "Media Bin", "Inspector", "Time"] {
@@ -621,7 +627,7 @@ impl Sweep {
         };
         let width = widths[index];
         let height = if page == "workbench_portrait" {
-            if self.step < widths.len() { 680.0 } else { 760.0 }
+            if self.step >= widths.len() { 760.0 } else if width == 904.0 { 608.0 } else { 680.0 }
         } else if matches!(page, "workbench_portrait_expanded" | "workbench_portrait_focus") {
             if self.step < widths.len() { 608.0 } else { 690.0 }
         } else if page == "workbench_compact_status" {

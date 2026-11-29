@@ -147,6 +147,9 @@ impl Workbench {
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().button_padding.y = 3.0;
         }
+        let framing_pending = matches!((&state.properties, &state.original),
+            (Some(Properties::Shot { visual_transform: draft, .. }),
+             Some(Properties::Shot { visual_transform: saved, .. })) if draft != saved);
         let apply = ui.horizontal_wrapped(|ui| {
             if compact_header {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -160,17 +163,24 @@ impl Workbench {
             };
             let can_apply = self.selected.is_some() || state.canvas.as_ref().is_some_and(|canvas| canvas.value().is_ok());
             let text = if compact_header { RichText::new(label).small() } else { RichText::new(label) };
-            let mut button = egui::Button::new(text);
-            if pending {
-                button = button.stroke(egui::Stroke::new(1.0, theme::TEXT));
-            }
-            ui.add_enabled(can_apply, button)
+            let button = if framing_pending {
+                egui::Button::new(text.color(theme::BG)).fill(theme::TEXT)
+            } else if pending {
+                egui::Button::new(text).stroke(egui::Stroke::new(1.0, theme::TEXT))
+            } else {
+                egui::Button::new(text)
+            };
+            let response = ui.add_enabled(can_apply, button)
                 .on_disabled_hover_text("Correct the canvas dimensions to apply project settings.")
                 .on_hover_text(if pending {
                 "Unapplied edits. Enter also applies changes to a selected item."
             } else {
                 "Apply edited fields. Enter also applies changes to a selected item."
-            }).clicked()
+            });
+            if framing_pending && ui.available_rect_before_wrap().width() >= 86.0 {
+                ui.label(theme::small("Unapplied"));
+            }
+            response.clicked()
         }).inner;
         if let Some(Properties::Shot { source: Source::Asset(id), .. }) = &state.properties {
             let video = self.history.project.asset(*id).is_some_and(|asset| asset.info.kind == AssetKind::Video);

@@ -30,6 +30,20 @@ struct PreviewHeight {
 }
 
 impl PreviewHeight {
+    fn for_portrait_workspace(ui: &Ui, text_rows: usize, preference: Option<f32>) -> Option<Self> {
+        let divider = PREVIEW_DIVIDER_HEIGHT + 2.0 * ui.spacing().item_spacing.y;
+        let remaining = |tracks| ui.available_height() - divider - timeline::height_for_tracks(ui, true, text_rows, tracks);
+        let minimum = 222.0;
+        let room_for_two_tracks = remaining(2);
+        if room_for_two_tracks < minimum {
+            return None;
+        }
+        let default = (3..=4).rev().map(remaining).find(|height| *height >= 250.0)
+            .unwrap_or(room_for_two_tracks).min(625.0);
+        let maximum = remaining(1).min(900.0);
+        Some(Self { visible: preference.unwrap_or(default).clamp(minimum, maximum), minimum, maximum })
+    }
+
     fn for_workspace(
         ui: &Ui, compact: bool, dock_open: bool, portrait: bool, text_rows: usize, preference: Option<f32>,
     ) -> Option<Self> {
@@ -385,7 +399,7 @@ impl Workbench {
             self.waveform_view(ui, ctx.accent);
         } else if self.preview_focus {
             if self.uses_portrait_workspace(ui) {
-                self.portrait_workspace(ui, frame, ctx.accent);
+                self.portrait_workspace(ui, frame, ctx.accent, None);
             } else {
                 self.focused_preview(ui, ctx.accent, false);
             }
@@ -460,12 +474,18 @@ impl Workbench {
         if !activity_in_header { self.output_status(ui, frame); }
         ui.add_space(6.0);
         if expanded_portrait {
-            self.portrait_workspace(ui, frame, accent);
+            self.portrait_workspace(ui, frame, accent, None);
             return;
         }
         let project = &self.history.project;
         let portrait = project.canvas.height > project.canvas.width;
         let text_rows = self.timeline.visible_text_rows(self.revision, &project.captions);
+        if portrait && !compact && !self.preview_expanded && ui.available_width() < 900.0 {
+            if let Some(height) = PreviewHeight::for_portrait_workspace(ui, text_rows, self.wide_preview_height) {
+                self.portrait_workspace(ui, frame, accent, Some(height));
+                return;
+            }
+        }
         let height = PreviewHeight::for_workspace(ui, compact, self.dock_open, portrait,
             text_rows, if compact { self.compact_preview_height } else { self.wide_preview_height });
         if compact && !self.preview_expanded {
@@ -778,11 +798,13 @@ impl Workbench {
             && ui.ctx().viewport_rect().height() >= 560.0
     }
 
-    fn portrait_workspace(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32) {
+    fn portrait_workspace(&mut self, ui: &mut Ui, frame: &eframe::Frame, accent: Color32, default_preview: Option<PreviewHeight>) {
         let focused = self.preview_focus;
         let available = ui.available_size();
         let gap = ui.spacing().item_spacing.x;
-        let height = if focused {
+        let height = if let Some(preview) = &default_preview {
+            preview.visible
+        } else if focused {
             available.y
         } else {
             let vertical_gap = ui.spacing().item_spacing.y;
@@ -808,22 +830,43 @@ impl Workbench {
         });
         region(ui, "portrait-monitor-tools", tools, |ui| {
             card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    self.preview_size_button(ui, false);
-                    if !focused && ui.button("Focus Preview").on_hover_text("Use the full height for the picture").clicked() {
-                        self.preview_focus = true;
-                    }
-                    self.frame_rate_menu(ui);
-                });
-                let duration = self.history.project.duration();
-                self.preview_transport(ui, duration);
-                self.preview_scrub(ui, duration);
+                if default_preview.is_some() {
+                    // Keep framing tools close to the monitor without spending a row on a second scrubber.
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.horizontal_wrapped(|ui| {
+                        self.preview_size_button(ui, false);
+                        self.frame_rate_menu(ui);
+                        self.dock_tabs(ui);
+                        if ui.available_rect_before_wrap().width() >= 72.0 {
+                            ui.label(theme::small(format!("{}Ã—{}", canvas.width, canvas.height)));
+                        }
+                    });
+                    let duration = self.history.project.duration();
+                    ui.horizontal(|ui| {
+                        self.play_button(ui, duration);
+                        self.frame_buttons(ui, duration);
+                        self.transport_time(ui, false);
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        self.preview_size_button(ui, false);
+                        if !focused && ui.button("Focus Preview").on_hover_text("Use the full height for the picture").clicked() {
+                            self.preview_focus = true;
+                        }
+                        self.frame_rate_menu(ui);
+                    });
+                    let duration = self.history.project.duration();
+                    self.preview_transport(ui, duration);
+                    self.preview_scrub(ui, duration);
+                }
                 if self.history.project.captions.iter().any(|cue| cue.overlay.is_none()) {
                     self.caption_readout(ui);
                 }
                 if !focused {
                     ui.separator();
-                    self.dock_tabs(ui);
+                    if default_preview.is_none() {
+                        ui.horizontal_wrapped(|ui| self.dock_tabs(ui));
+                    }
                     self.dock_contents(ui, frame);
                 }
             });
@@ -831,7 +874,11 @@ impl Workbench {
         if focused {
             self.timeline.suspend_waveforms();
         } else {
-            egui::ScrollArea::vertical().id_salt("expanded-portrait-timeline").auto_shrink([false, false])
+            let timeline = if let Some(preview) = default_preview {
+                resize_preview_grip(ui, preview, &mut self.wide_preview_height);
+                "portrait-workbench-timeline"
+            } else { "expanded-portrait-timeline" };
+            egui::ScrollArea::vertical().id_salt(timeline).auto_shrink([false, false])
                 .show(ui, |ui| self.timeline(ui, accent));
         }
     }
@@ -875,7 +922,7 @@ impl Workbench {
     fn dock_card(&mut self, ui: &mut Ui, frame: &eframe::Frame, show_switcher: bool) {
         card(ui, |ui| {
             if show_switcher {
-                self.dock_tabs(ui);
+                ui.horizontal_wrapped(|ui| self.dock_tabs(ui));
                 ui.separator();
             }
             self.dock_contents(ui, frame);
@@ -883,10 +930,8 @@ impl Workbench {
     }
 
     fn dock_tabs(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.dock, Dock::Media, "Media Bin");
-            ui.selectable_value(&mut self.dock, Dock::Inspector, "Inspector");
-        });
+        ui.selectable_value(&mut self.dock, Dock::Media, "Media Bin");
+        ui.selectable_value(&mut self.dock, Dock::Inspector, "Inspector");
     }
 
     fn dock_contents(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
