@@ -1,8 +1,9 @@
 //! Background jobs: clipping from the 24/7 recording, trimming, exporting.
 //! Run one at a time on their own thread with progress reported to the GUI.
 
-use crate::clips::{attribute_game, clip_dir, move_file, plan, probe_and_thumb, temp_beside};
-use crate::shared::{media_path_allowed, require_media_path, Footage, Shared};
+use crate::clips::{attribute_game, clip_dir, move_file, probe_and_thumb, temp_beside};
+use crate::recording_sources::{archived_range, RecordingSource};
+use crate::shared::{require_media_path, Shared};
 use crate::trim_recovery::{self, Intent, PendingTrim};
 use crate::win::ui::{ToastLevel, UiCmd};
 use anyhow::{Context, Result};
@@ -15,6 +16,7 @@ use cv_core::util::now_ms;
 use cv_media::cut::{cut, CutSource, CutSpan};
 use cv_media::export::{bitrate_for_size, export as run_export, ExportJob, VideoOut};
 use cv_media::probe::MediaInfo;
+use parking_lot::Mutex;
 use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,19 +34,70 @@ pub enum JobKind {
 }
 
 pub struct JobRequest {
-    pub id: u64,
-    pub kind: JobKind,
-    pub cancel: Arc<AtomicBool>,
+    id: u64,
+    kind: JobKind,
+    control: Arc<JobControl>,
+}
+
+impl Drop for JobRequest {
+    fn drop(&mut self) {
+        CANCELS.lock().retain(|(id, _)| *id != self.id);
+    }
+}
+
+enum JobPhase {
+    Queued(Option<RecordingSource>),
+    Running,
+}
+
+struct JobControl {
+    cancel: AtomicBool,
+    phase: Mutex<JobPhase>,
+}
+
+impl JobControl {
+    fn begin(&self) -> Option<Option<RecordingSource>> {
+        let mut phase = self.phase.lock();
+        if self.cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        match std::mem::replace(&mut *phase, JobPhase::Running) {
+            JobPhase::Queued(source) => Some(source),
+            JobPhase::Running => None,
+        }
+    }
+
+    fn request_cancel(&self) -> bool {
+        let mut phase = self.phase.lock();
+        self.cancel.store(true, Ordering::SeqCst);
+        if let JobPhase::Queued(source) = &mut *phase {
+            drop(source.take());
+            return true;
+        }
+        false
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static CANCELS: once_cell::sync::Lazy<parking_lot::Mutex<Vec<(u64, Arc<AtomicBool>)>>> = once_cell::sync::Lazy::new(Default::default);
+static CANCELS: once_cell::sync::Lazy<Mutex<Vec<(u64, Arc<JobControl>)>>> = once_cell::sync::Lazy::new(Default::default);
 
-/// Queue a job; returns its id.
-pub fn submit(sh: &Shared, kind: JobKind) -> u64 {
+/// A successful reply means the recording coverage is already pinned and the worker received the job.
+pub fn submit(sh: &Shared, kind: JobKind) -> Result<u64> {
+    anyhow::ensure!(!sh.is_shutting_down(), "The job worker is unavailable.");
+    let source = match &kind {
+        JobKind::CutRange { from_ms, to_ms, .. } |
+        JobKind::Export { source: ExportSource::Recording { from_ms, to_ms }, .. } => {
+            Some(archived_range(sh, *from_ms, *to_ms)?)
+        }
+        _ => None,
+    };
+    anyhow::ensure!(!sh.is_shutting_down(), "The job worker is unavailable.");
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let cancel = Arc::new(AtomicBool::new(false));
-    CANCELS.lock().push((id, cancel.clone()));
+    let control = Arc::new(JobControl {
+        cancel: AtomicBool::new(false),
+        phase: Mutex::new(JobPhase::Queued(source)),
+    });
+    CANCELS.lock().push((id, control.clone()));
     let (label, title) = match &kind {
         JobKind::CutRange { title, .. } => ("clip", if title.is_empty() { "New clip".to_string() } else { title.clone() }),
         JobKind::Trim { .. } => ("trim", "Trimming clip".to_string()),
@@ -62,20 +115,25 @@ pub fn submit(sh: &Shared, kind: JobKind) -> u64 {
         source_clip_id,
         ..Default::default()
     };
-    sh.jobs.lock().push(info.clone());
+    let mut jobs = sh.jobs.lock();
+    sh.job_tx.try_send(JobRequest { id, kind, control })
+        .map_err(|_| anyhow::anyhow!("The job worker is unavailable."))?;
+    // The worker's running event cannot overtake this queued event.
+    jobs.push(info.clone());
     sh.emit(Event::Job { job: info });
-    let _ = sh.job_tx.send(JobRequest { id, kind, cancel });
-    id
+    Ok(id)
 }
 
-pub fn cancel(id: u64) -> bool {
-    let c = CANCELS.lock();
-    if let Some((_, flag)) = c.iter().find(|(i, _)| *i == id) {
-        flag.store(true, Ordering::SeqCst);
-        true
-    } else {
-        false
+pub fn cancel(sh: &Shared, id: u64) -> bool {
+    let control = CANCELS.lock().iter().find(|(i, _)| *i == id).map(|(_, control)| control.clone());
+    let Some(control) = control else { return false };
+    if control.request_cancel() {
+        update(sh, id, |job| {
+            job.state = "cancelled".into();
+            job.message = "Cancelled".into();
+        });
     }
+    true
 }
 
 fn update(sh: &Shared, id: u64, f: impl FnOnce(&mut JobInfo)) {
@@ -89,29 +147,34 @@ fn update(sh: &Shared, id: u64, f: impl FnOnce(&mut JobInfo)) {
 }
 
 pub fn run(sh: Arc<Shared>, rx: crossbeam_channel::Receiver<JobRequest>) {
+    run_with_progress(sh, rx, |_, _| {});
+}
+
+pub(crate) fn run_with_progress(sh: Arc<Shared>, rx: crossbeam_channel::Receiver<JobRequest>, on_progress: impl Fn(u64, f32)) {
     while let Ok(req) = rx.recv() {
         if sh.is_shutting_down() {
             break;
         }
         let id = req.id;
-        if req.cancel.load(Ordering::SeqCst) {
-            update(&sh, id, |j| j.state = "cancelled".into());
-            CANCELS.lock().retain(|(i, _)| *i != id);
-            continue;
-        }
+        let Some(recording) = req.control.begin() else { continue };
+        let cancel = &req.control.cancel;
         update(&sh, id, |j| j.state = "running".into());
         let mut last_emit = Instant::now();
         let mut progress = |p: f32| {
+            on_progress(id, p);
             if last_emit.elapsed() > Duration::from_millis(250) || p >= 1.0 {
                 last_emit = Instant::now();
                 update(&sh, id, |j| j.progress = p);
             }
         };
         let result = match &req.kind {
-            JobKind::CutRange { from_ms, to_ms, title, game_id, category_ids, mix, audio_edits } => cut_range(&sh, *from_ms, *to_ms, title, *game_id, category_ids, mix.as_ref(), audio_edits, &mut progress, &req.cancel),
-            JobKind::Trim { clip_id, start_s, end_s, replace } => trim(&sh, *clip_id, *start_s, *end_s, *replace, &mut progress, &req.cancel),
-            JobKind::Export { source, range, mix, edits, target_size_mb, title } => export(&sh, source, *range, mix, edits.as_deref(), *target_size_mb, title, &mut progress, &req.cancel),
+            JobKind::CutRange { from_ms, to_ms, title, game_id, category_ids, mix, audio_edits } => recording.as_ref()
+                .context("The recording source was not reserved")
+                .and_then(|recording| cut_range(&sh, recording, *from_ms, *to_ms, title, *game_id, category_ids, mix.as_ref(), audio_edits, &mut progress, cancel)),
+            JobKind::Trim { clip_id, start_s, end_s, replace } => trim(&sh, *clip_id, *start_s, *end_s, *replace, &mut progress, cancel),
+            JobKind::Export { source, range, mix, edits, target_size_mb, title } => export(&sh, recording.as_ref(), source, *range, mix, edits.as_deref(), *target_size_mb, title, &mut progress, cancel),
         };
+        drop(recording);
         match result {
             Ok((output, clip_id)) => {
                 let output_bytes = output.metadata().ok().map(|file| file.len());
@@ -134,7 +197,7 @@ pub fn run(sh: Arc<Shared>, rx: crossbeam_channel::Receiver<JobRequest>) {
                 sh.emit(Event::LibraryChanged);
             }
             Err(e) => {
-                let cancelled = req.cancel.load(Ordering::SeqCst);
+                let cancelled = cancel.load(Ordering::SeqCst);
                 let msg = if cancelled { "Cancelled".to_string() } else { format!("{e:#}") };
                 if !cancelled {
                     sh.log_event("error", format!("Job failed: {msg}"));
@@ -146,7 +209,6 @@ pub fn run(sh: Arc<Shared>, rx: crossbeam_channel::Receiver<JobRequest>) {
                 });
             }
         }
-        CANCELS.lock().retain(|(i, _)| *i != id);
         // Keep the 10 most recent finished jobs for the GUI's job list.
         let mut jobs = sh.jobs.lock();
         let finished = jobs.iter().filter(|j| j.state != "running" && j.state != "queued").count();
@@ -162,27 +224,6 @@ pub fn run(sh: Arc<Shared>, rx: crossbeam_channel::Receiver<JobRequest>) {
             });
         }
     }
-}
-
-/// 24/7 footage overlapping a wall-clock range (the live file as far as written).
-fn footage_for(sh: &Shared, from_ms: i64, to_ms: i64) -> Result<Vec<Footage>> {
-    let db = Db::open_default()?;
-    let (live_path, written) = {
-        let status = sh.status.lock();
-        (status.recording.path.clone(), status.recording.written_until_ms)
-    };
-    Ok(db
-        .list_recordings()?
-        .into_iter()
-        .filter(|recording| media_path_allowed(Path::new(&recording.path)))
-        .filter(|r| r.start_ms < to_ms && ((r.probed && r.end_ms() > from_ms) || r.is_live()))
-        .filter(|r| !r.is_live() || crate::shared::same_path(&r.path, &live_path))
-        .map(|r| Footage {
-            duration_s: if r.is_live() { (written - r.start_ms).max(0) as f64 / 1000.0 } else { r.duration },
-            path: PathBuf::from(&r.path),
-            start_ms: r.start_ms,
-        })
-        .collect())
 }
 
 /// Translate absolute edits through the intervals that made it into the cut.
@@ -213,23 +254,15 @@ fn edits_for_join(edits: &[AudioEdit], starts: &[i64], spans: &[CutSpan]) -> Vec
 
 /// Cut a wall-clock range of the 24/7 recording, and translate any edits into clip time.
 #[allow(clippy::too_many_arguments)]
-fn cut_recording(sh: &Shared, from_ms: i64, to_ms: i64, dest: &Path, edits: &[AudioEdit], progress: &mut dyn FnMut(f32), cancel: &AtomicBool) -> Result<(f64, i64, Vec<AudioEdit>)> {
-    anyhow::ensure!(to_ms > from_ms, "the end is before the start");
-    anyhow::ensure!(to_ms - from_ms <= 6 * 3600 * 1000, "clips are limited to 6 hours");
-    let footage = footage_for(sh, from_ms, to_ms)?;
-    let parts = plan(&footage, from_ms, to_ms);
-    anyhow::ensure!(!parts.is_empty(), "nothing was recorded in that time range");
-    let starts: Vec<_> = parts.iter().map(|part| footage.iter().find(|f| f.path == part.path).map(|f| f.start_ms).unwrap_or(from_ms)).collect();
-    let start_ms = starts[0] + (parts[0].from_s * 1000.0) as i64;
-    let out = cut(&parts, dest, Some(start_ms), progress, cancel).inspect_err(|_| {
-        let _ = std::fs::remove_file(dest);
-    })?;
-    Ok((out.duration, start_ms, edits_for_join(edits, &starts, &out.spans)))
+fn cut_recording(recording: &RecordingSource, dest: &Path, edits: &[AudioEdit], progress: &mut dyn FnMut(f32), cancel: &AtomicBool) -> Result<(f64, i64, Vec<AudioEdit>)> {
+    let (out, start_ms) = recording.cut(dest, progress, cancel)?;
+    Ok((out.duration, start_ms, edits_for_join(edits, &recording.starts, &out.spans)))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn cut_range(
     sh: &Shared,
+    recording: &RecordingSource,
     from_ms: i64,
     to_ms: i64,
     title: &str,
@@ -258,7 +291,7 @@ fn cut_range(
     require_media_path(&dir)?;
     std::fs::create_dir_all(&dir)?;
     let tmp = TemporaryClip(temp_beside(&dir), None);
-    let (dur, start_ms, clip_edits) = cut_recording(sh, from_ms, to_ms, &tmp.0, edits, progress, cancel)?;
+    let (dur, start_ms, clip_edits) = cut_recording(recording, &tmp.0, edits, progress, cancel)?;
     let info = cv_media::probe::probe(&tmp.0)?;
     let _lock = sh.library_lock.lock();
     let (id, dest, _) = commit_clip_output(&db, &tmp.0, cancel, |write| {
@@ -507,6 +540,7 @@ pub fn gains_for(path: &Path, mix: &MixSettings, edits: &[AudioEdit], edit_offse
 #[allow(clippy::too_many_arguments)]
 fn export(
     sh: &Shared,
+    recording: Option<&RecordingSource>,
     source: &ExportSource,
     range: Option<(f64, f64)>,
     mix: &MixSettings,
@@ -529,10 +563,11 @@ fn export(
             let e = edits.map(<[AudioEdit]>::to_vec).unwrap_or(clip.audio_edits);
             (PathBuf::from(&clip.path), e, clip.source_start_ms, clip.title.clone(), None)
         }
-        ExportSource::Recording { from_ms, to_ms } => {
+        ExportSource::Recording { from_ms, .. } => {
+            let recording = recording.context("The recording source was not reserved")?;
             let tmp = temp_beside(&out_dir);
             let mut sub = |p: f32| progress(p * 0.2);
-            let (_, start, e) = cut_recording(sh, *from_ms, *to_ms, &tmp, edits.unwrap_or_default(), &mut sub, cancel)?;
+            let (_, start, e) = cut_recording(recording, &tmp, edits.unwrap_or_default(), &mut sub, cancel)?;
             let local = chrono::DateTime::from_timestamp_millis(*from_ms).unwrap_or_default().with_timezone(&chrono::Local);
             (tmp.clone(), e, Some(start), format!("24-7 {}", local.format("%Y-%m-%d %H-%M-%S")), Some(tmp))
         }

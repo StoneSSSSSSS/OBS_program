@@ -1,6 +1,6 @@
 //! Asynchronous native H.264/AAC preview with a WASAPI playback clock.
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use cv_core::editor::{Span, TICKS_PER_SECOND};
 use cv_core::mixer::{limit, GainCurve, MixSettings};
@@ -13,7 +13,7 @@ use cv_media::probe::{mix_gains, probe_reader, MediaInfo};
 use eframe::egui;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -93,7 +93,72 @@ impl Drop for EditorSegment {
     }
 }
 
+/// One presentation-length copy of the already mixed audition, in stereo at OUT_RATE.
+pub(crate) struct AuditionPcm(Vec<f32>);
+
+impl AuditionPcm {
+    pub(crate) const MAX_SECONDS: u64 = 15;
+
+    fn frame_count(duration: u64) -> usize {
+        (duration * u64::from(OUT_RATE)).div_ceil(TICKS_PER_SECOND) as usize
+    }
+
+    pub(crate) fn from_render(path: &Path, duration: u64) -> Result<Self> {
+        ensure!((1..=Self::MAX_SECONDS * TICKS_PER_SECOND).contains(&duration),
+            "Invalid music audition duration");
+        let reader = Mp4Reader::open(path)?;
+        let audio = reader.audio();
+        let mut samples = vec![0.0; Self::frame_count(duration) * 2];
+        // An audio-free render plays silence for the same selected duration.
+        if let [track] = audio.as_slice() {
+            let mut pcm = TrackPcm::new(&reader, *track)?;
+            let edit = (reader.tracks[*track].edit_start_s() * RATE).round() as i64;
+            for (second, block) in samples.chunks_mut(OUT_RATE as usize * 2).enumerate() {
+                pcm.read(&reader, edit + second as i64 * i64::from(OUT_RATE), block)?;
+                for sample in block {
+                    *sample = sample.clamp(-1.0, 1.0);
+                }
+            }
+        } else {
+            ensure!(audio.is_empty(), "Expected one mixed music audition track");
+        }
+        Ok(Self(samples))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn silence_for_test() -> Self {
+        Self(vec![0.0; 2])
+    }
+}
+
+struct AuditionLoop {
+    pcm: Arc<AuditionPcm>,
+    offset: usize,
+    refill: Vec<f32>,
+}
+
+impl AuditionLoop {
+    fn new(pcm: Arc<AuditionPcm>) -> Self {
+        Self { pcm, offset: 0, refill: Vec::new() }
+    }
+
+    fn samples(&mut self, frames: usize) -> &[f32] {
+        let source = &self.pcm.0;
+        self.refill.resize(frames * 2, 0.0);
+        let mut rest = self.refill.as_mut_slice();
+        while !rest.is_empty() {
+            let count = rest.len().min(source.len() - self.offset);
+            let (head, tail) = rest.split_at_mut(count);
+            head.copy_from_slice(&source[self.offset..self.offset + count]);
+            self.offset = (self.offset + count) % source.len();
+            rest = tail;
+        }
+        &self.refill
+    }
+}
+
 enum Command {
+    LoadAudition(u64, Arc<AuditionPcm>),
     Load(u64, PathBuf, f64, bool, bool),
     LoadEditor(u64, Arc<EditorSegment>, f64, bool),
     QueueEditor(u64, Arc<EditorSegment>),
@@ -160,6 +225,11 @@ impl NativePlayer {
 
     pub(crate) fn load_editor_segment(&self, segment: Arc<EditorSegment>, at: f64, paused: bool) {
         self.reset_and_send(paused, |generation| Command::LoadEditor(generation, segment, at, paused));
+    }
+
+    /// Play the audio-only comparison without restarting the device at each wrap.
+    pub(crate) fn play_audition(&self, pcm: Arc<AuditionPcm>) {
+        self.reset_and_send(false, |generation| Command::LoadAudition(generation, pcm));
     }
 
     pub(crate) fn queue_editor_segment(&self, segment: Arc<EditorSegment>) {
@@ -657,6 +727,7 @@ struct Playback {
     state: NativeState,
     media: Option<Media>,
     next_segment: Option<Media>,
+    audition: Option<AuditionLoop>,
     output: Option<AudioOutput>,
     editor_preview: bool,
     meter: Option<OutputMeter>,
@@ -674,7 +745,7 @@ impl Playback {
         Self {
             generation: 0,
             state: NativeState { paused: true, ..Default::default() },
-            media: None, next_segment: None, output: None, editor_preview, next_audio: 0.0, last_tick: Instant::now(),
+            media: None, next_segment: None, audition: None, output: None, editor_preview, next_audio: 0.0, last_tick: Instant::now(),
             output_retry: Instant::now(), speed: 1.0, volume: 1.0,
             meter: editor_preview.then(OutputMeter::default),
             mix: PreviewMix::default(), serial: 0,
@@ -709,6 +780,7 @@ impl Playback {
         self.generation = generation;
         self.media = None;
         self.next_segment = None;
+        self.audition = None;
         self.state = NativeState { paused, ..Default::default() };
         self.reset_audio();
         let mut media = self.open_media(path, live, segment)?;
@@ -727,6 +799,14 @@ impl Playback {
 
     fn command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
+            Command::LoadAudition(generation, pcm) => {
+                self.generation = generation;
+                self.media = None;
+                self.next_segment = None;
+                self.state = NativeState { loaded: true, ..Default::default() };
+                self.reset_audio();
+                self.audition = Some(AuditionLoop::new(pcm));
+            }
             Command::Load(generation, path, start, live, paused) => self.load(generation, path, start, live, paused, None)?,
             Command::LoadEditor(generation, segment, start, paused) => {
                 self.load(generation, segment.path.clone(), start, false, paused, Some(segment))?;
@@ -814,6 +894,7 @@ impl Playback {
                 self.generation = generation;
                 self.media = None;
                 self.next_segment = None;
+                self.audition = None;
                 self.state = NativeState { paused: true, ..Default::default() };
                 self.reset_audio();
             }
@@ -822,6 +903,20 @@ impl Playback {
     }
 
     fn tick(&mut self) -> Result<Option<VideoFrame>> {
+        if let Some(audition) = &mut self.audition {
+            if self.output.is_none() {
+                self.output = Some(AudioOutput::open(self.editor_preview)
+                    .context("Audio output unavailable")?);
+            }
+            if let Some(out) = &mut self.output {
+                let desired = out.capacity.min(OUT_RATE * AUDIO_BUFFER_MS / 1_000);
+                let frames = desired.saturating_sub(out.padding()?);
+                if frames > 0 && frames >= desired.min(OUT_RATE / 200) {
+                    out.write(audition.samples(frames as usize))?;
+                }
+            }
+            return Ok(None);
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_tick).as_secs_f64();
         self.last_tick = now;
@@ -987,7 +1082,7 @@ fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context, editor
     let mut playback = Playback::new(editor_preview);
     let mut last_paint = Instant::now();
     loop {
-        let active = playback.media.as_ref().is_some_and(|media| {
+        let active = playback.audition.is_some() || playback.media.as_ref().is_some_and(|media| {
             !playback.state.paused || media.seek_picture
         });
         let received = if active {
@@ -1025,6 +1120,9 @@ fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context, editor
         }
         #[cfg(test)]
         tests::WORKER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if playback.audition.is_some() && playback.generation != view.lock().generation {
+            continue;
+        }
         let previous_info = playback.state.info.clone();
         let frame = match playback.tick() {
             Ok(frame) => frame,
@@ -1034,6 +1132,9 @@ fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context, editor
                 playback.state.loaded = false;
                 playback.media = None;
                 playback.next_segment = None;
+                if playback.audition.take().is_some() {
+                    playback.output = None;
+                }
                 playback.reset_audio();
                 changed = true;
                 None
@@ -1054,5 +1155,45 @@ fn run(rx: Receiver<Command>, view: Arc<Mutex<View>>, ctx: egui::Context, editor
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod audition_loop_tests {
+    use super::*;
+
+    #[test]
+    fn uses_the_half_open_presentation_sample_count() {
+        assert_eq!(AuditionPcm::frame_count(5 * TICKS_PER_SECOND), 240_000);
+        assert_eq!(AuditionPcm::frame_count(5 * TICKS_PER_SECOND + 1), 240_001);
+        assert_eq!(AuditionPcm::frame_count(TICKS_PER_SECOND / 1000), 48);
+        assert_eq!(AuditionPcm::frame_count(15 * TICKS_PER_SECOND), 720_000);
+    }
+
+    #[test]
+    fn refills_cross_the_seam_even_when_the_loop_is_shorter_than_a_refill() {
+        let pcm = Arc::new(AuditionPcm(vec![0.25, -0.25, 0.5, -0.5, 0.75, -0.75]));
+        let mut playback = AuditionLoop::new(pcm);
+        assert_eq!(playback.samples(2), &[0.25, -0.25, 0.5, -0.5]);
+        assert_eq!(playback.samples(5), &[0.75, -0.75, 0.25, -0.25, 0.5, -0.5,
+            0.75, -0.75, 0.25, -0.25]);
+        assert_eq!(playback.samples(1), &[0.5, -0.5]);
+    }
+
+    #[test]
+    fn stop_and_replay_discard_the_old_audition_cursor() -> Result<()> {
+        let mut playback = Playback::new(true);
+        let original = Arc::new(AuditionPcm(vec![0.25, -0.25, 0.5, -0.5]));
+        let alternate = Arc::new(AuditionPcm(vec![0.75, -0.75, 1.0, -1.0]));
+        playback.command(Command::LoadAudition(1, original))?;
+        assert_eq!(playback.audition.as_mut().unwrap().samples(1), &[0.25, -0.25]);
+        playback.command(Command::Clear(2))?;
+        assert!(playback.audition.is_none());
+        assert!(playback.state.paused);
+        playback.command(Command::LoadAudition(3, Arc::clone(&alternate)))?;
+        assert_eq!(playback.audition.as_mut().unwrap().samples(1), &[0.75, -0.75]);
+        playback.command(Command::LoadAudition(4, alternate))?;
+        assert_eq!(playback.audition.as_mut().unwrap().samples(1), &[0.75, -0.75]);
+        Ok(())
     }
 }

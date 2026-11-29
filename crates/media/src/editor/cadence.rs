@@ -12,7 +12,7 @@ use crate::mp4::{
     SampleRef, TrackSpec,
 };
 use anyhow::{ensure, Context, Result};
-use cv_core::editor::TICKS_PER_SECOND;
+use cv_core::editor::{last_frame, TICKS_PER_SECOND};
 use std::path::Path;
 
 /// The native encoder may assign a short interior sample at an off-grid trim.
@@ -37,7 +37,7 @@ pub(super) fn normalize(
     }
     let removed_empty_tail = samples.len() != original_count;
     let presentation = presentation_order(&samples);
-    let frame_count = usize::try_from((u128::from(duration) * u128::from(fps)).div_ceil(u128::from(TICKS_PER_SECOND)))?;
+    let frame_count = usize::try_from(last_frame(duration, fps).context("The timeline has no pictures")? + 1)?;
     let track_start = track.edit.map_or(0, |(start, _)| start);
     let max_drift = presentation.iter().enumerate().map(|(i, &sample)| {
         let expected = ((i as u128 * u128::from(track.timescale) + u128::from(fps / 2)) / u128::from(fps)) as i64;
@@ -125,7 +125,10 @@ pub(super) fn step_and_tail(fps: u32, count: usize, duration: u64) -> Result<(u3
     let starts_before_end = count.checked_sub(1).context("The output has no video frames")?;
     let tail = total.checked_sub(starts_before_end as u64 * u64::from(step))
         .context("Frame timestamps exceed the timeline")?;
-    ensure!((1..=u64::from(step)).contains(&tail), "The last frame extends beyond the timeline");
+    // The exclusive end may be the next rational grid point rounded up
+    // to a 100 ns editor tick. Keep that end without adding another picture.
+    let rounding = u64::from(scale).div_ceil(TICKS_PER_SECOND);
+    ensure!((1..=u64::from(step) + rounding).contains(&tail), "The last frame extends beyond the timeline");
     Ok((step, u32::try_from(tail)?))
 }
 

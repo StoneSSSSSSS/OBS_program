@@ -237,3 +237,116 @@ fn source_version_changes_when_a_file_grows_or_is_replaced() -> Result<()> {
     assert_eq!(file_version(&original), Some(grown));
     Ok(())
 }
+
+#[test]
+fn cadence_probes_inspect_each_exact_path_once_per_request() {
+    let paths: Vec<_> = (0..17).map(|index| PathBuf::from(format!("camera-{index}.mp4"))).collect();
+    let grid = NativeGrid { step: 1, scale: 25, count: 250 };
+    let inspect = |path: &Path| (path != paths[16].as_path()).then_some(CadenceRecord::Conforming(grid));
+    for _ in 0..2 {
+        let mut probes = CadenceProbes::default();
+        let mut calls = 0;
+        for path in paths.iter().cycle().take(100) {
+            let outcome = probes.get_or_probe(path, |path| {
+                calls += 1;
+                inspect(path)
+            });
+            assert_eq!(outcome, inspect(path));
+        }
+        assert_eq!(calls, paths.len());
+    }
+}
+
+#[test]
+fn a_new_cadence_request_reopens_a_missing_or_replaced_source() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join("camera.mp4");
+    // Drive the memo through real file opens and versions without MP4 decoding.
+    let inspect = |path: &Path| {
+        let file = File::open(path).ok()?;
+        let version = file_version(&file)?;
+        let count = usize::try_from((u64::from(version[3]) << 32) | u64::from(version[4])).ok()?;
+        Some(CadenceRecord::Conforming(NativeGrid { step: 1, scale: 25, count }))
+    };
+    let mut missing = CadenceProbes::default();
+    assert_eq!(missing.get_or_probe(&path, inspect), None);
+    File::create(&path)?.set_len(25)?;
+    assert_eq!(missing.get_or_probe(&path, inspect), None);
+    let count = |record: Option<CadenceRecord>| match record {
+        Some(CadenceRecord::Conforming(grid)) => Some(grid.count),
+        _ => None,
+    };
+    let mut present = CadenceProbes::default();
+    assert_eq!(count(present.get_or_probe(&path, inspect)), Some(25));
+
+    fs::rename(&path, scratch.path().join("original.mp4"))?;
+    File::create(&path)?.set_len(50)?;
+    assert_eq!(count(present.get_or_probe(&path, inspect)), Some(25));
+    assert_eq!(count(CadenceProbes::default().get_or_probe(&path, inspect)), Some(50));
+    Ok(())
+}
+
+#[test]
+fn reused_cadence_preserves_each_cut_and_allows_an_exact_flat_native_join() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let mut project = Project::default();
+    project.canvas.fps = 24;
+    let video = cv_core::editor::AssetInfo {
+        kind: AssetKind::Video,
+        fps_milli: Some(25_000),
+        duration: 3 * TICKS_PER_SECOND,
+        width: 160,
+        height: 96,
+    };
+    let asset = project.import(scratch.path().join("camera.mp4"), video)?;
+    let first = project.append(asset)?;
+    project.shots.last_mut().unwrap().range.end = TICKS_PER_SECOND;
+    project.color([0, 0, 0], TICKS_PER_SECOND)?;
+    let second = project.append(asset)?;
+    project.shots.last_mut().unwrap().range.start = 2 * TICKS_PER_SECOND;
+    let grid = NativeGrid { step: 1, scale: 25, count: 75 };
+
+    let record = CadenceRecord::Conforming(grid);
+    {
+        let mut probes = CadenceProbes::default();
+        let path = &project.asset(asset).unwrap().path;
+        assert_eq!(probes.get_or_probe(path, |_| Some(record)), Some(record));
+        let plan = ConformedWindow::plan(&project, TICKS_PER_SECOND, &mut probes)
+            .expect("one cadence result applies to both disjoint cuts");
+        let (first_grid, first_mapping) = plan.picture_shots[&first];
+        let (second_grid, second_mapping) = plan.picture_shots[&second];
+        assert_eq!(first_mapping.picture_at(first_grid, 0), Some(0));
+        assert_eq!(first_mapping.picture_at(first_grid, 24), None);
+        assert_eq!(second_mapping.picture_at(second_grid, 48), Some(50));
+        assert_eq!(second_mapping.picture_at(second_grid, 72), None);
+    }
+
+    let legacy = project.import(scratch.path().join("legacy.mp4"), video)?;
+    let legacy_shot = project.append(legacy)?;
+    let plan_with_legacy = |project: &Project, start, legacy_cadence| {
+        let mut probes = CadenceProbes::default();
+        assert_eq!(probes.get_or_probe(&project.asset(asset).unwrap().path, |_| Some(record)), Some(record));
+        assert_eq!(probes.get_or_probe(&project.asset(legacy).unwrap().path, |_| legacy_cadence), legacy_cadence);
+        ConformedWindow::plan(project, start, &mut probes)
+    };
+    let native = Some(CadenceRecord::Native { grid: None, flat_avc: true });
+    for frame in [0, 1, 2, 70, 71, 72, 73] {
+        let start = frame_tick(frame, 24);
+        let plan = plan_with_legacy(&project, start, native).expect("exact native cuts can share the render");
+        assert_eq!(plan.picture_shots.len(), 2);
+        assert!(!plan.picture_shots.contains_key(&legacy_shot));
+        if frame <= 72 {
+            assert_eq!(plan.local_tick(72, 24), 3 * TICKS_PER_SECOND - start);
+        }
+    }
+    assert!(plan_with_legacy(&project, 0, None).is_none());
+    assert!(plan_with_legacy(&project, 0, Some(CadenceRecord::Native { grid: None, flat_avc: false })).is_none());
+
+    let mut off_grid = project.clone();
+    off_grid.shots[2].range.end -= 1;
+    assert!(plan_with_legacy(&off_grid, 0, native).is_none());
+    let mut transformed = project;
+    transformed.shots.last_mut().unwrap().visual_transform.rotation = Rotation::Clockwise90;
+    assert!(plan_with_legacy(&transformed, 0, native).is_none());
+    Ok(())
+}

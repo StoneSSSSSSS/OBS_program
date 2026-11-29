@@ -149,7 +149,7 @@ impl Fixture {
             name: t.name.clone(),
         }).collect();
         let initial = SegmentMeta {
-            at_s: 0.0, start_ms: Some(START_MS), tracks, slots: vec![slot(0)],
+            start_ms: Some(START_MS), tracks, slots: vec![slot(0)], ..Default::default()
         };
         Ok(FragWriter::create(path, &self.tracks, (START_MS / 1000) as u64,
             Some(&serde_json::to_vec(&initial)?))?)

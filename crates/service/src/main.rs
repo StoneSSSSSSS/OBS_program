@@ -15,6 +15,7 @@ mod engine;
 mod ipc_server;
 mod jobs;
 mod library;
+mod recording_sources;
 mod shared;
 mod startup;
 mod status;
@@ -171,6 +172,7 @@ fn run_service() -> Result<()> {
         event_db: Mutex::new(None),
         foreground_game: Default::default(),
         library_lock: Mutex::new(()),
+        recording_sources: Default::default(),
         live_path: Mutex::new(None),
         shutdown: std::sync::atomic::AtomicBool::new(false),
     });

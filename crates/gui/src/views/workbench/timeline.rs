@@ -56,10 +56,15 @@ pub(super) struct Timeline {
     track_layout: Option<Arc<TrackLayout>>,
     gesture: Option<Gesture>,
     caption_rows: caption_lane::CaptionRows,
-    item_filter: Option<String>,
+    item_picker: Option<ItemPicker>,
     reveal_item: Option<Selection>,
     waves: audio_wave::Waves,
     focused_waveform: Option<focused_waveform::FocusedWaveform>,
+}
+
+struct ItemPicker {
+    align: egui::RectAlign,
+    filter: String,
 }
 
 struct TrackLayout {
@@ -199,12 +204,19 @@ impl Workbench {
                 let compact = compact_toolbar(ui, width, canvas.height > canvas.width);
                 let duration = self.history.project.duration();
                 let domain = duration.max(2 * TICKS_PER_SECOND);
+                let picker_id = ui.make_persistent_id("editor-select-item");
                 if compact {
                     ui.horizontal_wrapped(|ui| {
                         ui.menu_button("Edit", |ui| self.edit_actions(ui));
                         self.shot_placement_menu(ui);
-                        ui.menu_button("View", |ui| self.navigation_actions(ui, domain, true));
-                        self.item_picker(ui);
+                        // Leave the row intact at narrow widths and keep the command in View there.
+                        let preview_on_toolbar = width >= 520.0;
+                        ui.menu_button("View", |ui| {
+                            if !preview_on_toolbar { self.preview_shot_action(ui, true); }
+                            self.navigation_actions(ui, domain, true);
+                        });
+                        self.item_picker(ui, picker_id);
+                        if preview_on_toolbar { self.preview_shot_action(ui, false); }
                     });
                 } else {
                     ui.horizontal_wrapped(|ui| {
@@ -217,7 +229,7 @@ impl Workbench {
                         if ui.button("Go to time…").on_hover_text(hint).clicked() {
                             self.seek_input = Some((String::new(), true));
                         }
-                        self.item_picker(ui);
+                        self.item_picker(ui, picker_id);
                         self.preview_shot_action(ui, false);
                         self.navigation_actions(ui, domain, false);
                     });
@@ -269,7 +281,8 @@ impl Workbench {
             .on_disabled_hover_text("Select a shot on the Video lane");
         if let Some(index) = index {
             let shot = &project.shots[index];
-            let hint = format!("{}\nGo to the first picture of this shot", shot_name(project, &shot.source));
+            let hint = format!("Video {} · {}\nGo to the first picture of the selected shot",
+                index + 1, shot_name(project, &shot.source));
             if response.on_hover_text(hint).clicked() {
                 if let Some(at) = project.shot_start(shot.id) {
                     self.preview_shot_at(at, shot.range.len(), ui.ctx());
@@ -281,7 +294,6 @@ impl Workbench {
 
     fn navigation_actions(&mut self, ui: &mut Ui, domain: u64, menu: bool) {
         if menu {
-            self.preview_shot_action(ui, true);
             let has_frames = self.history.project.duration() > 0;
             for (label, delta) in [("Previous Frame", -1), ("Next Frame", 1)] {
                 if ui.add_enabled(has_frames, egui::Button::new(label)).clicked() {
@@ -307,7 +319,7 @@ impl Workbench {
         self.cue_menu(ui);
     }
 
-    fn item_picker(&mut self, ui: &mut Ui) {
+    fn item_picker(&mut self, ui: &mut Ui, picker_id: egui::Id) {
         let project = &self.history.project;
         let width = ui.available_width().clamp(70.0, 138.0);
         let label = match self.selected {
@@ -327,71 +339,148 @@ impl Workbench {
                 }),
             None => None,
         };
+        let button_text = label.as_deref().unwrap_or("Select Item");
+        let button = ui.add(egui::Button::new(button_text).right_text("▾")
+            .min_size(egui::vec2(width, 0.0)).truncate());
+        button.widget_info(|| {
+            let mut info = egui::WidgetInfo::new(egui::Role::ComboBox);
+            info.enabled = ui.is_enabled();
+            info.current_text_value = Some(button_text.to_owned());
+            info
+        });
+
+        let popup = egui::Popup::menu(&button).id(picker_id);
+        if !popup.is_open() {
+            self.timeline.item_picker = None;
+        }
+        let viewport = ui.ctx().content_rect();
+        let anchor = popup.get_anchor_rect().unwrap_or(button.rect);
+        let frame = egui::Frame::popup(ui.style());
+        let margin = frame.total_margin().sum();
+        let item_count = project.shots.len() + project.sounds.len();
+        let searchable = item_count > 6;
+        let spacing = ui.spacing();
+        let row_height = spacing.interact_size.y;
+        let query_height = if searchable { row_height + spacing.item_spacing.y } else { 0.0 };
+        let chrome = margin.y + query_height;
+        let desired_height = spacing.combo_height
+            .min(row_height + item_count as f32 * (row_height + spacing.item_spacing.y));
+        let above = anchor.top() - viewport.top() - chrome;
+        let below = viewport.bottom() - anchor.bottom() - chrome;
+        let first = self.timeline.item_picker.is_none();
+        let align = self.timeline.item_picker.as_ref().map_or_else(
+            || {
+                if below >= desired_height || below >= above {
+                    egui::RectAlign::BOTTOM_START
+                } else {
+                    egui::RectAlign::TOP_START
+                }
+            },
+            |picker| picker.align,
+        );
+        let opens_above = align == egui::RectAlign::TOP_START;
+        let room = if opens_above { above } else { below };
+        let results_height = desired_height.min(room.max(row_height));
+        let panel_width = 320.0_f32.min((viewport.width() - margin.x).max(1.0));
         let mut jump = None;
-        let popup = egui::ComboBox::from_id_salt("editor-select-item")
-            .width(width).truncate().selected_text(label.as_deref().unwrap_or("Select Item"))
+        let shown = popup.align(align).align_alternatives(&[])
+            .width(panel_width + margin.x).frame(frame)
+            .style(egui::style::StyleModifier::default())
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show_ui(ui, |ui| {
+            .show(|ui| {
+                ui.set_width(panel_width);
+                let picker = self.timeline.item_picker.get_or_insert_with(|| ItemPicker {
+                    align,
+                    filter: String::new(),
+                });
                 let mut search = String::new();
                 let mut enter = false;
-                if project.shots.len() + project.sounds.len() > 6 {
-                    let first = self.timeline.item_filter.is_none();
-                    let filter = self.timeline.item_filter.get_or_insert_with(String::new);
-                    let field = ui.add(egui::TextEdit::singleline(filter)
-                        .hint_text("Shot number, name or time").desired_width(200.0));
+                let mut reset_scroll = first;
+                if searchable {
+                    let field = ui.add(egui::TextEdit::singleline(&mut picker.filter)
+                        .id(picker_id.with("query"))
+                        .hint_text("Shot number, name or time")
+                        .desired_width(panel_width)
+                        .min_size(egui::vec2(0.0, row_height))
+                        .return_key(None)
+                        .event_filter(egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
                     if first { field.request_focus(); }
-                    search = filter.trim().to_lowercase();
-                    enter = !search.is_empty() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    reset_scroll |= field.changed();
+                    search = picker.filter.trim().to_lowercase();
+                    enter = !search.is_empty() && field.has_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 }
-                if search.is_empty() && ui.selectable_value(&mut self.selected, None, "None").clicked() {
-                    ui.close();
-                }
-                let number = search.trim_start_matches('#').parse::<usize>().ok();
-                let mut first_match = None;
-                let mut matches = 0;
-                let mut draw = |ui: &mut Ui, selection: Selection, at: u64, ordinal: Option<usize>, label: String| {
-                    let found = match number {
-                        Some(n) => ordinal == Some(n),
-                        None => search.is_empty() || label.to_lowercase().contains(&search),
+
+                // When opening above, keep the search at the same height while results narrow.
+                let mut results = egui::ScrollArea::vertical().id_salt("results")
+                    .min_scrolled_height(results_height).max_height(results_height)
+                    .auto_shrink([false, !(searchable && opens_above)]);
+                if reset_scroll { results = results.vertical_scroll_offset(0.0); }
+                results.show(ui, |ui| {
+                    if search.is_empty() {
+                        let none = ui.selectable_value(&mut self.selected, None, "None");
+                        if none.gained_focus() { none.scroll_to_me(None); }
+                        if none.clicked() { ui.close(); }
+                    }
+                    let number = search.trim_start_matches('#').parse::<usize>().ok();
+                    let mut first_match = None;
+                    let mut matches = 0;
+                    let mut draw = |ui: &mut Ui, selection: Selection, at: u64, ordinal: Option<usize>, label: String| {
+                        let found = match number {
+                            Some(n) => ordinal == Some(n),
+                            None => search.is_empty() || label.to_lowercase().contains(&search),
+                        };
+                        if found {
+                            matches += 1;
+                            first_match.get_or_insert((selection, at));
+                            let row = ui.add(egui::Button::selectable(self.selected == Some(selection), label.as_str())
+                                .truncate()).on_hover_text(label);
+                            if row.gained_focus() { row.scroll_to_me(None); }
+                            if row.clicked() {
+                                self.selected = Some(selection);
+                                jump = Some(at);
+                                ui.close();
+                            }
+                        }
                     };
-                    if found {
-                        matches += 1;
-                        first_match.get_or_insert((selection, at));
-                        if ui.selectable_value(&mut self.selected, Some(selection), label).clicked() {
+                    let mut at = 0;
+                    for (idx, shot) in project.shots.iter().enumerate() {
+                        let name = shot_name(project, &shot.source);
+                        let label = format!("Video {} · {} · {name}", idx + 1, clock(at));
+                        draw(ui, Selection::Shot(shot.id), at, Some(idx + 1), label);
+                        at += shot.range.len();
+                    }
+                    let mut sounds = project.sounds.iter().collect::<Vec<_>>();
+                    sounds.sort_unstable_by_key(|sound| (sound.at, sound.id));
+                    for sound in sounds {
+                        let name = project.asset(sound.asset).map(|asset| filename(&asset.path)).unwrap_or_default();
+                        let label = format!("{} · {}", role_name(sound.role), sound_summary(sound.at, sound.gain, &name));
+                        draw(ui, Selection::Sound(sound.id), sound.at, None, label);
+                    }
+                    if matches == 0 {
+                        ui.label("No matching items");
+                    } else if enter && matches == 1 {
+                        if let Some((selection, at)) = first_match {
+                            self.selected = Some(selection);
                             jump = Some(at);
                             ui.close();
                         }
                     }
-                };
-                let mut at = 0;
-                for (idx, shot) in project.shots.iter().enumerate() {
-                    let name = shot_name(project, &shot.source);
-                    let label = format!("Video {} · {} · {name}", idx + 1, clock(at));
-                    draw(ui, Selection::Shot(shot.id), at, Some(idx + 1), label);
-                    at += shot.range.len();
-                }
-                let mut sounds = project.sounds.iter().collect::<Vec<_>>();
-                sounds.sort_unstable_by_key(|sound| (sound.at, sound.id));
-                for sound in sounds {
-                    let name = project.asset(sound.asset).map(|asset| filename(&asset.path)).unwrap_or_default();
-                    let label = format!("{} · {}", role_name(sound.role), sound_summary(sound.at, sound.gain, &name));
-                    draw(ui, Selection::Sound(sound.id), sound.at, None, label);
-                }
-                if matches == 0 {
-                    ui.label("No matching items");
-                } else if enter && matches == 1 {
-                    if let Some((selection, at)) = first_match {
-                        self.selected = Some(selection);
-                        jump = Some(at);
-                        ui.close();
-                    }
-                }
+                });
             });
-        let hint = "Select an item to show its track and go to its start";
-        popup.response.on_hover_text(label.map_or_else(|| hint.to_owned(), |name| format!("{name}\n{hint}")));
-        if popup.inner.is_none() {
-            self.timeline.item_filter = None;
+        if shown.is_some() {
+            ui.ctx().accesskit_node_builder(picker_id, |node| {
+                node.set_role(egui::accesskit::Role::ListBox);
+            });
         }
+        if !egui::Popup::is_id_open(ui.ctx(), picker_id) {
+            self.timeline.item_picker = None;
+            if shown.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                button.request_focus();
+            }
+        }
+        let hint = "Select an item to show its track and go to its start";
+        button.on_hover_text(label.map_or_else(|| hint.to_owned(), |name| format!("{name}\n{hint}")));
         if let Some(at) = jump {
             self.timeline.reveal_item = self.selected;
             self.jump_to_time(at, ui.ctx());
@@ -1135,11 +1224,32 @@ mod offline_tests {
 mod picker_tests {
     use super::*;
 
-    fn render(ctx: &egui::Context, editor: &mut Workbench, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
-        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(445.0, 384.0));
-        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-        let mut output = ctx.run_ui(input, |ui| editor.item_picker(ui));
+    fn picker_frame(
+        ctx: &egui::Context,
+        editor: &mut Workbench,
+        screen: egui::Vec2,
+        position: Pos2,
+        picker_id: egui::Id,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let screen = Rect::from_min_size(Pos2::ZERO, screen);
+        let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        input.viewports.get_mut(&input.viewport_id).unwrap().native_pixels_per_point = Some(1.25);
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.add_space(position.y);
+            ui.horizontal(|ui| {
+                ui.add_space(position.x);
+                editor.item_picker(ui, picker_id);
+            });
+        });
         output.textures_delta.clear();
+        output
+    }
+
+    fn render(ctx: &egui::Context, editor: &mut Workbench, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+        let output = picker_frame(
+            ctx, editor, egui::vec2(445.0, 384.0), Pos2::ZERO, egui::Id::new("picker"), events,
+        );
         output.shapes.iter().filter_map(|shape| {
             let egui::Shape::Text(text) = &shape.shape else { return None };
             Some((text.galley.text().to_owned(), text.visual_bounding_rect().center()))
@@ -1286,6 +1396,112 @@ mod picker_tests {
         assert_eq!(item_label(&effects[0], |_| true), "Soft cue.wav");
         assert_eq!(item_label(&effects[1], |_| true), "Soft cue.wav · 50%");
         assert_eq!(sound_summary(effects[1].at, 0.5, &effects[1].label), "00:04.500 · 50% · Soft cue.wav");
+    }
+
+    #[test]
+    fn filtering_the_compact_picker_keeps_the_search_rect_and_side() {
+        let mut editor = Workbench::default();
+        for _ in 0..44 { editor.history.project.color([30; 3], TICKS_PER_SECOND).unwrap(); }
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, theme::TEXT, 1.0);
+        let picker_id = egui::Id::new("compact-picker");
+        let query_id = picker_id.with("query");
+        let screen = egui::vec2(880.0, 560.0); // 1100 × 700 native at 125%.
+        let compact = Pos2::new(326.0, 353.0);
+        let higher = Pos2::new(326.0, 80.0);
+        let render = |editor: &mut Workbench, position, events| {
+            picker_frame(&ctx, editor, screen, position, picker_id, events)
+        };
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+        };
+        let locate_label = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label
+                    && shape.clip_rect.contains_rect(text.visual_bounding_rect()) => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+        };
+        let open = |editor: &mut Workbench, position| {
+            let output = render(editor, position, vec![]);
+            let button = locate_label(&output, "Select Item").unwrap();
+            let pos = button.center();
+            for pressed in [true, false] {
+                render(editor, position, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            render(editor, position, vec![]);
+            button
+        };
+
+        let button = open(&mut editor, compact);
+        let query = ctx.read_response(query_id).unwrap().rect;
+        assert!(query.bottom() < button.top());
+        let visible = render(&mut editor, compact, vec![]);
+        let first_result = locate_label(&visible, "Video 1 · 00:00.000 · Color matte").unwrap();
+        assert!(locate_label(&visible, "Video 44 · 00:43.000 · Color matte").is_none());
+        render(&mut editor, compact, vec![
+            egui::Event::PointerMoved(first_result.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -100.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            },
+        ]);
+        let scrolled = render(&mut editor, compact, vec![]);
+        assert_ne!(locate_label(&scrolled, "Video 1 · 00:00.000 · Color matte"), Some(first_result));
+        assert_eq!(ctx.read_response(query_id).unwrap().rect, query);
+
+        for (text, result) in [
+            ("3", "Video 3 · 00:02.000 · Color matte"),
+            ("9", "Video 39 · 00:38.000 · Color matte"),
+            ("x", "No matching items"),
+        ] {
+            render(&mut editor, compact, vec![egui::Event::Text(text.into())]);
+            let output = render(&mut editor, compact, vec![]);
+            assert!(locate_label(&output, result).is_some(), "missing {result}");
+            assert_eq!(ctx.read_response(query_id).unwrap().rect, query);
+        }
+        render(&mut editor, compact, vec![key(egui::Key::Escape)]);
+        assert!(!egui::Popup::is_id_open(&ctx, picker_id));
+        assert!(editor.selected.is_none());
+
+        open(&mut editor, compact);
+        let output = render(&mut editor, compact, vec![egui::Event::Text("#39".into())]);
+        assert!(locate_label(&output, "#39").is_some(), "query focus and text survive reopening");
+        for _ in 0..2 {
+            render(&mut editor, compact, vec![]);
+            assert_eq!(ctx.read_response(query_id).unwrap().rect, query);
+        }
+        render(&mut editor, compact, vec![key(egui::Key::Enter)]);
+        assert!(!egui::Popup::is_id_open(&ctx, picker_id));
+        assert!(editor.selected == Some(Selection::Shot(editor.history.project.shots[38].id)));
+        assert_eq!(editor.playhead, 38 * TICKS_PER_SECOND);
+
+        editor.selected = None;
+        let button = open(&mut editor, higher);
+        let below = ctx.read_response(query_id).unwrap().rect;
+        assert!(below.top() > button.bottom());
+        render(&mut editor, higher, vec![egui::Event::Text("#39".into())]);
+        render(&mut editor, higher, vec![]);
+        assert_eq!(ctx.read_response(query_id).unwrap().rect, below);
+
+        let resized = egui::vec2(810.0, 465.0);
+        let moved = Pos2::new(compact.x, 312.0);
+        for _ in 0..2 { picker_frame(&ctx, &mut editor, resized, moved, picker_id, vec![]); }
+        assert!(ctx.read_response(query_id).unwrap().rect.top() > moved.y);
+        picker_frame(&ctx, &mut editor, resized, moved, picker_id, vec![key(egui::Key::ArrowDown)]);
+        picker_frame(&ctx, &mut editor, resized, moved, picker_id, vec![]);
+        assert!(ctx.memory(|memory| memory.focused()).is_some_and(|id| id != query_id));
+        picker_frame(&ctx, &mut editor, resized, moved, picker_id, vec![key(egui::Key::Enter)]);
+        assert!(!egui::Popup::is_id_open(&ctx, picker_id));
+        assert!(editor.selected == Some(Selection::Shot(editor.history.project.shots[38].id)));
     }
 
     #[test]
@@ -1441,7 +1657,11 @@ mod shot_placement_tests {
 
     #[test]
     fn place_shot_and_preview_are_accessible_in_wide_and_compact_timelines() {
-        for (size, compact) in [(egui::vec2(1000.0, 680.0), false), (egui::vec2(445.0, 384.0), true)] {
+        for (size, preview_in_menu) in [
+            (egui::vec2(1000.0, 680.0), false),
+            (egui::vec2(720.0, 560.0), false),
+            (egui::vec2(420.0, 384.0), true),
+        ] {
             let ctx = egui::Context::default();
             let (mut editor, ids) = sequence();
             // Two frames leave no room for a label on either occurrence in the strip.
@@ -1463,31 +1683,42 @@ mod shot_placement_tests {
             let board = lanes(&editor.history.project, &editor.availability);
             assert_eq!(board[0].rows[0][0].label, "1. Final whistle");
             assert_eq!(board[0].rows[0][3].label, "4. Final whistle");
-            let preview = if compact {
+            let preview_count = |controls: &[(String, Pos2)]| {
+                controls.iter().filter(|(name, _)| name == "Preview Shot").count()
+            };
+            assert_eq!(preview_count(&controls), if preview_in_menu { 0 } else { 1 });
+            let preview = if preview_in_menu {
                 click(&ctx, &mut editor, size, button(&controls, "View"));
                 let menu = render(&ctx, &mut editor, size, vec![]);
+                assert_eq!(preview_count(&menu), 1);
                 button(&menu, "Preview Shot")
             } else {
                 button(&controls, "Preview Shot")
             };
+            let project = editor.history.project.clone();
+            let revision = editor.revision;
             click(&ctx, &mut editor, size, preview);
             assert_eq!(editor.playhead, 0);
+            assert!(editor.selected == Some(Selection::Shot(ids_after[0])));
+            assert!(editor.history.project == project);
+            assert_eq!(editor.revision, revision);
         }
     }
 
     #[test]
     fn single_click_keeps_the_playhead_and_double_click_shows_an_off_grid_shot() {
-        let ctx = egui::Context::default();
-        let size = egui::vec2(1000.0, 680.0);
-        let (mut editor, ids) = sequence();
-        editor.playhead = 9 * TICKS_PER_SECOND;
-        let labels = render(&ctx, &mut editor, size, vec![]);
-        let title = button(&labels, "3. Final whistle");
-        click(&ctx, &mut editor, size, title);
-        assert!(editor.selected == Some(Selection::Shot(ids[2])));
-        assert_eq!(editor.playhead, 9 * TICKS_PER_SECOND);
-        click(&ctx, &mut editor, size, title);
-        assert_eq!(editor.playhead, 852 * TICKS_PER_SECOND / 100);
-        assert!(!editor.history.can_undo());
+        for size in [egui::vec2(1000.0, 680.0), egui::vec2(720.0, 560.0)] {
+            let ctx = egui::Context::default();
+            let (mut editor, ids) = sequence();
+            editor.playhead = 9 * TICKS_PER_SECOND;
+            let labels = render(&ctx, &mut editor, size, vec![]);
+            let title = button(&labels, "3. Final whistle");
+            click(&ctx, &mut editor, size, title);
+            assert!(editor.selected == Some(Selection::Shot(ids[2])));
+            assert_eq!(editor.playhead, 9 * TICKS_PER_SECOND);
+            click(&ctx, &mut editor, size, title);
+            assert_eq!(editor.playhead, 852 * TICKS_PER_SECOND / 100);
+            assert!(!editor.history.can_undo());
+        }
     }
 }

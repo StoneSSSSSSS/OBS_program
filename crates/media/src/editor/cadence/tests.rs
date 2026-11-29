@@ -217,3 +217,20 @@ fn preserves_reordered_packets_and_exact_fractional_picture_end() -> Result<()> 
     assert_audio_unchanged(&original, &fixed)?;
     Ok(())
 }
+
+#[test]
+fn rounded_exclusive_end_does_not_add_a_second_picture() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let staged = work.path().join("rounded-end.mp4");
+    let remuxed = work.path().join("rounded-end-repaired.mp4");
+    packet_fixture(&staged, &[(1000, 0)], None)?;
+    let duration = cv_core::editor::frame_tick(1, 24);
+    assert!(normalize(&staged, &remuxed, 24, duration, &RenderControl::default())?);
+    let reader = Mp4Reader::open(&remuxed)?;
+    let video = reader.video().unwrap();
+    let packets = reader.samples(video, 0, u64::MAX)?;
+    assert_eq!(packets.len(), 1);
+    assert_eq!(u64::from(packets[0].duration) * TICKS_PER_SECOND,
+        duration * u64::from(reader.tracks[video].timescale));
+    Ok(())
+}

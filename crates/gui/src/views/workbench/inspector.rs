@@ -165,12 +165,17 @@ impl Workbench {
         let compact_project = self.selected.is_none() && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
         let compact_shot = matches!(state.properties, Some(Properties::Shot { .. }))
             && matches!(state.shot_tab, ShotTab::Timing | ShotTab::Framing) && ui.available_height() < 200.0;
-        let asset_timing = state.shot_tab == ShotTab::Timing
-            && matches!(state.properties, Some(Properties::Shot { source: Source::Asset(_), .. }));
+        let asset_shot = matches!(state.properties, Some(Properties::Shot { source: Source::Asset(_), .. }));
+        let asset_timing = asset_shot && state.shot_tab == ShotTab::Timing;
+        let pane_height = ui.available_height();
+        let tight_timing = asset_timing && pane_height < 160.0;
         let compact_header = compact_sound || compact_project || compact_shot;
         if compact_header {
-            ui.spacing_mut().interact_size.y = 24.0;
+            ui.spacing_mut().interact_size.y = if tight_timing { 22.0 } else { 24.0 };
             ui.spacing_mut().button_padding.y = 3.0;
+        }
+        if tight_timing {
+            ui.spacing_mut().item_spacing.y = 2.0;
         }
         let framing_pending = matches!((&state.properties, &state.original),
             (Some(Properties::Shot { visual_transform: draft, .. }),
@@ -181,7 +186,7 @@ impl Workbench {
                 ui.spacing_mut().button_padding.x = 5.0;
             }
             // Keep the edit actions on one row when the pane has little horizontal space.
-            if !asset_timing || ui.available_width() >= 260.0 {
+            if !asset_timing || (!tight_timing && ui.available_width() >= 260.0) {
                 ui.strong("Inspector");
             }
             let label = if self.selected.is_some() { "Apply Changes" } else { "Apply Project Settings" };
@@ -268,8 +273,22 @@ impl Workbench {
                 state.scroll_offset = 0.0;
             }
         }
-        if let Some(error) = &state.validation_error {
-            ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap());
+        let asset_timing = asset_shot && state.shot_tab == ShotTab::Timing;
+        // Very short panes need one scroll area for the entire Timing tab.
+        let pin_asset_timing = asset_timing && pane_height >= 120.0;
+        if pin_asset_timing {
+            if let (Some(selection), Some(Properties::Shot { source: Source::Asset(id), input, output, .. })) =
+                (self.selected, &mut state.properties)
+            {
+                let project = &self.history.project;
+                let asset = project.asset(*id).unwrap();
+                let unit = state.frame_units.then_some(project.canvas.fps);
+                asset_timing_fields(ui, asset, input, output, unit);
+                self.shot_playhead_controls(ui, selection);
+            }
+        }
+        if pin_asset_timing || !asset_timing {
+            validation_message(ui, state.validation_error.as_deref());
         }
         // Keep the thumb visible when there are more Inspector fields below the fold.
         ui.spacing_mut().scroll.floating = false;
@@ -291,7 +310,7 @@ impl Workbench {
                     ui.scroll_with_delta(egui::vec2(0.0, wheel));
                 }
                 if let Some(selection) = self.selected {
-                    self.item_properties(ui, &mut state, selection);
+                    self.item_properties(ui, &mut state, selection, pin_asset_timing);
                     ui.separator();
                     egui::CollapsingHeader::new("Project Settings").show(ui, |ui| {
                         self.project_properties(ui, &mut state, true);
@@ -308,6 +327,7 @@ impl Workbench {
                 if state.original.as_ref() != Some(values) {
                     state.validation_error = self.apply_item(ui.ctx(), selection, values.clone())
                         .err().map(|error| format!("{error:#}"));
+                    ui.ctx().request_repaint();
                 }
             } else if self.selected.is_none() {
                 self.apply_project_settings(ui.ctx(), &state);
@@ -412,7 +432,7 @@ impl Workbench {
         });
     }
 
-    fn item_properties(&mut self, ui: &mut Ui, state: &mut Inspector, selection: Selection) {
+    fn item_properties(&mut self, ui: &mut Ui, state: &mut Inspector, selection: Selection, pinned_timing: bool) {
         let Some(values) = &mut state.properties else { return; };
         let project = &self.history.project;
         let at = match selection {
@@ -428,15 +448,9 @@ impl Workbench {
                         let asset = project.asset(*id).unwrap();
                         match state.shot_tab {
                             ShotTab::Timing => {
-                                ui.scope(|ui| {
-                                    shot_timing_spacing(ui);
-                                    let unit = state.frame_units.then_some(fps);
-                                    if asset.info.kind == AssetKind::Video {
-                                        trim_fields(ui, input, output, seconds(asset.info.duration), unit);
-                                    } else {
-                                        duration_field(ui, *input, output, still_limit, unit);
-                                    }
-                                });
+                                if !pinned_timing {
+                                    asset_timing_fields(ui, asset, input, output, state.frame_units.then_some(fps));
+                                }
                             }
                             ShotTab::Framing => {
                                 visual_transform_fields(ui, visual_transform);
@@ -468,17 +482,13 @@ impl Workbench {
                 }
                 let timing = state.shot_tab == ShotTab::Timing;
                 if timing {
-                    ui.horizontal_wrapped(|ui| {
-                        shot_timing_spacing(ui);
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.spacing_mut().button_padding.x = 5.0;
-                        ui.label("At playhead");
-                        let set_in = ui.button("Set In").on_hover_text("Set In at Playhead");
-                        let set_out = ui.button("Set Out").on_hover_text("Set Out at Playhead");
-                        if set_in.clicked() { self.mark_trim(selection, true, ui.ctx()); }
-                        if set_out.clicked() { self.mark_trim(selection, false, ui.ctx()); }
-                    });
+                    if !pinned_timing {
+                        self.shot_playhead_controls(ui, selection);
+                    }
                     if let Source::Asset(id) = source {
+                        if !pinned_timing {
+                            validation_message(ui, state.validation_error.as_deref());
+                        }
                         asset_name(ui, self.history.project.asset(*id).unwrap());
                     }
                 }
@@ -526,6 +536,19 @@ impl Workbench {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Set In at Playhead").clicked() { self.mark_trim(selection, true, ui.ctx()); }
             if ui.button("Set Out at Playhead").clicked() { self.mark_trim(selection, false, ui.ctx()); }
+        });
+    }
+
+    fn shot_playhead_controls(&mut self, ui: &mut Ui, selection: Selection) {
+        ui.horizontal_wrapped(|ui| {
+            shot_timing_spacing(ui);
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().button_padding.x = 5.0;
+            ui.label("At playhead");
+            let set_in = ui.button("Set In").on_hover_text("Set In at Playhead");
+            let set_out = ui.button("Set Out").on_hover_text("Set Out at Playhead");
+            if set_in.clicked() { self.mark_trim(selection, true, ui.ctx()); }
+            if set_out.clicked() { self.mark_trim(selection, false, ui.ctx()); }
         });
     }
 
@@ -673,8 +696,25 @@ fn duration_field(ui: &mut Ui, input: f64, output: &mut f64, limit: f64, fps: Op
     }
 }
 
+fn validation_message(ui: &mut Ui, error: Option<&str>) {
+    if let Some(error) = error {
+        ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap().selectable(true));
+    }
+}
+
+fn asset_timing_fields(ui: &mut Ui, asset: &Asset, input: &mut f64, output: &mut f64, fps: Option<u32>) {
+    ui.scope(|ui| {
+        shot_timing_spacing(ui);
+        if asset.info.kind == AssetKind::Video {
+            trim_fields(ui, input, output, seconds(asset.info.duration), fps);
+        } else {
+            duration_field(ui, *input, output, seconds(i64::MAX as u64), fps);
+        }
+    });
+}
+
 fn shot_timing_spacing(ui: &mut Ui) {
-    if ui.clip_rect().height() < 125.0 {
+    if ui.clip_rect().height() < 125.0 || ui.available_height() < 125.0 {
         ui.spacing_mut().interact_size.y = 22.0;
         ui.spacing_mut().button_padding.y = 3.0;
     }
@@ -965,6 +1005,10 @@ mod tests {
             let pos = self.frame(Vec::new()).label_rect(label)
                 .unwrap_or_else(|| panic!("{label} is clipped or missing"))
                 .center();
+            self.click_at(pos)
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) -> View {
             self.frame(vec![Event::PointerMoved(pos), Event::PointerButton {
                 pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
             }]);
@@ -1153,6 +1197,63 @@ mod tests {
             let still = fixture.frame(Vec::new());
             assert!(still.shows("Frames") && still.shows("Duration"));
         }
+    }
+
+    #[test]
+    fn compact_video_trim_recovery_keeps_fields_and_playhead_controls_in_place() {
+        let mut fixture = Fixture::new();
+        fixture.width = 281.0;
+        fixture.height = 144.0;
+        fixture.native_scale = 1.25;
+        let saved = Span { start: TICKS_PER_SECOND / 4, end: TICKS_PER_SECOND };
+        fixture.editor.history.project.shots[0].range = saved;
+        let control_rects = |view: &View| {
+            ["Apply Changes", "Seconds", "Source In", "Source Out", "At playhead", "Set In", "Set Out"]
+                .map(|label| view.label_rect(label)
+                    .unwrap_or_else(|| panic!("{label} is clipped: {:?}", view.visible_text)))
+        };
+        let value_rect = |view: &View, value: f64| {
+            let source_out = view.label_rect("Source Out").unwrap();
+            view.visible_text.iter().find_map(|(text, rect)| {
+                let number = text.strip_suffix(" s").and_then(|text| text.parse::<f64>().ok());
+                (rect.left() >= source_out.left() - 0.5 && rect.top() >= source_out.bottom() && number == Some(value))
+                    .then_some(*rect)
+            }).unwrap_or_else(|| panic!("Source Out {value} is clipped: {:?}", view.visible_text))
+        };
+        let replace_value = |text: &str| vec![
+            Event::Key {
+                key: egui::Key::A, physical_key: None, pressed: true, repeat: false,
+                modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+            },
+            Event::Text(text.to_owned()),
+        ];
+        let enter = Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        };
+
+        let before = fixture.frame(Vec::new());
+        let rects = control_rects(&before);
+        assert_eq!(before.offset, 0.0);
+        fixture.click_at(value_rect(&before, 1.0).center());
+        fixture.frame(replace_value("0.25"));
+        fixture.frame(vec![enter]);
+        let invalid = fixture.frame(Vec::new());
+        assert_eq!(fixture.editor.history.project.shots[0].range, saved);
+        assert!(!fixture.editor.history.can_undo());
+        assert_eq!(control_rects(&invalid), rects);
+        let message = "The end must come after the start.";
+        let error = invalid.label_rect(message).expect("validation message is fully visible");
+        assert!(error.top() >= rects[6].bottom());
+        assert_eq!(invalid.offset, 0.0);
+
+        fixture.click_at(value_rect(&invalid, 0.25).center());
+        fixture.frame(replace_value("0.75"));
+        let recovered = fixture.click("Apply Changes");
+        assert_eq!(fixture.editor.history.project.shots[0].range, Span { start: saved.start, end: 3 * TICKS_PER_SECOND / 4 });
+        assert!(fixture.editor.history.can_undo());
+        assert_eq!(control_rects(&recovered), rects);
+        assert!(!recovered.shows(message));
+        assert_eq!(recovered.offset, 0.0);
     }
 
     #[test]

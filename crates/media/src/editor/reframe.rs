@@ -1,6 +1,6 @@
 //! Re-sample ambiguous native picture timestamps while retaining original audio.
 
-use super::{cadence::step_and_tail, profile, RenderControl};
+use super::{cadence::step_and_tail, picture_grid::{NativeGrid, ShotGrid}, profile, scrub, RenderControl};
 use crate::{
     d3d::Gpu,
     h264,
@@ -29,26 +29,7 @@ pub(super) fn video(
     let Codec::H264 { avcc, .. } = &track.codec else { anyhow::bail!("Expected an H.264 staging video") };
     let mut decoder = VideoDecoder::new(avcc, None, false)?;
     let canvas = Canvas { width: decoder.width, height: decoder.height, fps };
-    let kbps = profile(canvas)?.Video()?.Bitrate()? / 1000;
-    let config = EncoderConfig {
-        width: canvas.width, height: canvas.height, fps,
-        rate: RateControl::Cbr { kbps }, gop: fps * 2, choice: EncoderChoice::Auto, realtime: false,
-    };
-    let gpu = Gpu::primary().ok().map(Arc::new);
-    let color = track.codec.color_for_reencode();
-    let signal = color.as_ref().and_then(VideoColor::description);
-    let mut encoder = GridEncoder {
-        path,
-        canvas,
-        total: frames,
-        durations: step_and_tail(fps, frames, duration)?,
-        encoder: VideoEncoder::new_preserving_color(gpu, config, signal)?,
-        color,
-        writer: None,
-        pending: None,
-        next: 0,
-        written: 0,
-    };
+    let mut encoder = GridEncoder::new(path, canvas, frames, step_and_tail(fps, frames, duration)?, track.codec.color_for_reencode())?;
     let edit = track.edit.map_or(0, |(start, _)| start);
     let scale = i128::from(track.timescale);
     let source_time = |packet: &Sample| {
@@ -79,6 +60,38 @@ pub(super) fn video(
         ensure!(times.next == times.presentation.len(), "The decoder omitted a native picture");
     }
     encoder.finish(control)
+}
+
+/// Stage project-rate pictures at source resolution. No pixels are kept
+/// between playback windows, and only one preceding GOP needs to be decoded.
+pub(super) fn selected(
+    path: &Path, source: &Path, grid: NativeGrid, shot: ShotGrid, frames: std::ops::Range<u64>,
+    control: &RenderControl,
+) -> Result<()> {
+    let reader = Mp4Reader::open(source)?;
+    ensure!(scrub::inspect_cadence(&reader) == Some(grid), "Source picture cadence changed");
+    let (track, _) = reader.editor_scrub_track().context("Source picture layout changed")?;
+    let canvas = Canvas { width: track.width, height: track.height, fps: shot.fps };
+    let index_at = |frame| shot.picture_at(grid, frame);
+    let first = index_at(frames.start).context("Missing first source picture")?;
+    let last = index_at(frames.end - 1).context("Missing final source picture")?;
+    let count = usize::try_from(frames.end - frames.start)?;
+    // Supply one guard picture so Windows can trim to the planned cut
+    // even when its conversion of a fractional clock rounds down.
+    let mut encoder = GridEncoder::new(
+        path, canvas, count + 1, (1000, 1000), track.codec.color_for_reencode(),
+    )?;
+    let mut next = frames.start;
+    let decoded = scrub::decode_interval(&reader, grid, first, last, control, |index, picture| {
+        while next < frames.end && index_at(next) == Some(index) {
+            encoder.emit(&picture, control)?;
+            next += 1;
+        }
+        if index == last { encoder.emit(&picture, control)?; }
+        Ok(())
+    })?;
+    ensure!(decoded && next == frames.end, "The source decoder did not return the planned pictures");
+    encoder.complete()
 }
 
 // Media Foundation can synthesize a later timestamp when two compressed
@@ -129,7 +142,23 @@ struct GridEncoder<'a> {
     written: usize,
 }
 
-impl GridEncoder<'_> {
+impl<'a> GridEncoder<'a> {
+    fn new(path: &'a Path, canvas: Canvas, total: usize, durations: (u32, u32), color: Option<VideoColor>) -> Result<Self> {
+        let kbps = profile(canvas)?.Video()?.Bitrate()? / 1000;
+        let config = EncoderConfig {
+            width: canvas.width, height: canvas.height, fps: canvas.fps,
+            rate: RateControl::Cbr { kbps }, gop: canvas.fps * 2,
+            choice: EncoderChoice::Auto, realtime: false,
+        };
+        let gpu = Gpu::primary().ok().map(Arc::new);
+        let signal = color.as_ref().and_then(VideoColor::description);
+        Ok(Self {
+            path, canvas, total, durations,
+            encoder: VideoEncoder::new_preserving_color(gpu, config, signal)?,
+            color, writer: None, pending: None, next: 0, written: 0,
+        })
+    }
+
     fn time(&self, frame: usize) -> i64 {
         let fps = u128::from(self.canvas.fps);
         ((frame as u128 * u128::from(TICKS_PER_SECOND) + fps / 2) / fps) as i64
@@ -195,6 +224,10 @@ impl GridEncoder<'_> {
         while self.next < self.total {
             self.emit(&last, control)?;
         }
+        self.complete()
+    }
+
+    fn complete(mut self) -> Result<()> {
         let packets = self.encoder.finish()?;
         self.write(packets)?;
         ensure!(self.written == self.total, "The frame-grid encoder omitted pictures");

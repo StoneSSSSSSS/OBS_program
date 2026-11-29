@@ -19,6 +19,9 @@ mod archive_day;
 #[path = "test_ipc/hourly_split.rs"]
 mod hourly_split;
 
+#[path = "test_ipc/queued_archive.rs"]
+mod queued_archive;
+
 #[path = "test_ipc/short_history.rs"]
 mod short_history;
 
@@ -67,6 +70,14 @@ impl TestProfile {
     fn with_wave_worker(
         game_focused: bool,
         run_waves: impl FnOnce(Arc<Shared>) + Send + 'static,
+    ) -> Result<Self> {
+        Self::with_workers(game_focused, run_waves, jobs::run)
+    }
+
+    fn with_workers(
+        game_focused: bool,
+        run_waves: impl FnOnce(Arc<Shared>) + Send + 'static,
+        run_jobs: impl FnOnce(Arc<Shared>, crossbeam_channel::Receiver<jobs::JobRequest>) + Send + 'static,
     ) -> Result<Self> {
         let dir = cv_core::paths::data_dir();
         let explicit = std::env::var_os("CLIPVAULT_DATA_DIR").map(PathBuf::from);
@@ -154,6 +165,7 @@ impl TestProfile {
             event_db: Mutex::new(None),
             foreground_game: game_focused.into(),
             library_lock: Mutex::new(()),
+            recording_sources: Default::default(),
             live_path: Mutex::new(None),
             shutdown: std::sync::atomic::AtomicBool::new(false),
         });
@@ -173,7 +185,7 @@ impl TestProfile {
         });
         spawn("isolated-jobs", {
             let shared = shared.clone();
-            move || jobs::run(shared, job_rx)
+            move || run_jobs(shared, job_rx)
         });
         spawn("isolated-clips", {
             let shared = shared.clone();

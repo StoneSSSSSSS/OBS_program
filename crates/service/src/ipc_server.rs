@@ -123,18 +123,18 @@ fn handle(sh: &Arc<Shared>, req: Request) -> Result<Value, String> {
             Ok(Value::Null)
         }
         Request::CutRange { from_ms, to_ms, title, game_id, category_ids, mix, audio_edits } => {
-            let id = jobs::submit(sh, JobKind::CutRange { from_ms, to_ms, title, game_id, category_ids, mix, audio_edits });
+            let id = jobs::submit(sh, JobKind::CutRange { from_ms, to_ms, title, game_id, category_ids, mix, audio_edits }).map_err(e2s)?;
             Ok(json!({"job_id": id}))
         }
         Request::TrimClip { clip_id, start_s, end_s, replace } => {
-            let id = jobs::submit(sh, JobKind::Trim { clip_id, start_s, end_s, replace });
+            let id = jobs::submit(sh, JobKind::Trim { clip_id, start_s, end_s, replace }).map_err(e2s)?;
             Ok(json!({"job_id": id}))
         }
         Request::Export { source, range, mix, edits, target_size_mb, title } => {
-            let id = jobs::submit(sh, JobKind::Export { source, range, mix, edits, target_size_mb, title });
+            let id = jobs::submit(sh, JobKind::Export { source, range, mix, edits, target_size_mb, title }).map_err(e2s)?;
             Ok(json!({"job_id": id}))
         }
-        Request::CancelJob { id } => Ok(json!({"cancelled": jobs::cancel(id)})),
+        Request::CancelJob { id } => Ok(json!({"cancelled": jobs::cancel(sh, id)})),
         Request::AudioDevices => {
             let _ = sh.audio_tx.try_send(());
             Ok(serde_json::to_value(sh.devices.lock().clone()).unwrap_or_default())

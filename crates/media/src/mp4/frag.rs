@@ -29,7 +29,11 @@ impl FragWriter {
     /// Create the file and write its header. `created_unix_s` is stored in the
     /// header; `meta` (if any) goes into a ClipVault metadata box after it.
     pub fn create(path: &Path, tracks: &[TrackSpec], created_unix_s: u64, meta: Option<&[u8]>) -> io::Result<FragWriter> {
-        let file = File::create(path)?;
+        Self::from_file(File::create(path)?, tracks, created_unix_s, meta)
+    }
+
+    /// Write a header to a newly created file owned by the caller.
+    pub(crate) fn from_file(file: File, tracks: &[TrackSpec], created_unix_s: u64, meta: Option<&[u8]>) -> io::Result<FragWriter> {
         let mut me = FragWriter { w: BufWriter::with_capacity(1 << 20, file), tracks: tracks.to_vec(), seq: 0, written: 0 };
         let mut b = Buf::default();
         write_ftyp(&mut b, true);

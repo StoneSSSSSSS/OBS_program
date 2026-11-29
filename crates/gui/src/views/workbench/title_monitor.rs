@@ -35,6 +35,12 @@ impl TitleMonitor {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, source: &Project, revision: u64, text: &str, placement: Placement) {
+        self.show_with_picture_limit(ui, source, revision, text, placement, f32::INFINITY);
+    }
+
+    pub(super) fn show_with_picture_limit(
+        &mut self, ui: &mut Ui, source: &Project, revision: u64, text: &str, placement: Placement, picture_limit: f32,
+    ) {
         ui.strong("Title preview");
         if text.trim().is_empty() {
             self.clear();
@@ -64,7 +70,8 @@ impl TitleMonitor {
         let screen = ui.ctx().content_rect();
         let limit = if screen.width() < 740.0 { (screen.height() * 0.24).clamp(60.0, 160.0) }
             else { (screen.height() * 0.34).clamp(80.0, 255.0) };
-        let height = (width * canvas.height as f32 / canvas.width.max(1) as f32).min(limit).max(44.0);
+        let height = (width * canvas.height as f32 / canvas.width.max(1) as f32)
+            .min(limit.min(picture_limit)).max(44.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
         if let Some((scene, at)) = &mut self.scene {
             self.preview.poll(ui.ctx(), scene, self.revision, at, &mut self.availability);

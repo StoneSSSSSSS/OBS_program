@@ -313,7 +313,7 @@ pub fn cut(sources: &[CutSource], dest: &Path, start_ms: Option<i64>, progress: 
     let shown = ((duration * vts).round() as u64).min(last_picture_end.saturating_sub(preroll_ticks));
     w.set_edit(0, preroll_ticks, shown);
     for (track, start, duration) in track_edits { w.set_edit(track, start, duration); }
-    let meta = SegmentMeta { at_s: 0.0, start_ms, tracks: metas, slots: Vec::new() };
+    let meta = SegmentMeta { start_ms, tracks: metas, ..Default::default() };
     let size = w.finish(dest, Some(&serde_json::to_vec(&meta)?))?;
     progress(1.0);
     Ok(CutOutput { duration, size, audio: audio_info, spans })

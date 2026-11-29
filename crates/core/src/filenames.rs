@@ -27,15 +27,20 @@ pub fn is_replay_file(path: &Path) -> bool {
 /// Extract the local timestamp from a name like `2026-11-25 16-47-23.mp4` or
 /// `Replay 2026-11-23 20-58-57.mp4` and return it as Unix ms.
 pub fn parse_timestamp_ms(path: &Path) -> Option<i64> {
+    let naive = parse_wall_time(path)?;
+    // DST fold: pick the earliest valid interpretation.
+    Local.from_local_datetime(&naive).earliest().map(|dt| dt.timestamp_millis())
+}
+
+/// Extract the displayed clock time before interpreting it in a time zone.
+pub fn parse_wall_time(path: &Path) -> Option<NaiveDateTime> {
     static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"(\d{4})-(\d{2})-(\d{2})[ _T](\d{2})-(\d{2})-(\d{2})").unwrap()
     });
     let name = path.file_stem()?.to_str()?;
     let c = RE.captures(name)?;
     let s = format!("{}-{}-{} {}:{}:{}", &c[1], &c[2], &c[3], &c[4], &c[5], &c[6]);
-    let naive = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S").ok()?;
-    // DST fold: pick the earliest valid interpretation.
-    Local.from_local_datetime(&naive).earliest().map(|dt| dt.timestamp_millis())
+    NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S").ok()
 }
 
 #[cfg(test)]

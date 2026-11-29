@@ -47,6 +47,9 @@ pub struct MediaInfo {
     pub audio: Vec<AudioTrackInfo>,
     /// Wall-clock start (ClipVault recordings and clips).
     pub start_ms: Option<i64>,
+    /// The generated recording filename from the same metadata entry as start_ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_name: Option<String>,
     pub fragmented: bool,
     /// For recordings: which app was on which slot, over time.
     pub slot_history: Vec<SegmentMeta>,
@@ -65,7 +68,10 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
 pub fn probe_reader(r: &Mp4Reader) -> MediaInfo {
     let mut info = MediaInfo { duration: r.duration_secs(), size: std::fs::metadata(r.path()).map(|m| m.len()).unwrap_or(0), fragmented: r.is_fragmented(), ..Default::default() };
     let metas = parse_meta(&r.metas);
-    info.start_ms = metas.iter().find_map(|m| m.start_ms);
+    if let Some(header) = metas.iter().find(|m| m.start_ms.is_some()) {
+        info.start_ms = header.start_ms;
+        info.capture_name = header.capture_name.clone();
+    }
     let track_meta = metas.iter().find(|m| !m.tracks.is_empty()).map(|m| m.tracks.clone()).unwrap_or_default();
     if let Some(vi) = r.video() {
         let t = &r.tracks[vi];

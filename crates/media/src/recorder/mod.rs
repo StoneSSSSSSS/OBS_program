@@ -20,6 +20,9 @@ mod video;
 #[cfg(test)]
 mod rollover_test;
 
+#[cfg(test)]
+mod stall_test;
+
 use crate::capture::hub::{frames_to_hns, hns_to_frames};
 use crate::capture::CaptureMethod;
 use crate::clock::{now_hns, Epoch};
@@ -129,6 +132,9 @@ pub struct SegmentMeta {
     pub at_s: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_ms: Option<i64>,
+    /// Original generated filename, before any collision suffix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracks: Vec<TrackMeta>,
     pub slots: Vec<SlotInfo>,
@@ -170,7 +176,7 @@ pub struct RecorderStatus {
     pub path: Option<PathBuf>,
     pub segment_start_ms: i64,
     pub bytes: u64,
-    /// Wall clock up to which everything is safely in the file.
+    /// Latest wall-clock endpoint safely written to the active recording.
     pub written_until_ms: i64,
     pub width: u32,
     pub height: u32,
@@ -345,6 +351,30 @@ pub fn segment_name(unix_ms: i64) -> String {
     format!("{}.mp4", dt.format("%Y-%m-%d %H-%M-%S"))
 }
 
+/// Publish a complete header without replacing any existing recording. The
+/// writer keeps the same open handle while the file gets its public name.
+fn create_segment_writer(folder: &Path, name: &str, start_ms: i64, tracks: &[TrackSpec], metadata: &[u8]) -> Result<(PathBuf, FragWriter)> {
+    let pending = tempfile::Builder::new().prefix(".clipvault-segment-").suffix(".tmp")
+        .tempfile_in(folder).with_context(|| format!("creating a recording in {}", folder.display()))?;
+    let (file, mut temporary_path) = pending.into_parts();
+    let writer = FragWriter::from_file(file, tracks, (start_ms / 1000).max(0) as u64, Some(metadata))
+        .context("writing the recording header")?;
+    let stem = name.trim_end_matches(".mp4");
+    let mut path = folder.join(name);
+    let mut suffix = 2_u64;
+    loop {
+        match temporary_path.persist_noclobber(&path) {
+            Ok(()) => return Ok((path, writer)),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temporary_path = error.path;
+                path = folder.join(format!("{stem} ({suffix}).mp4"));
+                suffix += 1;
+            }
+            Err(error) => return Err(error.error).with_context(|| format!("publishing {}", path.display())),
+        }
+    }
+}
+
 /// Read the ClipVault metadata from a file's metadata payloads, in order.
 pub fn parse_meta(metas: &[(u64, Vec<u8>)]) -> Vec<SegmentMeta> {
     metas.iter().filter_map(|(_, b)| serde_json::from_slice::<SegmentMeta>(b).ok()).collect()
@@ -356,6 +386,8 @@ pub fn parse_meta(metas: &[(u64, Vec<u8>)]) -> Vec<SegmentMeta> {
 const AUDIO_WAIT_HNS: i64 = 30_000_000;
 /// A pause in the video longer than this starts a new file.
 const GAP_HNS: i64 = 15_000_000;
+/// A longer-than-normal picture interval may contain an actual outage.
+const VIDEO_PAUSE_HNS: i64 = 10_000_000;
 
 struct Gop {
     start: i64,
@@ -392,6 +424,8 @@ struct Muxer {
     video_ended: bool,
     audio: HashMap<AudioTrack, VecDeque<AudioPacket>>,
     watermark: i64,
+    /// Latest complete AAC packet end, in epoch-relative audio frames.
+    audio_end_frames: i64,
     /// App-track assignments in effect at the end of what's been written.
     slots: Vec<SlotInfo>,
     /// Assignment changes not yet written: (frame position, assignment).
@@ -412,6 +446,7 @@ impl Muxer {
             video_ended: false,
             audio: HashMap::new(),
             watermark: 0,
+            audio_end_frames: 0,
             slots: Vec::new(),
             slot_changes: VecDeque::new(),
             waiters: Vec::new(),
@@ -575,19 +610,8 @@ impl Muxer {
         self.write_slot_changes(end_frames)?;
         let seg_start_hns = self.seg.as_ref().unwrap().start_hns;
         let seg_start_frames = self.seg.as_ref().unwrap().start_frames;
-        let fh = self.frame_hns();
-        // Video: durations from rounded absolute positions, so they add up exactly.
-        let mut vs: Vec<SampleRef> = Vec::with_capacity(gop.packets.len());
-        for (i, p) in gop.packets.iter().enumerate() {
-            let mut next = gop.packets.get(i + 1).map(|n| n.time_hns).unwrap_or(end);
-            if next - p.time_hns > 10_000_000 {
-                next = p.time_hns + fh; // never stretch a frame over a pause
-            }
-            let dur = (ticks90(next - seg_start_hns) - ticks90(p.time_hns - seg_start_hns)).max(1) as u32;
-            vs.push(SampleRef { data: &p.data, duration: dur, sync: p.key, cts: 0 });
-        }
-        let mut runs = vec![TrackRun { track_id: TRACK_VIDEO, base_time: ticks90(gop.start - seg_start_hns).max(0) as u64, samples: &vs }];
-        // Audio: this interval's packets, split where a track has gaps.
+        // Keep the next GOP as the AAC intake boundary, even when this GOP's
+        // last picture stopped early. Valid audio can outlast that picture.
         let from_frames = (self.frame_pos(gop.start) - 2 * crate::mf::aac::FRAME as i64).max(seg_start_frames);
         let mut taken: Vec<(u32, Vec<AudioPacket>)> = Vec::new();
         for (track, q) in self.audio.iter_mut() {
@@ -609,6 +633,58 @@ impl Muxer {
             }
         }
         taken.sort_by_key(|(id, _)| *id);
+
+        // A trun has one base decode time. Close its video run at an uncovered
+        // interval so that an in-GOP recovery packet keeps its real timestamp.
+        // It stays in the same file and retains its original H.264 dependencies.
+        let fh = self.frame_hns();
+        let aac_frame = crate::mf::aac::FRAME as i64;
+        let mut video_samples = Vec::with_capacity(gop.packets.len());
+        let mut video_runs = Vec::new();
+        let mut run_start = 0;
+        let mut written_end = end;
+        for (i, packet) in gop.packets.iter().enumerate() {
+            let following = gop.packets.get(i + 1);
+            let next = following.map_or(end, |p| p.time_hns);
+            let mut picture_end = next;
+            if next - packet.time_hns > VIDEO_PAUSE_HNS {
+                let audio_boundary = self.frame_pos(next);
+                let mut audio_end = self.audio_end_frames;
+                for (_, packets) in &taken {
+                    let before = packets.partition_point(|p| p.pos < audio_boundary);
+                    if before > 0 {
+                        audio_end = audio_end.max(packets[before - 1].pos + aac_frame);
+                    }
+                }
+                // Hold this picture through surviving AAC, including sparse
+                // tracks. The audio runs below still keep their own gaps.
+                let audio_end_hns = self.sh.epoch.hns + frames_to_hns(audio_end);
+                picture_end = (packet.time_hns + fh).max(audio_end_hns).min(next);
+                // AAC can straddle the next video timestamp by a fractional
+                // 100 ns tick. Keep the exact logical seam in that case.
+                if audio_end >= audio_boundary {
+                    picture_end = next;
+                }
+            }
+
+            let start_tick = ticks90(packet.time_hns - seg_start_hns);
+            let end_tick = ticks90(picture_end - seg_start_hns);
+            let duration = (end_tick - start_tick).clamp(1, i64::from(u32::MAX)) as u32;
+            video_samples.push(SampleRef { data: &packet.data, duration, sync: packet.key, cts: 0 });
+            if following.is_none() || start_tick + i64::from(duration) < ticks90(next - seg_start_hns) {
+                let base = ticks90(gop.packets[run_start].time_hns - seg_start_hns).max(0) as u64;
+                video_runs.push((base, run_start..i + 1));
+                run_start = i + 1;
+            }
+            if following.is_none() {
+                written_end = picture_end;
+            }
+        }
+        let mut runs: Vec<_> = video_runs.into_iter().map(|(base_time, range)| {
+            TrackRun { track_id: TRACK_VIDEO, base_time, samples: &video_samples[range] }
+        }).collect();
+
+        // Audio runs retain their original packet positions and durations.
         let mut audio_samples: Vec<(u32, u64, Vec<SampleRef>)> = Vec::new();
         for (id, packets) in &taken {
             let mut run_start = 0;
@@ -627,7 +703,12 @@ impl Muxer {
         let seg = self.seg.as_mut().unwrap();
         seg.w.write_fragment(&runs)?;
         seg.w.flush()?;
-        seg.end_hns = end;
+        seg.end_hns = written_end;
+        // A packet can straddle a fragment boundary. Its tail also supports
+        // the next picture hold, even though it is no longer in the AAC queue.
+        if let Some(last) = taken.iter().filter_map(|(_, packets)| packets.last()).map(|p| p.pos + aac_frame).max() {
+            self.audio_end_frames = self.audio_end_frames.max(last);
+        }
         // Waveform values for what was just written.
         let n = seg.wave.tracks.max(1);
         while self.peaks.front().map(|p| p.0 < end_frames).unwrap_or(false) {
@@ -650,14 +731,14 @@ impl Muxer {
             seg.wave_saved = std::time::Instant::now();
             let _ = seg.wave.save(&cv_core::waveform::wave_path(&seg.path));
         }
-        let written_ms = seg.start_ms + (end - seg.start_hns) / 10_000;
+        let written_ms = seg.start_ms + (written_end - seg.start_hns) / 10_000;
         {
             let mut st = self.sh.status.lock();
             st.bytes = seg.w.bytes_written();
             st.written_until_ms = written_ms;
         }
         self.waiters.retain(|(after, reply)| {
-            if end >= *after {
+            if written_end >= *after {
                 let _ = reply.send(written_ms);
                 false
             } else {
@@ -677,12 +758,6 @@ impl Muxer {
         let unix_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
         let start_ms = continuous_start.unwrap_or_else(|| unix_now - (now_hns() - gop.start) / 10_000);
         std::fs::create_dir_all(&cfg.folder)?;
-        let mut path = cfg.folder.join(segment_name(start_ms));
-        let mut n = 2;
-        while path.exists() {
-            path = cfg.folder.join(segment_name(start_ms).replace(".mp4", &format!(" ({n}).mp4")));
-            n += 1;
-        }
         let audio_spec = |id: u32, name: String, kbps: u32, enabled: bool| TrackSpec {
             id,
             timescale: 48_000,
@@ -718,14 +793,13 @@ impl Muxer {
                 metas.push(TrackMeta { id: FIRST_SLOT_TRACK + s, role: "slot".into(), slot: Some(s), app: None, name: String::new() });
             }
         }
-        let meta = SegmentMeta { at_s: 0.0, start_ms: Some(start_ms), tracks: metas, slots: self.slots.clone() };
-        let w = match FragWriter::create(&path, &tracks, (start_ms / 1000).max(0) as u64, Some(&serde_json::to_vec(&meta)?)) {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = std::fs::remove_file(&path); // don't leave empty files behind
-                return Err(e).with_context(|| format!("creating {}", path.display()));
-            }
+        let capture_name = segment_name(start_ms);
+        let meta = SegmentMeta {
+            start_ms: Some(start_ms), capture_name: Some(capture_name.clone()), tracks: metas,
+            slots: self.slots.clone(), ..Default::default()
         };
+        let metadata = serde_json::to_vec(&meta)?;
+        let (path, w) = create_segment_writer(&cfg.folder, &capture_name, start_ms, &tracks, &metadata)?;
         tracing::info!("recording to {}", path.display());
         {
             let mut st = self.sh.status.lock();

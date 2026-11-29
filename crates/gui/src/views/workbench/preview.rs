@@ -1,6 +1,6 @@
 //! A composed preview and export worker. Both use the same renderer.
 use super::{availability::Availability, seconds, ticks};
-use crate::{native_player::{EditorSegment, NativePlayer}, theme};
+use crate::{native_player::{AuditionPcm, EditorSegment, NativePlayer}, theme};
 use anyhow::{bail, Context as _, Result};
 use cv_core::editor::{frame_number, frame_tick, preview_frame, Id, Project, Source, Span, TICKS_PER_SECOND};
 use cv_media::editor::{self, RenderControl};
@@ -51,6 +51,17 @@ impl<T: Send + 'static> Worker<T> {
             wake.request_repaint();
         })?;
         Ok(Self { control, result })
+    }
+
+    pub(super) fn cancel(&self) {
+        self.control.cancel();
+    }
+
+    #[cfg(test)]
+    pub(super) fn ready_for_test(value: T) -> Self {
+        let (tx, result) = mpsc::channel();
+        assert!(tx.send(Ok(value)).is_ok());
+        Self { control: Arc::new(RenderControl::default()), result }
     }
 
     pub(super) fn result(&self) -> Option<Result<T>> {
@@ -406,12 +417,9 @@ impl Preview {
         let mut rendered = render_span(span, total, fps);
         let project = project.clone();
         let task = Worker::spawn(ctx, "clipvault-editor-preview", move |control| {
-            let aligned = editor::framed_preview_start(&project, rendered.start, rendered.start);
-            if frame_tick(frame_number(aligned, fps), fps) == aligned {
-                // Keep the proxy on the original project grid when adding lead-in.
-                rendered.start = aligned;
-            }
-            if opening && editor::playback_picture_lead_in(&project, rendered.start) > 3 * TICKS_PER_SECOND / 2 {
+            let prepared = editor::PreparedPreviewWindow::new(&project, rendered.start, control)?;
+            rendered.start = prepared.start();
+            if opening && prepared.lead_in() > 3 * TICKS_PER_SECOND / 2 {
                 // Leave more playback time to prepare the next exact-phase segment.
                 let limit = span.start.saturating_add(FRAMED_OPENING_PROXY_LENGTH);
                 let frame = TICKS_PER_SECOND.div_ceil(u64::from(fps));
@@ -423,11 +431,7 @@ impl Preview {
             let proxy = Arc::new(EditorSegment {
                 span, render_start: rendered.start, project_end: total, path: unique_output(&folder, "mp4"),
             });
-            if rendered.start == 0 && rendered.end == total {
-                editor::render(&project, &proxy.path, control)?;
-            } else {
-                editor::render_preview_window(&project, rendered, &proxy.path, control)?;
-            }
+            prepared.render(rendered.end, &proxy.path, control)?;
             Ok(proxy)
         });
         match task {
@@ -661,19 +665,14 @@ impl Export {
     }
 }
 
-pub(super) fn render_audition(ctx: &egui::Context, project: Project) -> Result<Worker<Arc<EditorSegment>>> {
+pub(super) fn render_audition(ctx: &egui::Context, project: Project) -> Result<Worker<Arc<AuditionPcm>>> {
     Worker::spawn(ctx, "clipvault-editor-audition", move |control| {
         let folder = cv_core::paths::data_dir().join("editor-preview").join("gain-audition");
         fs::create_dir_all(&folder)?;
-        let end = project.duration();
-        let proxy = Arc::new(EditorSegment {
-            span: Span { start: 0, end },
-            render_start: 0,
-            project_end: end,
-            path: unique_output(&folder, "mp4"),
-        });
-        editor::render(&project, &proxy.path, control)?;
-        Ok(proxy)
+        let temporary = tempfile::Builder::new().prefix("mix-").tempdir_in(folder)?;
+        let path = temporary.path().join("preview.mp4");
+        editor::render(&project, &path, control)?;
+        Ok(Arc::new(AuditionPcm::from_render(&path, project.duration())?))
     })
 }
 

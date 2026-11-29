@@ -1,5 +1,5 @@
 //! The destination lane belongs to the selected media source.
-use super::role_name;
+use super::{precise_clock, role_name};
 use cv_core::editor::{Id, Project, SoundRole};
 use eframe::egui::{self, Ui};
 use std::{collections::HashMap, path::Path};
@@ -75,6 +75,29 @@ pub(super) fn picker(ui: &mut Ui, id: Id, current: SoundRole, compact: bool) -> 
         ui.push_id(("editor-bin-lane", id), |ui| ui.horizontal_wrapped(options));
     }
     chosen
+}
+
+pub(super) fn button_width(ui: &Ui, text: &str) -> f32 {
+    let label = ui.painter().layout_no_wrap(
+        text.to_owned(), egui::TextStyle::Button.resolve(ui.style()), egui::Color32::PLACEHOLDER,
+    );
+    (label.size().x + 2.0 * ui.spacing().button_padding.x).max(ui.spacing().interact_size.x)
+}
+
+pub(super) fn add_at_playhead(ui: &mut Ui, enabled: bool, at: u64, following_width: f32) -> egui::Response {
+    let time = precise_clock(at);
+    let timed_label = format!("Add at {time}");
+    let compact = button_width(ui, &timed_label) + following_width > ui.available_size_before_wrap().x;
+    let label = if compact { "Add here".to_owned() } else { timed_label };
+    let description = format!("Place the selected sound at the playhead ({time}).");
+    let button = ui.add_enabled(enabled, egui::Button::new(label));
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("Add sound at {time}")));
+    if compact && button.has_focus() {
+        button.show_tooltip_text(description);
+        button
+    } else {
+        button.on_hover_text(description)
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +225,74 @@ mod tests {
             let voice_pos = menu.iter().find(|(shown, _)| shown == "Voice").unwrap().1.center();
             let chosen = click(voice_pos, current).1.expect("click should choose a lane");
             assert_eq!(chosen, SoundRole::Voice);
+        }
+    }
+
+    #[test]
+    fn media_bin_shows_or_announces_the_same_exact_time_that_it_inserts() {
+        use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Rect};
+
+        let at = 43_333_333;
+        let exact = "00:04.3333333";
+        for (width, tabbed, visible) in [(300.0, false, "Add at 00:04.3333333"), (200.0, true, "Add here")] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            crate::theme::install_fonts(&ctx);
+            crate::theme::apply(&ctx, egui::Color32::LIGHT_BLUE, 1.0);
+            let mut editor = Workbench::default();
+            let audio = source(&mut editor.history.project, "Door sound.wav");
+            editor.history.project.color([55, 85, 142], 8 * TICKS_PER_SECOND).unwrap();
+            editor.selected_asset = Some(audio);
+            editor.bin_lanes.choose(audio, SoundRole::Effect);
+            editor.playhead = at;
+            let frame = eframe::Frame::_new_kittest();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 660.0));
+            let labels = |output: &egui::FullOutput, value: &str| {
+                output.shapes.iter().find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else { return None; };
+                    let bounds = text.visual_bounding_rect();
+                    (text.galley.text() == value && shape.clip_rect.intersect(screen).contains_rect(bounds))
+                        .then_some(bounds)
+                })
+            };
+            let mut draw = |events| {
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| editor.bin(ui, &frame, tabbed));
+                output.textures_delta.clear();
+                output
+            };
+            let output = draw(Vec::new());
+            let add = labels(&output, visible).unwrap_or_else(|| panic!("missing {visible} at {width}"));
+            let accessible = format!("Add sound at {exact}");
+            assert!(output.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, node)| {
+                node.role() == egui::Role::Button && node.label() == Some(accessible.as_str())
+            }));
+            if tabbed {
+                assert!(labels(&output, exact).is_none(), "no duplicate permanent timestamp");
+                let tooltip = format!("Place the selected sound at the playhead ({exact}).");
+                let tab = |pressed| Event::Key {
+                    key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+                };
+                let mut found = false;
+                for _ in 0..8 {
+                    draw(vec![tab(true)]);
+                    let output = draw(vec![tab(false)]);
+                    found = output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == tooltip.as_str())
+                    });
+                    if found { break; }
+                }
+                assert!(found, "keyboard focus should show the exact time without hover");
+            }
+            for pressed in [true, false] {
+                draw(vec![Event::PointerMoved(add.center()), Event::PointerButton {
+                    pos: add.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+            let sounds = &editor.history.project.sounds;
+            assert_eq!(sounds.len(), 1);
+            assert_eq!((sounds[0].asset, sounds[0].role, sounds[0].at), (audio, SoundRole::Effect, at));
         }
     }
 

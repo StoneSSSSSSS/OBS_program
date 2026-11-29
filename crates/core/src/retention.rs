@@ -52,7 +52,7 @@ pub enum Reason {
     LowDisk,
 }
 
-/// Returns the segments to delete (oldest first) and why.
+/// Predict the deletions (oldest first) if every candidate can be removed.
 ///
 /// Rules:
 /// 1. Never touch the in-progress segment or kept segments.
@@ -68,6 +68,44 @@ pub fn select_for_deletion(
     free_bytes: u64,
     policy: Policy,
 ) -> Vec<(PathBuf, Reason)> {
+    let available = std::cell::Cell::new(free_bytes);
+    apply_deletions(
+        segments,
+        now_ms,
+        free_bytes,
+        policy,
+        |segment, _| {
+            available.set(available.get().saturating_add(segment.size));
+            Deletion::Removed
+        },
+        || Some(available.get()),
+    )
+    .into_iter()
+    .map(|(segment, reason)| (segment.path.clone(), reason))
+    .collect()
+}
+
+/// Outcome of checking and attempting a candidate. Only removed files can
+/// relieve disk pressure. A missing file can still reduce the catalog total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deletion {
+    Removed,
+    Missing,
+    Skipped,
+    Stop,
+}
+
+/// Apply the footage and age rules, then visit remaining candidates oldest
+/// first until the storage and free-space targets are satisfied. Playable
+/// segments can contribute to the time window even when deletion skips them.
+pub fn apply_deletions<'a>(
+    segments: &'a [SegmentInfo],
+    now_ms: i64,
+    free_bytes: u64,
+    policy: Policy,
+    mut attempt: impl FnMut(&SegmentInfo, Reason) -> Deletion,
+    mut measure_free: impl FnMut() -> Option<u64>,
+) -> Vec<(&'a SegmentInfo, Reason)> {
     // Count overlapping copies only once. Offline gaps use no footage budget.
     let mut spans: Vec<_> = segments.iter()
         .filter(|s| !s.kept && s.end_ms > s.start_ms)
@@ -94,37 +132,67 @@ pub fn select_for_deletion(
         remaining -= length;
     }
 
-    let mut candidates: Vec<&SegmentInfo> = segments.iter().filter(|s| !s.in_progress && !s.kept).collect();
-    candidates.sort_unstable_by(|a, b| a.start_ms.cmp(&b.start_ms).then_with(|| a.path.cmp(&b.path)));
+    let mut candidates: Vec<_> = segments.iter().filter(|s| !s.in_progress && !s.kept).collect();
+    let oldest_first = |a: &SegmentInfo, b: &SegmentInfo| {
+        a.start_ms.cmp(&b.start_ms).then_with(|| a.path.cmp(&b.path))
+    };
+    candidates.sort_unstable_by(|a, b| oldest_first(a, b));
 
-    let mut deleted = vec![None; candidates.len()];
-    for (i, s) in candidates.iter().enumerate() {
-        if s.end_ms <= cutoff {
-            deleted[i] = Some(Reason::Footage);
+    let mut total = segments.iter().fold(0u64, |bytes, s| bytes.saturating_add(s.size));
+    let mut free = Some(free_bytes);
+    let mut removed = Vec::new();
+    let mut try_delete = |s: &'a SegmentInfo, reason, total: &mut u64, free: &mut Option<u64>| {
+        match attempt(s, reason) {
+            Deletion::Removed => {
+                *total = total.saturating_sub(s.size);
+                if free.is_some_and(|bytes| bytes < policy.min_free_bytes) {
+                    *free = measure_free();
+                }
+                removed.push((s, reason));
+            }
+            Deletion::Missing => *total = total.saturating_sub(s.size),
+            Deletion::Skipped => {}
+            Deletion::Stop => return false,
+        }
+        true
+    };
+
+    let mut remaining = Vec::new();
+    let mut stopped = false;
+    for s in candidates {
+        let expired = if s.end_ms <= cutoff {
+            Some(Reason::Footage)
         } else if policy.max_age_ms > 0 && s.end_ms < now_ms.saturating_sub(policy.max_age_ms) {
-            deleted[i] = Some(Reason::Age);
+            Some(Reason::Age)
+        } else {
+            None
+        };
+        if let Some(reason) = expired {
+            if !try_delete(s, reason, &mut total, &mut free) {
+                stopped = true;
+                break;
+            }
+        } else {
+            remaining.push(s);
         }
     }
 
-    let freed: u64 = candidates.iter().zip(&deleted).filter(|(_, d)| d.is_some()).map(|(s, _)| s.size).sum();
-    let mut total: u64 = segments.iter().map(|s| s.size).sum::<u64>() - freed;
-    let mut free = free_bytes.saturating_add(freed);
-    for (i, s) in candidates.iter().enumerate() {
-        if deleted[i].is_some() {
-            continue;
+    if !stopped {
+        for s in remaining {
+            let reason = if policy.max_total_bytes > 0 && total > policy.max_total_bytes {
+                Reason::TotalSize
+            } else if free.is_some_and(|bytes| bytes < policy.min_free_bytes) {
+                Reason::LowDisk
+            } else {
+                break;
+            };
+            if !try_delete(s, reason, &mut total, &mut free) {
+                break;
+            }
         }
-        let over_total = policy.max_total_bytes > 0 && total > policy.max_total_bytes;
-        let low_disk = free < policy.min_free_bytes;
-        if !over_total && !low_disk {
-            break;
-        }
-        deleted[i] = Some(if over_total { Reason::TotalSize } else { Reason::LowDisk });
-        total = total.saturating_sub(s.size);
-        free = free.saturating_add(s.size);
     }
-    candidates.into_iter().zip(deleted)
-        .filter_map(|(s, reason)| reason.map(|reason| (s.path.clone(), reason)))
-        .collect()
+    removed.sort_unstable_by(|(a, _), (b, _)| oldest_first(a, b));
+    removed
 }
 
 #[cfg(test)]
@@ -249,4 +317,68 @@ mod tests {
         let d = select_for_deletion(&segs, 12 * H, 3 * GB, p);
         assert_eq!(names(&d), vec!["a"]);
     }
+    #[test]
+    fn protected_and_failed_files_do_not_supply_disk_space() {
+        let mut protected = seg("legacy", 0, 0);
+        protected.size = 3_000;
+        let mut native = seg("native", 1, 0);
+        native.size = 2_000;
+        let mut fallback = seg("fallback", 2, 0);
+        fallback.size = 2_000;
+        let segments = [protected, native, fallback];
+        let p = Policy { min_free_bytes: 1_500, ..policy(3) };
+        let mut attempts = Vec::new();
+        let removed = apply_deletions(&segments, 3 * H, 0, p, |s, reason| {
+            assert_eq!(reason, Reason::LowDisk);
+            attempts.push(s.path.clone());
+            if s.path == PathBuf::from("legacy") { Deletion::Skipped } else { Deletion::Removed }
+        }, || Some(2_000));
+        assert_eq!(attempts, vec![PathBuf::from("legacy"), PathBuf::from("native")]);
+        assert_eq!(removed, vec![(&segments[1], Reason::LowDisk)]);
+    }
+
+    #[test]
+    fn failed_expiry_leaves_disk_pressure_for_the_next_candidate() {
+        let segments = [seg("old", 0, 4), seg("native", 10, 4), seg("spare", 11, 4)];
+        let p = Policy { min_free_bytes: 6 * GB, ..policy(2) };
+        let mut attempts = Vec::new();
+        let removed = apply_deletions(&segments, 12 * H, 3 * GB, p, |s, reason| {
+            attempts.push((s.path.clone(), reason));
+            if reason == Reason::Footage { Deletion::Skipped } else { Deletion::Removed }
+        }, || Some(7 * GB));
+        assert_eq!(names(&attempts), vec!["old", "native"]);
+        assert_eq!(removed, vec![(&segments[1], Reason::LowDisk)]);
+    }
+
+    #[test]
+    fn volume_measurement_cannot_be_replaced_by_logical_size() {
+        let segments = [seg("sparse", 0, 10), seg("native", 1, 4), seg("spare", 2, 4)];
+        let p = Policy { min_free_bytes: 6 * GB, ..policy(3) };
+        let mut measurements = [Some(3 * GB), Some(7 * GB)].into_iter();
+        let removed = apply_deletions(&segments, 3 * H, 3 * GB, p, |_, _| Deletion::Removed,
+            || measurements.next().expect("Unexpected extra removal"));
+        assert_eq!(removed, vec![(&segments[0], Reason::LowDisk), (&segments[1], Reason::LowDisk)]);
+    }
+
+    #[test]
+    fn unavailable_measurement_stops_disk_only_deletions() {
+        let segments = [seg("a", 0, 4), seg("b", 1, 4)];
+        let p = Policy { min_free_bytes: 6 * GB, ..policy(2) };
+        let removed = apply_deletions(&segments, 2 * H, 3 * GB, p, |_, _| Deletion::Removed, || None);
+        assert_eq!(removed, vec![(&segments[0], Reason::LowDisk)]);
+    }
+
+    #[test]
+    fn a_missing_row_reduces_catalog_usage_without_crediting_disk_space() {
+        let segments = [seg("missing", 0, 4), seg("native", 1, 4), seg("spare", 2, 4)];
+        let p = Policy { min_free_bytes: 6 * GB, max_total_bytes: 8 * GB, ..policy(3) };
+        let mut attempts = Vec::new();
+        let removed = apply_deletions(&segments, 3 * H, 3 * GB, p, |s, reason| {
+            attempts.push((s.path.clone(), reason));
+            if s.path == PathBuf::from("missing") { Deletion::Missing } else { Deletion::Removed }
+        }, || Some(7 * GB));
+        assert_eq!(attempts, vec![(PathBuf::from("missing"), Reason::TotalSize), (PathBuf::from("native"), Reason::LowDisk)]);
+        assert_eq!(removed, vec![(&segments[1], Reason::LowDisk)]);
+    }
+
 }

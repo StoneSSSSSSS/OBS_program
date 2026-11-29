@@ -309,7 +309,8 @@ impl Mp4Reader {
         Self::open_file(path, file)
     }
 
-    pub(crate) fn open_file(path: &Path, file: File) -> Result<Mp4Reader> {
+    /// Read a previously opened file. The path is used for identification and diagnostics.
+    pub fn open_file(path: &Path, file: File) -> Result<Mp4Reader> {
         let mut r = Mp4Reader {
             path: path.to_path_buf(),
             file,
@@ -813,6 +814,28 @@ impl Mp4Reader {
             .fold(0.0, f64::max)
     }
 
+    /// How long the presented video can be cut, regardless of audio padding.
+    pub fn video_duration_secs(&self) -> Option<f64> {
+        self.video().map(|index| self.track_duration_secs(index))
+    }
+
+    /// Whether a presented video interval contains any picture, excluding decoder preroll.
+    pub fn video_has_picture(&self, from_s: f64, to_s: f64) -> Result<bool> {
+        let Some(index) = self.video() else { return Ok(false) };
+        let track = &self.tracks[index];
+        let edit = track.edit_start_s();
+        let start = track.presentation_tick(from_s.max(0.0) + edit).max(0) as u64;
+        let end = track.presentation_tick(-(to_s.min(self.track_duration_secs(index)) + edit))
+            .saturating_neg().max(0) as u64;
+        if start >= end {
+            return Ok(false);
+        }
+        let timing = track.picture_timing;
+        let pictures = self.samples(index, start.saturating_add_signed(-i64::from(timing.max_offset)),
+            end.saturating_add_signed(-i64::from(timing.min_offset)))?;
+        Ok(pictures.iter().any(|sample| picture_overlaps(sample, start, end)))
+    }
+
     /// Playable duration of one track, bounded by both its pictures or packets and its edit list.
     pub(crate) fn track_duration_secs(&self, index: usize) -> f64 {
         let track = &self.tracks[index];
@@ -920,15 +943,18 @@ impl Mp4Reader {
         } else {
             let candidates = self.samples(index, start.saturating_add_signed(-i64::from(latest_offset)),
                 end.saturating_add_signed(-i64::from(earliest_offset)))?;
-            let mut visible = candidates.iter().filter(|s| {
-                let pts = i128::from(s.pts());
-                pts < i128::from(end) && pts + i128::from(s.duration) > i128::from(start)
-            });
+            let mut visible = candidates.iter().filter(|sample| picture_overlaps(sample, start, end));
             let Some(first) = visible.next() else { return Ok(Vec::new()); };
             (first.dts, visible.next_back().unwrap_or(first).end())
         };
         let key = self.sync_at_or_before(index, first_decode)?.context("no keyframe in range")?;
-        self.samples(index, key.dts, last_decode)
+        let pictures = self.samples(index, key.dts, last_decode)?;
+        if (earliest_offset, latest_offset) == (0, 0)
+            && !pictures.iter().any(|sample| picture_overlaps(sample, start, end))
+        {
+            return Ok(Vec::new());
+        }
+        Ok(pictures)
     }
 
     /// All sync sample decode times of a track (seconds), e.g. for snapping.
@@ -969,6 +995,12 @@ impl Mp4Reader {
         }
         out
     }
+}
+
+fn picture_overlaps(sample: &Sample, start: u64, end: u64) -> bool {
+    let pts = i128::from(sample.pts());
+    sample.size > 0 && sample.duration > 0
+        && pts < i128::from(end) && pts + i128::from(sample.duration) > i128::from(start)
 }
 
 fn identity_matrix(bytes: &[u8], offset: usize) -> bool {

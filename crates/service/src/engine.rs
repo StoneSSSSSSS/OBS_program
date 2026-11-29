@@ -5,6 +5,7 @@
 //! When the 24/7 recording is paused, the recorder keeps a short rolling
 //! buffer instead (in the data folder) so the clip hotkey still works.
 
+use crate::recording_sources::archive_footage;
 use crate::shared::{media_path_allowed, require_media_path, ClipTask, EngineCmd, Footage, LibCmd, Reply, Shared};
 use crate::win::ui::{ToastLevel, UiCmd};
 use crossbeam_channel::{select, Receiver};
@@ -18,7 +19,7 @@ use cv_media::mf::h264::{EncoderChoice, RateControl};
 use cv_media::recorder::{AppIdent, AppNamer, MonitorChoice, RecEvent, Recorder, RecorderConfig};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const META_RECORDING_WANTED: &str = "recording_wanted";
@@ -146,7 +147,6 @@ struct Engine {
     namer: Arc<Namer>,
     wanted: bool,
     mode: RecordingMode,
-    clip_leases: Vec<(Weak<()>, Vec<PathBuf>)>,
     /// Recent files written by this engine, including footage across mode changes.
     footage: Vec<Footage>,
     mic: Option<MicDecision>,
@@ -173,7 +173,6 @@ fn new_engine(sh: Arc<Shared>, wanted: bool) -> Engine {
         namer,
         wanted,
         mode: RecordingMode::Paused,
-        clip_leases: Vec::new(),
         footage: Vec::new(),
         mic: None,
         last_save: None,
@@ -247,10 +246,6 @@ fn run_engine(mut e: Engine, rx: Receiver<EngineCmd>) {
         }
     }
     e.stop();
-    // File the last segment.
-    while let Ok(ev) = e.events_rx.try_recv() {
-        e.event(ev);
-    }
     e.clean_rolling(None);
     tracing::info!("recording engine stopped");
 }
@@ -365,6 +360,8 @@ impl Engine {
         if let Some(r) = self.rec.take() {
             r.stop();
         }
+        // Joining the recorder enqueues its last finished event.
+        self.drain_events();
         *self.sh.live_path.lock() = None;
         self.sh.update_status(|s| {
             s.engine.running = false;
@@ -376,10 +373,6 @@ impl Engine {
     fn restart(&mut self, why: &str) {
         tracing::info!("restarting the recorder ({why})");
         self.stop();
-        // Collect the finished segment events before starting again.
-        while let Ok(ev) = self.events_rx.try_recv() {
-            self.event(ev);
-        }
         self.start();
     }
 
@@ -529,49 +522,56 @@ impl Engine {
         let rolling_seconds = if self.mode == RecordingMode::Rolling { cfg.recording.rolling_seconds() } else { None };
         let secs = clip_seconds(requested, rolling_seconds);
         let from_ms = end_ms - i64::from(secs) * 1000;
-        // The flush can rotate the file. Consume those events before taking a snapshot.
+        // Sampling before draining guarantees the previously closed segment
+        // has been filed if this sample already points at its successor.
+        let live = self.rec.as_ref().map(Recorder::status).filter(|status| status.bytes > 0).and_then(|status| {
+            status.path.map(|path| Footage {
+                path,
+                start_ms: status.segment_start_ms,
+                duration_s: status.written_until_ms.saturating_sub(status.segment_start_ms) as f64 / 1000.0,
+            })
+        });
+        self.drain_events();
+        let pinned = {
+            let _lock = self.sh.library_lock.lock();
+            let buffer = if self.mode == RecordingMode::Rolling { rolling_dir() } else { buffer_dir() };
+            let mut footage: Vec<_> = self.footage.iter()
+                .filter(|segment| segment.path.starts_with(&buffer) && media_path_allowed(&segment.path))
+                .cloned().collect();
+            let mut archive_live = None;
+            if let Some(live) = live {
+                if self.mode == RecordingMode::Archive {
+                    archive_live = Some(live);
+                } else if live.path.starts_with(&buffer) {
+                    if let Some(segment) = footage.iter_mut().find(|segment| segment.path == live.path) {
+                        segment.duration_s = segment.duration_s.max(live.duration_s);
+                    } else {
+                        footage.push(live);
+                    }
+                }
+            }
+            if self.mode != RecordingMode::Rolling {
+                footage.extend(archive_footage(&self.sh, archive_live, from_ms, end_ms)
+                    .map_err(|error| format!("{error:#}"))?);
+            }
+            self.sh.recording_sources.pin(footage, from_ms, end_ms).map_err(|error| format!("{error:#}"))?
+        };
+        let source = pinned.prepare(from_ms, end_ms).map_err(|error| format!("{error:#}"))?;
+        self.sh.clip_tx.try_send(ClipTask::SaveRange { source, from_ms, to_ms: end_ms, short })
+            .map_err(|_| "Clip worker is unavailable".to_string())?;
+        Ok(())
+    }
+
+    fn drain_events(&mut self) {
         while let Ok(event) = self.events_rx.try_recv() {
             self.event(event);
         }
-        let mut footage = self.footage.clone();
-        if let Some(live) = self.sh.live_path.lock().as_ref() {
-            if let Some(segment) = footage.iter_mut().find(|segment| &segment.path == live) {
-                segment.duration_s = segment.duration_s.max((end_ms - segment.start_ms) as f64 / 1000.0);
-            }
-        }
-        if self.mode == RecordingMode::Rolling {
-            let rolling = rolling_dir();
-            footage.retain(|segment| segment.path.starts_with(&rolling));
-        } else {
-            // Use the library for archived history, including earlier service runs.
-            let rolling = rolling_dir();
-            footage.retain(|segment| !segment.path.starts_with(&rolling));
-            let db = Db::open_default().map_err(|error| format!("{error:#}"))?;
-            let records = db.list_recordings().map_err(|error| format!("{error:#}"))?;
-            for record in records.into_iter().filter(|record| record.probed && !record.is_live() && record.end_ms() > from_ms) {
-                let path = PathBuf::from(record.path);
-                if !footage.iter().any(|segment| crate::shared::same_path(&segment.path.to_string_lossy(), &path.to_string_lossy())) {
-                    footage.push(Footage { path, start_ms: record.start_ms, duration_s: record.duration });
-                }
-            }
-        }
-        footage.retain(|segment| segment.end_ms() > from_ms && segment.start_ms < end_ms
-            && media_path_allowed(&segment.path) && segment.path.is_file());
-        if footage.is_empty() {
-            return Err("There is no recent footage to save yet".into());
-        }
-        let lease = Arc::new(());
-        if self.mode == RecordingMode::Rolling {
-            self.clip_leases.push((Arc::downgrade(&lease), footage.iter().map(|segment| segment.path.clone()).collect()));
-        }
-        self.sh.clip_tx.send(ClipTask::SaveRange { footage, from_ms, to_ms: end_ms, short, _lease: lease })
-            .map_err(|_| "Clip worker is unavailable".to_string())?;
-        Ok(())
     }
 
     fn event(&mut self, ev: RecEvent) {
         match ev {
             RecEvent::SegmentStarted { path, start_ms } => {
+                let _archive_lock = (self.mode == RecordingMode::Archive).then(|| self.sh.library_lock.lock());
                 *self.sh.live_path.lock() = Some(path.clone());
                 self.footage.push(Footage { path: path.clone(), start_ms, duration_s: 0.0 });
                 if self.mode == RecordingMode::Archive {
@@ -582,6 +582,7 @@ impl Engine {
                 }
             }
             RecEvent::SegmentFinished { path, start_ms, duration_s, bytes } => {
+                let _archive_lock = (self.mode == RecordingMode::Archive).then(|| self.sh.library_lock.lock());
                 {
                     let mut live = self.sh.live_path.lock();
                     if live.as_ref() == Some(&path) {
@@ -683,7 +684,8 @@ impl Engine {
         }
         self.footage.retain(|f| {
             let end = f.start_ms + (f.duration_s * 1000.0) as i64;
-            if end >= cutoff || Some(&f.path) == live.as_ref() {
+            if end >= cutoff || Some(&f.path) == live.as_ref()
+                || (f.path.starts_with(&buffer) && self.sh.recording_sources.contains(&f.path)) {
                 return true;
             }
             if f.path.starts_with(&buffer) {
@@ -698,7 +700,7 @@ impl Engine {
             for e in rd.flatten() {
                 let p = e.path();
                 if Some(&p) == live.as_ref() || self.footage.iter().any(|f| f.path == p)
-                    || !native_segment_path(&p) {
+                    || !native_segment_path(&p) || self.sh.recording_sources.contains(&p) {
                     continue;
                 }
                 let old = e.metadata().and_then(|m| m.modified()).ok()
@@ -715,8 +717,9 @@ impl Engine {
         if !dir.is_dir() || !internal_buffer_root_ok(&dir) || self.sh.cfg().validate_media_folders().is_err() {
             return;
         }
-        self.clip_leases.retain(|(lease, _)| lease.strong_count() > 0);
-        let mut protected: HashSet<_> = self.clip_leases.iter().flat_map(|(_, paths)| paths.iter().cloned()).collect();
+        let mut protected: HashSet<_> = self.footage.iter()
+            .filter(|segment| segment.path.starts_with(&dir) && self.sh.recording_sources.contains(&segment.path))
+            .map(|segment| segment.path.clone()).collect();
         protected.extend(self.sh.live_path.lock().clone());
         let mut ends = HashMap::new();
         self.footage.retain(|segment| {
@@ -731,9 +734,13 @@ impl Engine {
         }
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
         let cfg = self.sh.cfg();
-        let rec = self.rec.as_ref().map(|r| r.status());
+        let rec = self.rec.as_ref().map(Recorder::status);
+        // A new path in the sampled recorder status implies the previous
+        // SegmentFinished event was already sent. Index it before exposing
+        // the successor's readable extent to a range submitter.
+        self.drain_events();
         let paused = self.mode != RecordingMode::Archive;
         let rolling = cfg.recording.rolling_seconds();
         let now = now_ms();

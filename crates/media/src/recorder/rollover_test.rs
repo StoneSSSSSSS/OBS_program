@@ -4,6 +4,47 @@ use super::*;
 use crate::mp4::reader::Mp4Reader;
 use anyhow::ensure;
 
+#[test]
+fn simultaneous_segment_starts_keep_the_existing_file_and_each_writers_header() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path();
+    let start_ms = 1_700_000_000_123;
+    let name = segment_name(start_ms);
+    let existing = folder.join(&name);
+    std::fs::write(&existing, b"existing recording")?;
+    let barrier = std::sync::Barrier::new(8);
+    let files = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8).map(|index| {
+            let ready = &barrier;
+            let name = name.as_str();
+            scope.spawn(move || -> Result<(PathBuf, String)> {
+                let track = TrackSpec {
+                    id: TRACK_FULL, timescale: 48_000,
+                    codec: Codec::Aac { asc: crate::aac::asc_lc(48_000, 2), channels: 2, sample_rate: 48_000, avg_bitrate: 128_000 },
+                    width: 0, height: 0, name: "Full mix".into(), enabled: true, default_duration: 1024,
+                };
+                let marker = format!("concurrent segment header {}", index);
+                ready.wait();
+                let (path, writer) = create_segment_writer(folder, name, start_ms, &[track], marker.as_bytes())?;
+                let visible = std::fs::read(&path)?;
+                ensure!(visible.windows(marker.len()).any(|window| window == marker.as_bytes()));
+                writer.finish()?;
+                Ok((path, marker))
+            })
+        }).collect();
+        handles.into_iter().map(|handle| handle.join().expect("segment publisher panicked")).collect::<Result<Vec<_>>>()
+    })?;
+    assert_eq!(std::fs::read(&existing)?, b"existing recording");
+    let mut names = std::collections::HashSet::new();
+    for (path, marker) in files {
+        assert!(names.insert(path.clone()), "writers shared {}", path.display());
+        assert!(std::fs::read(path)?.windows(marker.len()).any(|window| window == marker.as_bytes()));
+    }
+    assert_eq!(names.len(), 8);
+    assert_eq!(std::fs::read_dir(folder)?.count(), 9);
+    Ok(())
+}
+
 const HOUR_S: u64 = 3600;
 const SOURCE_BLOCK_S: u64 = 8;
 const HNS_PER_S: u64 = 10_000_000;

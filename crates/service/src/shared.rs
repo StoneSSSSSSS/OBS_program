@@ -1,5 +1,6 @@
 //! State shared between the service's threads.
 
+use crate::recording_sources::{RecordingSource, SourceLeases};
 use crate::win::ui::{ToastLevel, UiHandle};
 use crossbeam_channel::Sender;
 use cv_core::audio_names::MicDecision;
@@ -36,14 +37,14 @@ pub struct Footage {
 
 impl Footage {
     pub fn end_ms(&self) -> i64 {
-        self.start_ms + (self.duration_s.max(0.0) * 1000.0) as i64
+        self.start_ms.saturating_add((self.duration_s.max(0.0) * 1000.0).round() as i64)
     }
 }
 
 /// Work for the clip-saving thread.
 pub enum ClipTask {
     /// Save `[from_ms, to_ms)` (wall clock) from these files as a new clip.
-    SaveRange { footage: Vec<Footage>, from_ms: i64, to_ms: i64, short: bool, _lease: Arc<()> },
+    SaveRange { source: RecordingSource, from_ms: i64, to_ms: i64, short: bool },
 }
 
 /// Work for the library thread.
@@ -69,9 +70,10 @@ pub struct Shared {
     pub jobs: Mutex<Vec<JobInfo>>,
     pub event_db: Mutex<Option<Db>>,
     pub foreground_game: AtomicBool,
-    /// Held while moving/renaming clip files so the scanner never sees a
-    /// half-finished operation.
+    /// Serializes archive source selection with retention, Keep and indexing,
+    /// and clip publication with library scans. Never held during a cut.
     pub library_lock: Mutex<()>,
+    pub recording_sources: SourceLeases,
     /// The file the recorder is writing right now (never deleted or moved).
     pub live_path: Mutex<Option<PathBuf>>,
     pub shutdown: AtomicBool,

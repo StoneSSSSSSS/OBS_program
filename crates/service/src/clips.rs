@@ -1,6 +1,7 @@
 //! Saving clips (from the clip hotkey) and clip file operations (rename /
 //! move to another game / delete) used by the GUI.
 
+use crate::recording_sources::RecordingSource;
 use crate::shared::{media_path_allowed, require_media_path, ClipTask, Footage, Shared};
 use crate::win::ui::ToastLevel;
 use anyhow::{bail, Context, Result};
@@ -10,7 +11,7 @@ use cv_core::ipc::Event;
 use cv_core::model::NewClip;
 use cv_core::naming::{clean_display_title, render_title, sanitize_component, unique_path};
 use cv_core::util::{format_duration, now_ms};
-use cv_media::cut::{cut, CutSource};
+use cv_media::cut::CutSource;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -24,18 +25,22 @@ pub fn run(sh: Arc<Shared>, rx: crossbeam_channel::Receiver<ClipTask>) {
             break;
         }
         match task {
-            ClipTask::SaveRange { footage, from_ms, to_ms, short, _lease } => match save_range(&sh, &footage, from_ms, to_ms, short) {
-                Ok((id, title, game, dur)) => {
-                    sh.log_event("info", format!("Saved clip \"{title}\" ({game}, {})", format_duration(dur)));
-                    sh.toast(ToastLevel::Success, format!("Clip saved: {game} · {}", format_duration(dur)));
-                    sh.emit(Event::ClipAdded { clip_id: id });
-                    sh.emit(Event::LibraryChanged);
+            ClipTask::SaveRange { source, from_ms, to_ms, short } => {
+                let result = save_range(&sh, &source, from_ms, to_ms, short);
+                drop(source);
+                match result {
+                    Ok((id, title, game, dur)) => {
+                        sh.log_event("info", format!("Saved clip \"{title}\" ({game}, {})", format_duration(dur)));
+                        sh.toast(ToastLevel::Success, format!("Clip saved: {game} · {}", format_duration(dur)));
+                        sh.emit(Event::ClipAdded { clip_id: id });
+                        sh.emit(Event::LibraryChanged);
+                    }
+                    Err(e) => {
+                        sh.log_event("error", format!("Could not save the clip: {e:#}"));
+                        sh.toast(ToastLevel::Error, format!("Clip could not be saved: {e}"));
+                    }
                 }
-                Err(e) => {
-                    sh.log_event("error", format!("Could not save the clip: {e:#}"));
-                    sh.toast(ToastLevel::Error, format!("Clip could not be saved: {e}"));
-                }
-            },
+            }
         }
     }
 }
@@ -122,12 +127,8 @@ pub fn temp_beside(dir: &Path) -> PathBuf {
     dir.join(format!(".cv_{}.mp4", cv_core::util::random_token(12)))
 }
 
-fn save_range(sh: &Shared, footage: &[Footage], from_ms: i64, to_ms: i64, short: bool) -> Result<(i64, String, String, f64)> {
+fn save_range(sh: &Shared, source: &RecordingSource, from_ms: i64, to_ms: i64, short: bool) -> Result<(i64, String, String, f64)> {
     let cfg = sh.cfg();
-    let parts = plan(footage, from_ms, to_ms);
-    if parts.is_empty() {
-        bail!("nothing has been recorded yet");
-    }
     let db = Db::open_default()?;
     let (game_id, game_name, exe) = attribute_game(&db, from_ms, to_ms, &cfg.clips.unknown_game_name)?;
     let local = chrono::DateTime::from_timestamp_millis(to_ms).unwrap_or_default().with_timezone(&chrono::Local);
@@ -137,17 +138,7 @@ fn save_range(sh: &Shared, footage: &[Footage], from_ms: i64, to_ms: i64, short:
     require_media_path(&dir)?;
     std::fs::create_dir_all(&dir)?;
     let tmp = temp_beside(&dir);
-    // The clip starts where the first part really starts (may be later than
-    // asked if the recording began recently).
-    let first = footage.iter().find(|f| f.path == parts[0].path).map(|f| f.start_ms).unwrap_or(from_ms);
-    let start_ms = first + (parts[0].from_s * 1000.0) as i64;
-    let out = match cut(&parts, &tmp, Some(start_ms), &mut |_| {}, &AtomicBool::new(false)) {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
+    let (out, start_ms) = source.cut(&tmp, &mut |_| {}, &AtomicBool::new(false))?;
     let _lock = sh.library_lock.lock();
     let dest = unique_path(&dir, &title, "mp4", None);
     move_file(&tmp, &dest, Duration::from_secs(10))?;
@@ -165,12 +156,12 @@ fn save_range(sh: &Shared, footage: &[Footage], from_ms: i64, to_ms: i64, short:
     drop(_lock);
     let _ = short;
     probe_and_thumb(&db, id, &dest, cfg.clips.generate_thumbnails);
-    copy_wave(footage, &parts, &dest);
+    generate_wave(&dest);
     Ok((id, title, game_name, out.duration))
 }
 
 /// Give a new clip a waveform right away by decoding it (fast for clips).
-fn copy_wave(_footage: &[Footage], _parts: &[CutSource], dest: &Path) {
+fn generate_wave(dest: &Path) {
     let dest = dest.to_path_buf();
     std::thread::spawn(move || {
         if let Ok(w) = cv_media::wave::generate(&dest, 0.0, None, &AtomicBool::new(false)) {
@@ -278,6 +269,8 @@ pub fn delete_clips(sh: &Shared, ids: &[i64]) -> Result<usize> {
         let p = PathBuf::from(&clip.path);
         require_media_path(&p)?;
         if p.exists() {
+            anyhow::ensure!(!sh.recording_sources.contains(&p),
+                "This file is in use by a recording save. Try again after the save finishes.");
             if cfg.clips.delete_to_recycle_bin {
                 crate::win::shell::recycle(&[p.as_path()])?;
             } else {

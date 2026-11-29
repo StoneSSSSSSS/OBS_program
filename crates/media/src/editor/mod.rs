@@ -4,6 +4,7 @@ mod cadence;
 mod captions;
 mod color;
 mod fades;
+mod picture_grid;
 mod reframe;
 mod scrub;
 #[cfg(test)]
@@ -15,10 +16,12 @@ mod visual_transforms;
 pub mod waveform;
 
 use anyhow::{bail, ensure, Context, Result};
-use cv_core::editor::{AssetInfo, AssetKind, Canvas, Project, Source, Span, TICKS_PER_SECOND};
+use cv_core::editor::{frame_tick, AssetInfo, AssetKind, Canvas, Project, Source, Span, TICKS_PER_SECOND};
+use picture_grid::{first_frame, NativeGrid, ShotGrid};
+use scrub::{CadenceProbes, CadenceRecord};
 use image::RgbaImage;
 use std::{
-    fmt, fs,
+    collections::HashMap, fmt, fs,
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::{
@@ -307,19 +310,128 @@ fn embedded_audio(clip: &MediaClip) -> Result<Option<BackgroundAudioTrack>> {
     Ok(Some(BackgroundAudioTrack::CreateFromEmbeddedAudioTrack(&selected)?))
 }
 
+fn append_shot_audio(
+    tracks: &windows::Foundation::Collections::IVector<BackgroundAudioTrack>,
+    clip: &MediaClip, range: Span, at: u64, gain: f64,
+) -> Result<()> {
+    if gain == 0.0 { return Ok(()); }
+    if let Some(track) = embedded_audio(clip)? {
+        let original = track.OriginalDuration()?;
+        let range = Span { end: range.end.min(positive_ticks(original)?), ..range };
+        if !range.is_empty() {
+            track.SetTrimTimeFromStart(ticks(range.start)?)?;
+            track.SetTrimTimeFromEnd(trim_duration(original, range)?)?;
+            track.SetDelay(ticks(at)?)?;
+            track.SetVolume(gain)?;
+            tracks.Append(&track)?;
+        }
+    }
+    Ok(())
+}
+
+struct ConformedWindow {
+    start_tick: u64,
+    first_frame: u64,
+    picture_shots: HashMap<u64, (NativeGrid, ShotGrid)>,
+}
+
+impl ConformedWindow {
+    fn anchor(start_tick: u64, fps: u32) -> Option<u64> {
+        first_frame(start_tick, fps).filter(|&frame| frame_tick(frame, fps) == start_tick)
+    }
+
+    fn plan<'a>(project: &'a Project, start_tick: u64, cadences: &mut CadenceProbes<'a>) -> Option<Self> {
+        let fps = project.canvas.fps;
+        let first_frame = Self::anchor(start_tick, fps)?;
+
+        let mut start = 0;
+        let mut conform = false;
+        let mut picture_shots = HashMap::new();
+        // Consecutive trims from one source reuse one picture origin. A split
+        // still owns its own transform and audio, with the original cadence.
+        for run in project.shots.chunk_by(|left, right| {
+            matches!((&left.source, &right.source), (Source::Asset(a), Source::Asset(b)) if a == b)
+                && left.range.end == right.range.start
+        }) {
+            let head = &run[0];
+            let range = Span { start: head.range.start, end: run.last()?.range.end };
+            let mapping = ShotGrid { timeline_start: start, range, fps };
+            start += range.len();
+            let Source::Asset(id) = head.source else { continue; };
+            let Some(asset) = project.asset(id).filter(|asset| asset.info.kind == AssetKind::Video) else { continue; };
+            let grid = match cadences.cadence(&asset.path)? {
+                CadenceRecord::Conforming(grid) => grid,
+                CadenceRecord::Native { flat_avc: true, .. } => {
+                    let mut cut = mapping.timeline_start;
+                    // Native clips keep continuous trims and embedded audio. A
+                    // cut must be exact even after rebasing a playback window.
+                    for shot in run {
+                        if !shot.visual_transform.is_identity() || !Self::exact_cut(cut, fps) {
+                            return None;
+                        }
+                        cut += shot.range.len();
+                    }
+                    if !Self::exact_cut(cut, fps) { return None; }
+                    continue;
+                }
+                CadenceRecord::Native { .. } => return None,
+            };
+            let first = picture_grid::first_frame(mapping.timeline_start, fps)?;
+            let after = picture_grid::first_frame(start, fps)?;
+            if first < after && mapping.picture_at(grid, after - 1).is_none() { return None; }
+            let mut shot_at = mapping.timeline_start;
+            for shot in run {
+                conform |= grid.needs_conform(shot.range, shot_at, fps);
+                picture_shots.insert(shot.id, (grid, mapping));
+                shot_at += shot.range.len();
+            }
+        }
+        conform.then_some(Self { start_tick, first_frame, picture_shots })
+    }
+
+    fn exact_cut(at: u64, fps: u32) -> bool {
+        (u128::from(at) * u128::from(fps)) % u128::from(TICKS_PER_SECOND) == 0
+    }
+
+    fn frame_at_or_after(&self, local_time: u64, fps: u32) -> u64 {
+        first_frame(self.start_tick + local_time, fps).expect("validated project has a frame grid")
+    }
+
+    fn local_tick(&self, frame: u64, fps: u32) -> u64 {
+        frame_tick(frame - self.first_frame, fps)
+    }
+}
+
 fn build(project: &Project, work: &Path, control: &RenderControl) -> Result<MediaComposition> {
-    build_with_picture_lead_in(project, work, control, 0)
+    build_with_picture_lead_in(project, work, control, 0, None)
 }
 
 fn build_with_picture_lead_in(
     project: &Project, work: &Path, control: &RenderControl, first_picture_lead_in: u64,
+    grid: Option<&ConformedWindow>,
 ) -> Result<MediaComposition> {
     let composition = MediaComposition::new()?;
     let clips = composition.Clips()?;
     let tracks = composition.BackgroundAudioTracks()?;
     let mut shot_at = 0;
+    let mut picture_end = 0;
     for shot in &project.shots {
         control.check()?;
+        let fps = project.canvas.fps;
+        let shot_end = shot_at + shot.range.len();
+        let planned = grid.and_then(|grid| grid.picture_shots.get(&shot.id)).copied();
+        let native_video = grid.is_some() && planned.is_none()
+            && matches!(shot.source, Source::Asset(id)
+                if project.asset(id).is_some_and(|asset| asset.info.kind == AssetKind::Video));
+        let frames = grid.map(|grid| grid.frame_at_or_after(shot_at, fps)..grid.frame_at_or_after(shot_end, fps));
+        let display_end = match (&frames, grid) {
+            (Some(frames), Some(grid)) if !native_video => grid.local_tick(frames.end, fps).min(project.duration()),
+            _ => shot_end,
+        };
+        if native_video {
+            ensure!(picture_end == shot_at, "Native clip start is outside its planned picture cut");
+        }
+        let display_len = display_end - picture_end;
         let mut shot_gain = shot.gain;
         let (clip, range) = (|| -> Result<(MediaClip, Span)> {
             let range = shot.range;
@@ -329,6 +441,10 @@ fn build_with_picture_lead_in(
                     match asset.info.kind {
                         AssetKind::Video => {
                             let (clip, range, file) = open_video(&asset.path, range, work, shot.id, control)?;
+                            if native_video {
+                                ensure!(range.len() == shot.range.len(),
+                                    "Native clip changed after planning its picture cut");
+                            }
                             if let Some(fade) = shot.audio_fade.filter(|_| shot.gain > 0.0) {
                                 let path = work.join(format!("fade-shot-{}.wav", shot.id));
                                 if let Some(track) = fades::stage(&asset.path, true, shot.range, fade, &path, control)? {
@@ -338,24 +454,31 @@ fn build_with_picture_lead_in(
                                     shot_gain = 0.0;
                                 }
                             }
+                            if let Some((native, mapping)) = planned {
+                                // Picture cuts follow the project grid. Original audio
+                                // keeps its exact, independently positioned source trim.
+                                append_shot_audio(&tracks, &clip, range, shot_at, shot_gain)?;
+                                shot_gain = 0.0;
+                                let frames = frames.clone().context("Missing project picture window")?;
+                                if frames.is_empty() { return Ok((clip, Span { start: 0, end: 0 })); }
+                                let path = work.join(format!("grid-{}.mp4", shot.id));
+                                reframe::selected(&path, &asset.path, native, mapping, frames, control)?;
+                                let file = storage_file(&path)?;
+                                let picture = MediaClip::CreateFromFileAsync(&file)?.get()?;
+                                let original = positive_ticks(picture.OriginalDuration()?)?;
+                                let picture = if shot.visual_transform.is_identity() {
+                                    picture
+                                } else {
+                                    visual_transforms::video(
+                                        &file, &picture, Span { start: 0, end: original },
+                                        shot.visual_transform, project.canvas,
+                                        &work.join(format!("picture-{}.mp4", shot.id)), control,
+                                    )?.0
+                                };
+                                return Ok((picture, Span { start: 0, end: display_len }));
+                            }
                             if !shot.visual_transform.is_identity() {
-                                // Retain the exact embedded audio selection, including ClipVault's full mix.
-                                if shot_gain > 0.0 {
-                                    if let Some(track) = embedded_audio(&clip)? {
-                                        let original = track.OriginalDuration()?;
-                                        let audio_range = Span {
-                                            end: range.end.min(positive_ticks(original)?),
-                                            ..range
-                                        };
-                                        if !audio_range.is_empty() {
-                                            track.SetTrimTimeFromStart(ticks(audio_range.start)?)?;
-                                            track.SetTrimTimeFromEnd(trim_duration(original, audio_range)?)?;
-                                            track.SetDelay(ticks(shot_at)?)?;
-                                            track.SetVolume(shot_gain)?;
-                                            tracks.Append(&track)?;
-                                        }
-                                    }
-                                }
+                                append_shot_audio(&tracks, &clip, range, shot_at, shot_gain)?;
                                 // Only the first visible picture can have a new in-point
                                 // from slicing a playback proxy. Its original audio trim
                                 // has already been applied above.
@@ -382,16 +505,20 @@ fn build_with_picture_lead_in(
                 Source::Title(text) => title::draw(project.canvas, text)?,
                 Source::Color(color) => stills::solid(project.canvas, *color),
             };
-            Ok((stills::clip(frame, ticks(range.end)?, &work.join(format!("still-{}.jpg", shot.id)))?, range))
+            let range = if grid.is_some() { Span { start: 0, end: display_len } } else { range };
+            Ok((stills::clip(frame, ticks(range.end.max(1))?, &work.join(format!("still-{}.jpg", shot.id)))?, range))
         })().with_context(|| format!("Open visual shot {}", shot.id))?;
-        clip.SetTrimTimeFromStart(ticks(range.start)?)?;
-        clip.SetTrimTimeFromEnd(trim_duration(clip.OriginalDuration()?, range)?)?;
-        clip.SetVolume(shot_gain)?;
-        clips.Append(&clip)?;
-        shot_at += shot.range.len();
+        if !range.is_empty() {
+            clip.SetTrimTimeFromStart(ticks(range.start)?)?;
+            clip.SetTrimTimeFromEnd(trim_duration(clip.OriginalDuration()?, range)?)?;
+            clip.SetVolume(shot_gain)?;
+            clips.Append(&clip)?;
+        }
+        shot_at = shot_end;
+        picture_end = display_end;
     }
 
-    let tail = project.duration().saturating_sub(project.visual_duration());
+    let tail = project.duration().saturating_sub(picture_end);
     if tail > 0 {
         let frame = stills::solid(project.canvas, [0, 0, 0]);
         clips.Append(&stills::clip(frame, ticks(tail)?, &work.join("audio-tail.jpg"))?)?;
@@ -512,7 +639,10 @@ fn render_native(
 
 /// Render an H.264/AAC MP4, publishing a complete file without overwriting.
 pub fn render(project: &Project, destination: &Path, control: &RenderControl) -> Result<()> {
-    render_with_picture_lead_in(project, destination, control, 0)
+    project.validate()?;
+    control.check()?;
+    let grid = ConformedWindow::plan(project, 0, &mut CadenceProbes::default());
+    render_with_picture_lead_in(project, destination, control, 0, grid.as_ref())
 }
 
 /// Render a disposable playback window. A preceding picture phase is used
@@ -521,23 +651,91 @@ pub fn render(project: &Project, destination: &Path, control: &RenderControl) ->
 pub fn render_preview_window(
     project: &Project, window: Span, destination: &Path, control: &RenderControl,
 ) -> Result<()> {
-    let lead_in = playback_picture_lead_in(project, window.start);
     let segment = project.slice(window)?;
-    render_with_picture_lead_in(&segment, destination, control, lead_in)
+    control.check()?;
+    let mut cadences = CadenceProbes::default();
+    let grid = ConformedWindow::plan(project, window.start, &mut cadences);
+    let lead_in = if grid.is_some() {
+        0
+    } else {
+        unconformed_playback_lead_in(project, window.start, &mut cadences)
+    };
+    render_with_picture_lead_in(&segment, destination, control, lead_in, grid.as_ref())
+}
+
+/// A single playback request's start, framing context and picture plan.
+pub struct PreparedPreviewWindow<'a> {
+    project: &'a Project,
+    start: u64,
+    lead_in: u64,
+    grid: Option<ConformedWindow>,
+}
+
+impl<'a> PreparedPreviewWindow<'a> {
+    pub fn new(project: &'a Project, nominal_start: u64, control: &RenderControl) -> Result<Self> {
+        project.validate()?;
+        control.check()?;
+        let fps = project.canvas.fps;
+        let mut cadences = CadenceProbes::default();
+        let mut grid = ConformedWindow::plan(project, nominal_start, &mut cadences);
+        let mut start = nominal_start;
+        if grid.is_none() {
+            let aligned = align_framed_preview_start(
+                project, nominal_start, nominal_start, TICKS_PER_SECOND, false, &mut cadences,
+            );
+            if ConformedWindow::anchor(aligned, fps).is_some() {
+                start = aligned;
+                // An off-grid start never inspected the project. Changing
+                // from one on-grid start to another cannot change eligibility.
+                if ConformedWindow::anchor(nominal_start, fps).is_none() {
+                    grid = ConformedWindow::plan(project, start, &mut cadences);
+                }
+            }
+        }
+        let lead_in = if grid.is_some() {
+            0
+        } else {
+            unconformed_playback_lead_in(project, start, &mut cadences)
+        };
+        Ok(Self { project, start, lead_in, grid })
+    }
+
+    pub fn start(&self) -> u64 { self.start }
+    pub fn lead_in(&self) -> u64 { self.lead_in }
+
+    pub fn render(self, end: u64, destination: &Path, control: &RenderControl) -> Result<()> {
+        let segment;
+        let project = if self.start == 0 && end == self.project.duration() {
+            self.project
+        } else {
+            segment = self.project.slice(Span { start: self.start, end })?;
+            &segment
+        };
+        render_with_picture_lead_in(project, destination, control, self.lead_in, self.grid.as_ref())
+    }
 }
 
 /// Amount of framing context preceding a playback window. Playback uses a
 /// full repeat of the source and project clocks that is exact in 100 ns ticks.
 pub fn playback_picture_lead_in(project: &Project, start: u64) -> u64 {
+    let mut cadences = CadenceProbes::default();
+    if ConformedWindow::plan(project, start, &mut cadences).is_some() { return 0; }
+    unconformed_playback_lead_in(project, start, &mut cadences)
+}
+
+fn unconformed_playback_lead_in<'a>(
+    project: &'a Project, start: u64, cadences: &mut CadenceProbes<'a>,
+) -> u64 {
     const MAX_PHASE_PERIOD: u64 = 126 * TICKS_PER_SECOND;
     let fps = project.canvas.fps;
-    let aligned = align_framed_preview_start(project, start, start, MAX_PHASE_PERIOD, true);
+    let aligned = align_framed_preview_start(project, start, start, MAX_PHASE_PERIOD, true, cadences);
     let snapped = cv_core::editor::frame_tick(cv_core::editor::frame_number(aligned, fps), fps);
     if aligned.abs_diff(snapped) <= 1 { start - aligned } else { 0 }
 }
 
 fn render_with_picture_lead_in(
     project: &Project, destination: &Path, control: &RenderControl, first_picture_lead_in: u64,
+    grid: Option<&ConformedWindow>,
 ) -> Result<()> {
     project.validate()?;
     ensure!(project.duration() > 0, "The editor timeline is empty");
@@ -551,7 +749,7 @@ fn render_with_picture_lead_in(
     let work = tempfile::Builder::new().prefix(".clipvault-editor-").tempdir_in(parent)?;
     let staged = work.path().join("render.mp4");
     {
-        let composition = build_with_picture_lead_in(project, work.path(), control, first_picture_lead_in)?;
+        let composition = build_with_picture_lead_in(project, work.path(), control, first_picture_lead_in, grid)?;
         render_native(&composition, &staged, project.canvas, color::can_normalize(project), control)?;
     }
     control.check()?;
@@ -634,13 +832,18 @@ pub fn thumbnail(project: &Project, at: u64, width: u32, height: u32) -> Result<
 /// Keep a playback window on the shot's original phase when it takes at most
 /// a short additional lead-in.
 pub fn framed_preview_start(project: &Project, at: u64, nominal_start: u64) -> u64 {
-    align_framed_preview_start(project, at, nominal_start, TICKS_PER_SECOND, false)
+    let mut cadences = CadenceProbes::default();
+    if ConformedWindow::plan(project, at, &mut cadences).is_some() { return nominal_start; }
+    align_framed_preview_start(project, at, nominal_start, TICKS_PER_SECOND, false, &mut cadences)
 }
 
 // A 30000/1001 source in a 24 fps project repeats phases after 1001 output frames.
 const MAX_THUMBNAIL_PHASE_PERIOD: u64 = 42 * TICKS_PER_SECOND;
 
-fn align_framed_preview_start(project: &Project, at: u64, nominal_start: u64, max_extra: u64, integral_ticks: bool) -> u64 {
+fn align_framed_preview_start<'a>(
+    project: &'a Project, at: u64, nominal_start: u64, max_extra: u64, integral_ticks: bool,
+    cadences: &mut CadenceProbes<'a>,
+) -> u64 {
     let mut shot_start = 0;
     for shot in &project.shots {
         let end = shot_start + shot.range.len();
@@ -654,7 +857,7 @@ fn align_framed_preview_start(project: &Project, at: u64, nominal_start: u64, ma
                             return shot_start;
                         }
                         let fps = project.canvas.fps;
-                        if let Some(mut period) = scrub::phase_period_frames(&asset.path, fps) {
+                        if let Some(mut period) = cadences.phase_period_frames(&asset.path, fps) {
                             if integral_ticks {
                                 let repeats = (1..=u64::from(fps)).find(|repeats| {
                                     (u128::from(*repeats) * u128::from(period) * u128::from(TICKS_PER_SECOND))
@@ -685,7 +888,10 @@ fn thumbnail_winrt(project: &Project, at: u64, width: u32, height: u32) -> Resul
     fs::create_dir_all(&scratch)?;
     let work = tempfile::Builder::new().prefix("frame-").tempdir_in(scratch)?;
     let window = Span {
-        start: align_framed_preview_start(project, at, at.saturating_sub(TICKS_PER_SECOND / 2), MAX_THUMBNAIL_PHASE_PERIOD, false),
+        start: align_framed_preview_start(
+            project, at, at.saturating_sub(TICKS_PER_SECOND / 2), MAX_THUMBNAIL_PHASE_PERIOD, false,
+            &mut CadenceProbes::default(),
+        ),
         end: at.saturating_add(TICKS_PER_SECOND / 2).min(project.duration()),
     };
     let mut nearby = project.slice(window)?;

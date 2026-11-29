@@ -21,7 +21,7 @@ fn write_native_segment(source: &Path, dest: &Path, start_ms: i64) -> Result<()>
     let meta = parse_meta(&reader.metas);
     let beginning = meta.iter().find(|meta| meta.at_s == 0.0 && !meta.tracks.is_empty())
         .context("Generated source lacks native ClipVault track metadata")?;
-    let header = SegmentMeta { start_ms: Some(start_ms), ..beginning.clone() };
+    let header = SegmentMeta { start_ms: Some(start_ms), capture_name: None, ..beginning.clone() };
     let changes: Vec<_> = meta.iter().filter(|meta| meta.at_s > 0.0 && meta.at_s < LOOP_SECONDS as f64).collect();
     let mut tracks = Vec::new();
     let mut data = Vec::new();
@@ -121,7 +121,10 @@ fn a_full_day_of_archive_survives_rotation_and_reopening() -> Result<()> {
     let segment = |start| folder.join(cv_media::recorder::segment_name(start));
     // Each link represents a different archive time, which the library reads
     // from its filename. The shared data and native header are immutable.
-    for &start in &starts[..DAY_SEGMENTS] {
+    // The entry whose expiry is tested must have its own storage. Retention
+    // protects files sharing storage with another directory entry.
+    std::fs::copy(&template, segment(starts[0]))?;
+    for &start in &starts[1..DAY_SEGMENTS] {
         std::fs::hard_link(&template, segment(start))?;
     }
     profile.client.call(Request::RescanLibrary, REQUEST_TIMEOUT)?;
