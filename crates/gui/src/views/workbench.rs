@@ -5,6 +5,7 @@ mod captions;
 mod inspector;
 mod portable;
 mod preview;
+mod recovery;
 mod timeline;
 mod title_monitor;
 
@@ -221,7 +222,8 @@ struct DuplicateRelink {
 pub struct Workbench {
     history: History,
     file: Option<PathBuf>,
-    saved: Project,
+    saved: Option<Project>,
+    recovery: Option<recovery::Recovery>,
     unsaved: bool,
     tab: Tab,
     wiki: Wiki,
@@ -261,7 +263,8 @@ impl Default for Workbench {
     fn default() -> Self {
         let project = Project::default();
         Self {
-            saved: project.clone(),
+            saved: Some(project.clone()),
+            recovery: None,
             unsaved: false,
             history: History::new(project),
             file: None,
@@ -302,6 +305,53 @@ impl Default for Workbench {
 }
 
 impl Workbench {
+    pub(crate) fn with_recovery(profile: PathBuf) -> Self {
+        Self { recovery: Some(recovery::Recovery::new(profile)), ..Self::default() }
+    }
+
+    pub(crate) fn poll_recovery(&mut self, ctx: &egui::Context) {
+        if let Some(recovery) = &mut self.recovery {
+            if let Err(error) = recovery.poll(&self.history.project, ctx) {
+                self.notice = Some(Notice::Error(format!("Could not update the recovery copy: {error:#}. Save your project to keep these edits.")));
+            }
+        }
+    }
+
+    fn clear_recovery(&mut self) {
+        if let Some(recovery) = &mut self.recovery {
+            if let Err(error) = recovery.clear() {
+                self.notice = Some(Notice::Error(format!("Could not clear the recovery copy: {error:#}")));
+            }
+        }
+    }
+
+    fn recovery_pending(&self) -> bool {
+        self.recovery.as_ref().is_some_and(recovery::Recovery::awaiting_choice)
+    }
+
+    fn recovery_prompt(&mut self, ui: &mut Ui) {
+        ui.heading("Recover your last edit?");
+        ui.label("ClipVault found unsaved timeline changes. Recover them into a new project, then choose where to save it.");
+        if let Some(Notice::Error(message)) = &self.notice {
+            ui.add(egui::Label::new(RichText::new(message).color(theme::DANGER)).wrap());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Recover Edit").clicked() {
+                match self.recovery.as_mut().expect("pending recovery").restore() {
+                    Ok(project) => {
+                        self.open_in_workbench(project, None, true);
+                        self.notice = Some(Notice::Info("Edit recovered. Choose Save Project As… to keep a named copy.".into()));
+                    }
+                    Err(error) => self.notice = Some(Notice::Error(format!("Could not read the recovery copy: {error:#}"))),
+                }
+            }
+            if ui.button("Discard Recovery Copy").clicked() {
+                self.notice = None;
+                self.clear_recovery();
+            }
+        });
+    }
+
     pub fn pause(&mut self) {
         self.preview.pause();
     }
@@ -321,7 +371,7 @@ impl Workbench {
             project.canvas = cv_core::editor::Canvas { width: 1080, height: 1920, fps: 25 };
         }
         *self = Self::default();
-        self.saved = project.clone();
+        self.saved = Some(project.clone());
         self.history = History::new(project);
         self.selected = Some(Selection::Shot(id));
         self.dock = Dock::Inspector;
@@ -392,6 +442,10 @@ impl Workbench {
             return;
         }
 
+        if self.recovery_pending() {
+            self.recovery_prompt(ui);
+            return;
+        }
         self.exit_preview_focus_on_escape(ui.ctx());
         let seek_bounds = ui.max_rect().intersect(ui.ctx().content_rect());
         let short = ui.ctx().viewport_rect().height() < 500.0;
@@ -1318,7 +1372,7 @@ impl Workbench {
     }
 
     pub fn dropped_files(&mut self, files: Vec<PathBuf>, ctx: &egui::Context) {
-        if self.tab == Tab::Workbench { self.import_files(files, ctx); }
+        if self.tab == Tab::Workbench && !self.recovery_pending() { self.import_files(files, ctx); }
     }
 
     fn finish_import(&mut self, ctx: &egui::Context) {
@@ -1578,9 +1632,18 @@ impl Workbench {
         }
     }
 
+    fn track_unsaved(&mut self, ctx: &egui::Context) {
+        self.unsaved = self.saved.as_ref() != Some(&self.history.project);
+        if self.unsaved {
+            if let Some(recovery) = &mut self.recovery { recovery.edited(ctx); }
+        } else {
+            self.clear_recovery();
+        }
+    }
+
     fn changed(&mut self, ctx: &egui::Context) {
         self.notice = None;
-        self.unsaved = self.history.project != self.saved;
+        self.track_unsaved(ctx);
         self.revision = self.revision.wrapping_add(1);
         let project = &self.history.project;
         self.playhead = self.playhead.min(project.duration());
@@ -1615,6 +1678,7 @@ impl Workbench {
     fn replace_project(&mut self, action: Replace, frame: &eframe::Frame, ctx: &egui::Context) {
         let (project, path) = match action {
             Replace::Close => {
+                self.clear_recovery();
                 self.close_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
@@ -1624,7 +1688,8 @@ impl Workbench {
                 let Some(path) = qa_driver::pick_file(|| {
                     project_dialog(frame, "Open Project", self.file.as_deref()).pick_file()
                 }) else { return; };
-                match Project::load(&path) {
+                let selected = self.recovery.as_ref().map_or(Ok(()), |recovery| recovery.check_user_destination(&path));
+                match selected.and_then(|_| Project::load(&path)) {
                     Ok(project) => (project, Some(path)),
                     Err(error) => {
                         self.notice = Some(Notice::Error(format!("Could not open project: {error:#}")));
@@ -1633,8 +1698,13 @@ impl Workbench {
                 }
             }
         };
-        self.saved = project.clone();
-        self.unsaved = false;
+        self.open_in_workbench(project, path, false);
+        self.clear_recovery();
+    }
+
+    fn open_in_workbench(&mut self, project: Project, path: Option<PathBuf>, recovered: bool) {
+        self.saved = (!recovered).then(|| project.clone());
+        self.unsaved = recovered;
         self.history = History::new(project);
         self.availability.sync(&self.history.project.assets);
         self.availability.refresh();
@@ -1708,9 +1778,10 @@ impl Workbench {
         match result {
             Ok(Some(path)) => {
                 self.notice = Some(Notice::Info(format!("Saved {}", filename(&path))));
-                self.saved = self.history.project.clone();
+                self.saved = Some(self.history.project.clone());
                 self.unsaved = false;
                 self.file = Some(path);
+                self.clear_recovery();
                 true
             }
             Ok(None) => false,
@@ -1732,6 +1803,9 @@ impl Workbench {
                 .save_file()
         }) else { return Ok(None); };
         let path = extension(path, PROJECT_EXTENSION)?;
+        if let Some(recovery) = &self.recovery {
+            recovery.check_user_destination(&path)?;
+        }
         preview::create_new(&path, |staging| self.history.project.save(staging))?;
         Ok(Some(path))
     }
@@ -2569,7 +2643,7 @@ mod workbench_tests {
         let wide = editor.history.project.import(reused.clone(), info)?;
         let replay = editor.history.project.import(old.clone(), info)?;
         editor.history.project.append(replay)?;
-        editor.saved = editor.history.project.clone();
+        editor.saved = Some(editor.history.project.clone());
         let ctx = egui::Context::default();
         let queue = |editor: &mut Workbench, path: PathBuf, candidate_info| {
             let (sender, receiver) = mpsc::channel();

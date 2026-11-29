@@ -195,8 +195,13 @@ impl Workbench {
                     CueAction::Jump(_) => unreachable!(),
                 });
                 // Cues are project edits, but they do not change the preview stream.
-                self.unsaved = self.history.project != self.saved;
-                self.notice = result.err().map(|error| super::super::Notice::Error(format!("{error:#}")));
+                match result {
+                    Ok(()) => {
+                        self.notice = None;
+                        self.track_unsaved(ctx);
+                    }
+                    Err(error) => self.notice = Some(super::super::Notice::Error(format!("{error:#}"))),
+                }
             }
         }
     }

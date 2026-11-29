@@ -139,7 +139,7 @@ impl App {
             clips: ClipsView::default(),
             recordings: RecordingsView::default(),
             settings: SettingsView::default(),
-            editor: Workbench::default(),
+            editor: Workbench::with_recovery(cv_core::paths::data_dir()),
             editor_window: false,
             titlebar_done: 0,
             resize_check: resize_check::Sweep::from_env(),
@@ -441,6 +441,7 @@ impl eframe::App for App {
             crate::dark_title_bar();
         }
         self.poll(&ctx);
+        self.editor.poll_recovery(&ctx);
         self.selftest_step(&ctx);
         if let Some(p) = self.c.goto.take() {
             self.navigate(p);
