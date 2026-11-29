@@ -53,6 +53,12 @@
 - [ ] Exercise a multi-second encoder stall with no capture restart. An independently constructed MP4 placed the first recovered picture at 5.000 seconds. The previous timing model placed it at 0.440 seconds. All 20 decoded pictures and all 94 AAC packets matched across the two files. Verify this timing through the recorder and cutter.
 - [ ] Re-index a native archive under a different Windows time zone. A Windows time-zone model reproduced a two-hour shift on a fresh scan of a Mountain recording in Eastern time. Verify the service preserves the absolute time of newly tagged recordings and honors explicit date changes. Older files without a catalog or capture-zone evidence can remain ambiguous.
 
+## Source handoff
+
+The [saved editor and recorder changes](https://github.com/StoneSSSSSSS/OBS_program/tree/8a5e0a03c535a4eb3f931c02a11a3ed58e806ee1) include the pending native source, the optional color probe, and the Windows test handoff. They have not been compiled or tested as a combined Windows release.
+
+The last real-time recorder run ended during PC cleanup after 17 hours 42 minutes. Its last report showed ten minutes of retained ordinary footage and zero reported drops. A full 24-hour run is still due.
+
 ## Next verification
 
 - [x] Verify a clip across a real default one-hour file change. A 20 fps synthetic window produced 72,000 frames in exactly 3,600 seconds. The service saved two seconds on each side into one four-second clip. An independent decoder matched all 80 pictures in order on the 20 fps grid. The full-mix and microphone tracks each crossed the boundary with zero timestamp gap. Each four-second playback window contained 192,000 silent stereo frames. Decoding every complete AAC packet produced 512 additional silent frames per track.
