@@ -698,14 +698,15 @@ impl RecordingsView {
                 ui.label(theme::icon_text(icon::HISTORY, 40.0).color(theme::TEXT_FAINT));
                 ui.label(theme::title("No recordings yet"));
                 let replay_only = c.cfg.recording.rolling_seconds().is_some();
+                let (connection, status) = c.service.connection_status();
                 if replay_only {
                     ui.label(theme::label_dim("Replay only is on. Save a replay from Home, then open it in Clips."));
                     if ui.button("Go to Home").clicked() {
                         c.goto = Some(crate::app::Page::Home);
                     }
-                } else if !c.service.connected() {
-                    ui.label(theme::label_dim("Waiting for ClipVault Service to connect. You can choose your recording settings now."));
-                } else if c.service.status().is_some_and(|s| s.recording.active) {
+                } else if connection != crate::service::Connection::Connected || status.is_none() {
+                    ui.label(theme::label_dim(connection.detail()));
+                } else if status.is_some_and(|s| s.recording.active) {
                     ui.label(theme::label_dim("Recording has started. The first playable footage will appear here shortly."));
                 } else {
                     ui.label(theme::label_dim("Turn on full-history recording to start a timeline."));

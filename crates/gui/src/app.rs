@@ -1,7 +1,7 @@
 //! Top-level app: navigation, shared resources, toasts.
 
 use crate::player::Player;
-use crate::service::{Service, UiEvent};
+use crate::service::{Connection, Service, UiEvent};
 use crate::theme::{self, icon};
 use crate::thumbs::Thumbs;
 use crate::views::{clips::ClipsView, home::HomeView, recordings::RecordingsView, settings::SettingsView, workbench::{self, Workbench}};
@@ -260,12 +260,13 @@ impl App {
         // Bottom: status + save clip.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             ui.add_space(16.0);
-            let status = self.c.service.status();
-            let connected = self.c.service.connected();
+            let (connection, status) = self.c.service.connection_status();
+            let connected = connection == Connection::Connected;
             let enabled = connected && status.as_ref().is_some_and(|s| s.replay.active);
+            let disabled_hint = if connected { "Available while the replay buffer is recording" } else { connection.detail() };
             if icon_only {
                 if ui.add_enabled_ui(enabled, |ui| theme::icon_button(ui, icon::RECORD, 18.0, "Save replay"))
-                    .inner.on_disabled_hover_text("Available while the replay buffer is recording").clicked()
+                    .inner.on_disabled_hover_text(disabled_hint).clicked()
                 {
                     self.c.service.fire(Request::SaveClip { short: false });
                 }
@@ -276,7 +277,7 @@ impl App {
                 ui.set_width(w);
                 ui.add_enabled_ui(enabled, |ui| {
                     if theme::accent_button(ui, Some(icon::RECORD), "Save replay", self.c.accent)
-                        .on_disabled_hover_text("Available while the replay buffer is recording")
+                        .on_disabled_hover_text(disabled_hint)
                         .on_hover_text(format!("Saves the last {} ({})", cv_core::util::format_duration(self.c.cfg.clips.clip_length_secs as f64), self.c.cfg.hotkeys.save_clip))
                         .clicked()
                     {
@@ -287,7 +288,7 @@ impl App {
             ui.add_space(10.0);
             theme::card().inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(w - 24.0);
-                status_block(ui, connected, status.as_ref());
+                status_block(ui, connection, status.as_ref());
             });
         });
     }
@@ -393,7 +394,7 @@ impl App {
     }
 }
 
-pub fn status_block(ui: &mut Ui, connected: bool, status: Option<&cv_core::ipc::Status>) {
+pub fn status_block(ui: &mut Ui, connection: Connection, status: Option<&cv_core::ipc::Status>) {
     let row = |ui: &mut Ui, color: Color32, text: &str| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -401,8 +402,8 @@ pub fn status_block(ui: &mut Ui, connected: bool, status: Option<&cv_core::ipc::
             ui.label(RichText::new(text).size(12.5).color(theme::TEXT_DIM));
         });
     };
-    let Some(s) = status.filter(|_| connected) else {
-        row(ui, theme::WARNING, "Starting service…");
+    let Some(s) = status.filter(|_| connection == Connection::Connected) else {
+        ui.scope(|ui| row(ui, theme::TEXT_FAINT, connection.label())).response.on_hover_text(connection.detail());
         return;
     };
     if !s.engine.running { row(ui, theme::WARNING, "Recorder idle"); } else if s.recording.active {
@@ -510,5 +511,41 @@ impl eframe::App for App {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         theme::BG.to_normalized_gamma_f32()
+    }
+}
+
+#[cfg(test)]
+mod connection_status_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_shows_connection_outcomes_and_keeps_recorder_status() {
+        let ctx = egui::Context::default();
+        let render = |connection, status| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(190.0, 120.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                status_block(ui, connection, status)
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+
+        for (connection, expected) in [
+            (Connection::Connecting, "Connecting…"),
+            (Connection::Reconnecting, "Reconnecting…"),
+            (Connection::Offline, "Service offline"),
+            (Connection::Connected, "Service connected"),
+        ] {
+            assert_eq!(render(connection, None), [expected]);
+        }
+
+        let status = cv_core::ipc::Status::default();
+        let labels = render(Connection::Connected, Some(&status));
+        assert!(labels.iter().any(|label| label == "Recorder idle"));
+        assert!(labels.iter().any(|label| label == "Replay buffer off"));
+        assert_eq!(render(Connection::Offline, Some(&status)), ["Service offline"]);
     }
 }

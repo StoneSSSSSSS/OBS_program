@@ -40,7 +40,7 @@ impl HomeView {
 
     pub fn ui(&mut self, ui: &mut Ui, c: &mut Ctx) {
         self.refresh(c);
-        let status = c.service.status();
+        let (connection, status) = c.service.connection_status();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::heading("Home"));
@@ -77,7 +77,7 @@ impl HomeView {
                     ui.add_space(8.0);
                 }
             } else {
-                warning_banner(ui, "Connecting to the ClipVault service…");
+                warning_banner(ui, connection.detail());
             }
 
             let gap = 12.0;
@@ -462,7 +462,7 @@ fn replay_card(ui: &mut Ui, c: &mut Ctx, s: Option<&Status>, _: f64) {
         ui.label(theme::label_dim(format!("Press {} to save a clip", c.cfg.hotkeys.save_clip)));
     } else {
         big(ui, "Off", theme::DANGER);
-        ui.label(theme::label_dim("Clips can't be saved right now."));
+        ui.label(theme::label_dim("The replay hotkey is unavailable."));
     }
     if let Some(g) = &s.game.current {
         ui.label(theme::small(format!("Playing: {g}")));
@@ -470,9 +470,10 @@ fn replay_card(ui: &mut Ui, c: &mut Ctx, s: Option<&Status>, _: f64) {
         ui.label(theme::small("No game detected"));
     }
     ui.add_space(6.0);
-    if theme::accent_button(ui, Some(icon::RECORD), "Save clip", c.accent).clicked() {
-        c.service.fire(Request::SaveClip { short: false });
-    }
+    let save = ui.add_enabled_ui(s.replay.active, |ui| {
+        theme::accent_button(ui, Some(icon::RECORD), "Save clip", c.accent)
+    }).inner.on_disabled_hover_text("Available while the replay buffer is recording");
+    if save.clicked() { c.service.fire(Request::SaveClip { short: false }); }
 }
 
 fn mic_card(ui: &mut Ui, c: &mut Ctx, s: Option<&Status>, _: f64) {

@@ -957,9 +957,9 @@ fn about(ui: &mut Ui, c: &mut Ctx) {
         ui.label(theme::title(format!("Version {}", cv_core::VERSION)));
         ui.label(theme::label_dim("Records everything, clips anything. Background service + this app."));
         ui.add_space(8.0);
-        let s = c.service.status();
+        let (connection, s) = c.service.connection_status();
         let rows = [
-            ("Service", if c.service.connected() { format!("running (v{})", s.as_ref().map(|s| s.version.clone()).unwrap_or_default()) } else { "not running".into() }),
+            ("Service", s.as_ref().map_or_else(|| connection.label().to_owned(), |s| format!("running (v{})", s.version))),
             ("Recorder", s.as_ref().map(|s| if s.engine.running {
                 format!("{} · {}", s.engine.capture, s.engine.encoder)
             } else {
