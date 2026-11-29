@@ -155,6 +155,8 @@ impl Workbench {
         let compact_project = self.selected.is_none() && (ui.available_width() < 235.0 || ui.available_height() < 200.0);
         let compact_shot = matches!(state.properties, Some(Properties::Shot { .. }))
             && matches!(state.shot_tab, ShotTab::Timing | ShotTab::Framing) && ui.available_height() < 200.0;
+        let asset_timing = state.shot_tab == ShotTab::Timing
+            && matches!(state.properties, Some(Properties::Shot { source: Source::Asset(_), .. }));
         let compact_header = compact_sound || compact_project || compact_shot;
         if compact_header {
             ui.spacing_mut().interact_size.y = 24.0;
@@ -164,11 +166,14 @@ impl Workbench {
             (Some(Properties::Shot { visual_transform: draft, .. }),
              Some(Properties::Shot { visual_transform: saved, .. })) if draft != saved);
         let apply = ui.horizontal_wrapped(|ui| {
-            if compact_header {
+            if compact_header || asset_timing {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().button_padding.x = 5.0;
             }
-            ui.strong("Inspector");
+            // Keep the edit actions on one row when the pane has little horizontal space.
+            if !asset_timing || ui.available_width() >= 260.0 {
+                ui.strong("Inspector");
+            }
             let label = if self.selected.is_some() { "Apply Changes" } else { "Apply Project Settings" };
             let pending = if self.selected.is_some() { state.properties != state.original } else {
                 state.name != self.history.project.name
@@ -190,6 +195,9 @@ impl Workbench {
             } else {
                 "Apply edited fields. Enter also applies changes to a selected item."
             });
+            if asset_timing {
+                trim_units(ui, &mut state.frame_units, self.history.project.canvas.fps);
+            }
             if framing_pending && ui.available_rect_before_wrap().width() >= 86.0 {
                 ui.label(theme::small("Unapplied"));
             }
@@ -408,10 +416,6 @@ impl Workbench {
                 match source {
                     Source::Asset(id) => {
                         let asset = project.asset(*id).unwrap();
-                        let asset_name = |ui: &mut Ui| {
-                            ui.add(egui::Label::new(filename(&asset.path)).truncate())
-                                .on_hover_text(asset.path.display().to_string());
-                        };
                         match state.shot_tab {
                             ShotTab::Timing => {
                                 ui.scope(|ui| {
@@ -422,20 +426,16 @@ impl Workbench {
                                     } else {
                                         duration_field(ui, *input, output, still_limit, unit);
                                     }
-                                    ui.horizontal(|ui| {
-                                        trim_units(ui, &mut state.frame_units, fps);
-                                        asset_name(ui);
-                                    });
                                 });
                             }
                             ShotTab::Framing => {
                                 visual_transform_fields(ui, visual_transform);
-                                asset_name(ui);
+                                asset_name(ui, asset);
                             }
                             ShotTab::CameraAudio => {
                                 gain_field(ui, gain);
                                 fade_fields(ui, fade, *output - *input);
-                                asset_name(ui);
+                                asset_name(ui, asset);
                             }
                         }
                     }
@@ -468,6 +468,9 @@ impl Workbench {
                         if set_in.clicked() { self.mark_trim(selection, true, ui.ctx()); }
                         if set_out.clicked() { self.mark_trim(selection, false, ui.ctx()); }
                     });
+                    if let Source::Asset(id) = source {
+                        asset_name(ui, self.history.project.asset(*id).unwrap());
+                    }
                 }
                 if let Some(index) = self.selected_shot_index() {
                     ui.label(RichText::new(format!("Video {} · Timeline start {}", index + 1, clock(at))).small().color(theme::TEXT_DIM));
@@ -646,6 +649,11 @@ fn trim_units(ui: &mut Ui, frame_units: &mut bool, fps: u32) {
             ui.selectable_value(frame_units, true, "Frames");
         }).response.on_hover_text(format!(
         "Enter source trims or card duration in frames on the {fps} fps project clock. Source Out is the first excluded frame."));
+}
+
+fn asset_name(ui: &mut Ui, asset: &Asset) {
+    ui.add(egui::Label::new(filename(&asset.path)).truncate())
+        .on_hover_text(asset.path.display().to_string());
 }
 
 fn duration_field(ui: &mut Ui, input: f64, output: &mut f64, limit: f64, fps: Option<u32>) {
@@ -1086,6 +1094,87 @@ mod tests {
                 assert!(framing.shows(label), "{label} missing from still Framing");
             }
         }
+    }
+
+    #[test]
+    fn compact_asset_timing_shows_the_units_and_both_trim_values_without_scrolling() {
+        // The 125% case is the 1100 × 700 review dock below its Media Bin / Inspector switcher.
+        for (width, height, scale, input, output) in [
+            (281.0, 144.0, 1.25, 604_800, 1_209_600),
+            (226.0, 144.0, 1.5, 1, 7),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.width = width;
+            fixture.height = height;
+            fixture.native_scale = scale;
+            let project = &mut fixture.editor.history.project;
+            project.canvas.fps = 25;
+            project.assets[0].info.duration = (output + 1) * TICKS_PER_SECOND;
+            let range = Span { start: input * TICKS_PER_SECOND, end: output * TICKS_PER_SECOND };
+            project.shots[0].range = range;
+            let revision = fixture.editor.revision;
+
+            for (unit, rate) in [("Seconds", 1), ("Frames", 25)] {
+                let timing = fixture.frame(Vec::new());
+                assert_eq!(timing.offset, 0.0);
+                let selector = timing.label_rect(unit)
+                    .unwrap_or_else(|| panic!("{unit} is clipped at {scale}: {:?}", timing.visible_text));
+                assert!(timing.shows("Apply Changes"));
+                let field = |label, value| {
+                    let name = timing.label_rect(label).unwrap();
+                    assert!(selector.bottom() <= name.top());
+                    timing.visible_text.iter().find(|(text, rect)| {
+                        rect.top() >= name.bottom()
+                            && text.split_whitespace().next().and_then(|number| number.parse::<f64>().ok()) == Some(value)
+                    }).unwrap_or_else(|| panic!("{label} value is clipped at {scale}: {:?}", timing.visible_text)).1
+                };
+                let source_in = field("Source In", (input * rate) as f64);
+                let source_out = field("Source Out", (output * rate) as f64);
+                assert!(source_in.right() < source_out.left(), "trim values overlap at {scale}");
+                if unit == "Seconds" {
+                    fixture.click("Seconds");
+                    fixture.click("Frames");
+                }
+            }
+            assert_eq!(fixture.editor.history.project.shots[0].range, range);
+            assert_eq!(fixture.editor.revision, revision);
+            assert!(!fixture.editor.history.can_undo());
+            fixture.editor.selected = Some(fixture.still);
+            let still = fixture.frame(Vec::new());
+            assert!(still.shows("Frames") && still.shows("Duration"));
+        }
+    }
+
+    #[test]
+    fn changing_trim_units_preserves_a_draft_and_rejects_a_reversed_range() {
+        let mut fixture = Fixture::new();
+        let saved = Span { start: TICKS_PER_SECOND / 2, end: TICKS_PER_SECOND };
+        fixture.editor.history.project.shots[0].range = saved;
+        fixture.frame(Vec::new());
+        let Some(Properties::Shot { output, .. }) = &mut fixture.editor.inspector.properties else {
+            panic!("video draft is missing");
+        };
+        *output = 0.25;
+
+        fixture.click("Seconds");
+        fixture.click("Frames");
+        fixture.click("Apply Changes");
+        assert_eq!(fixture.editor.history.project.shots[0].range, saved);
+        assert_eq!(fixture.editor.inspector.validation_error.as_deref(), Some("The end must come after the start."));
+
+        fixture.click("Frames");
+        fixture.click("Seconds");
+        let Some(Properties::Shot { output, .. }) = &mut fixture.editor.inspector.properties else {
+            panic!("video draft is missing");
+        };
+        assert_eq!(*output, 0.25);
+        *output = 0.75;
+        fixture.click("Apply Changes");
+        assert_eq!(fixture.editor.history.project.shots[0].range, Span {
+            start: saved.start,
+            end: TICKS_PER_SECOND * 3 / 4,
+        });
+        assert!(fixture.editor.inspector.validation_error.is_none());
     }
 
     #[test]
