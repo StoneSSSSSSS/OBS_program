@@ -140,7 +140,7 @@ struct Engine {
     sh: Arc<Shared>,
     rec: Option<Recorder>,
     #[cfg(test)]
-    qa_window: Option<isize>,
+    qa_window: Option<(isize, Option<u32>)>,
     events_tx: crossbeam_channel::Sender<RecEvent>,
     events_rx: Receiver<RecEvent>,
     namer: Arc<Namer>,
@@ -195,9 +195,19 @@ pub fn run(sh: Arc<Shared>, rx: Receiver<EngineCmd>) {
 
 #[cfg(test)]
 pub(crate) fn run_test_window(sh: Arc<Shared>, rx: Receiver<EngineCmd>, hwnd: isize) {
+    run_owned_test_window(sh, rx, hwnd, Some(8));
+}
+
+#[cfg(test)]
+pub(crate) fn run_test_archive_window(sh: Arc<Shared>, rx: Receiver<EngineCmd>, hwnd: isize) {
+    run_owned_test_window(sh, rx, hwnd, None);
+}
+
+#[cfg(test)]
+fn run_owned_test_window(sh: Arc<Shared>, rx: Receiver<EngineCmd>, hwnd: isize, segment_override: Option<u32>) {
     assert!(sh.isolated_test, "window QA requires an isolated test profile");
     let mut engine = new_engine(sh, true);
-    engine.qa_window = Some(hwnd);
+    engine.qa_window = Some((hwnd, segment_override));
     run_engine(engine, rx);
 }
 
@@ -318,9 +328,11 @@ impl Engine {
         } else {
             require_media_path(&folder).and_then(|_| {
                 #[cfg(test)]
-                if let Some(hwnd) = self.qa_window {
+                if let Some((hwnd, segment_override)) = self.qa_window {
                     let mut rc = rc;
-                    rc.segment_secs = 8;
+                    if let Some(seconds) = segment_override {
+                        rc.segment_secs = seconds;
+                    }
                     return Recorder::start_test_window(rc, self.namer.clone(), self.events_tx.clone(), hwnd);
                 }
                 Recorder::start(rc, self.namer.clone(), self.events_tx.clone())

@@ -3,6 +3,9 @@
 #[path = "retention_soak.rs"]
 mod retention_soak;
 
+#[path = "hourly_file.rs"]
+mod hourly_file;
+
 #[path = "backfill_bench.rs"]
 mod backfill_bench;
 

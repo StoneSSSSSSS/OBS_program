@@ -47,6 +47,7 @@
 
 ## Next verification
 
+- [x] Verify a clip across a real default one-hour file change. A 20 fps synthetic window produced 72,000 frames in exactly 3,600 seconds. The service saved two seconds on each side into one four-second clip. An independent decoder matched all 80 pictures in order on the 20 fps grid. The full-mix and microphone tracks each crossed the boundary with zero timestamp gap and decoded to 192,000 silent stereo frames.
 - [ ] Complete a real-time 24-hour capture of the owned synthetic window with ten minutes of rolling history. Verify progress throughout the run, kept footage and the saved clip after retention turns over. This endurance test uses silent audio.
   - The first run stopped after 9 h 59 min when the service briefly reported an inactive recorder during a normal file rotation. The corrected run began November 28 at 17:40 Mountain. A four-second cut across its first hour contained all 80 source pictures in order, verified by independently decoding both eight-second files and the export. The compressed video samples matched byte for byte and both AAC tracks met with zero samples of timestamp gap.
 - [ ] Run a sustained live replay-only session on a second Windows setup. Check hotkey capture and rebinding, headset and display reconnects, disk pressure, and waveform backfill while entering and leaving a game.
