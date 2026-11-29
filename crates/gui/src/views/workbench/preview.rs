@@ -401,9 +401,14 @@ impl Preview {
         } else {
             opening_span(total, at, fps)
         };
-        let rendered = render_span(span, total, fps);
+        let mut rendered = render_span(span, total, fps);
         let project = project.clone();
         let task = Worker::spawn(ctx, "clipvault-editor-preview", move |control| {
+            let aligned = editor::framed_preview_start(&project, rendered.start, rendered.start);
+            if frame_tick(frame_number(aligned, fps), fps) == aligned {
+                // Keep the proxy on the original project grid when adding lead-in.
+                rendered.start = aligned;
+            }
             let folder = cv_core::paths::data_dir().join("editor-preview");
             fs::create_dir_all(&folder)?;
             let proxy = Arc::new(EditorSegment {

@@ -269,6 +269,70 @@ fn final_seek_in_a_short_program_uses_one_bounded_proxy() {
 }
 
 #[test]
+#[ignore = "uses the private synthetic sports-vertical review and its decoded export"]
+fn native_midshot_playback_proxy_preserves_the_exported_pictures() -> Result<()> {
+    use cv_media::{mf::h264dec::nv12_to_rgb, mp4::reader::Mp4Reader, thumb::frame_at_time};
+
+    let fixture = std::env::var_os("CLIPVAULT_EDITOR_REVIEW_FIXTURES")
+        .context("Set CLIPVAULT_EDITOR_REVIEW_FIXTURES to the sports-vertical review folder")?;
+    let output = PathBuf::from(fixture).join("output");
+    let mut project = Project::load(&output.join("Finals Vertical.cvproj"))?;
+    let fps = project.canvas.fps;
+    assert_eq!(fps, 24);
+    assert_eq!(project.duration(), 9 * TICKS_PER_SECOND);
+
+    let read_counter = |reader: &Mp4Reader, frame: u64| -> Result<Option<u32>> {
+        let track = reader.video().context("Missing video track")?;
+        let (decoded, _) = frame_at_time(reader, track, (frame as f64 + 0.25) / f64::from(fps))?;
+        let frame = image::imageops::resize(&nv12_to_rgb(&decoded, 0), 108, 192, image::imageops::FilterType::Triangle);
+        let [r, g, _] = frame.get_pixel(54, 96).0;
+        if g <= r { return Ok(None); }
+        const SEGMENTS: [(u32, u32); 7] = [(2, 0), (4, 2), (4, 6), (2, 8), (0, 6), (0, 2), (2, 4)];
+        const DIGITS: [u8; 10] = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
+        let mut number = 0;
+        for digit in 0..3 {
+            let mut mask = 0;
+            for (bit, (x, y)) in SEGMENTS.into_iter().enumerate() {
+                let pixel = frame.get_pixel(43 + (digit * 7 + x) * 2, 8 + y * 2);
+                if pixel.0.iter().map(|&v| u16::from(v)).sum::<u16>() > 405 {
+                    mask |= 1 << bit;
+                }
+            }
+            number = number * 10 + DIGITS.iter().position(|&digit| digit == mask)
+                .context("Unexpected court counter digits")? as u32;
+        }
+        Ok(Some(number))
+    };
+
+    let exported = Mp4Reader::open(&output.join("Finals Vertical.mp4"))?;
+    for (tail, expected_base) in [(0, 0), (9 * TICKS_PER_SECOND, 102)] {
+        if tail != 0 { project.color([0; 3], tail)?; }
+        let ctx = egui::Context::default();
+        let mut preview = Preview::default();
+        preview.start(&ctx, &project, 1, frame_tick(131, fps));
+        let task = preview.task.take().context("Play did not schedule a native preview")?;
+        let start = Instant::now();
+        let segment = loop {
+            if let Some(proxy) = task.worker.result() { break proxy?; }
+            anyhow::ensure!(start.elapsed() < Duration::from_secs(30), "Playback proxy did not finish");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let base = frame_number(segment.render_start, fps);
+        assert_eq!(base, expected_base, "unexpected playback render start");
+        assert!(segment.span.start - segment.render_start <= 2 * TICKS_PER_SECOND);
+        let proxy = Mp4Reader::open(&segment.path)?;
+        for (frame, expected) in [(129, Some(103)), (130, Some(104)), (131, Some(105)), (132, None), (133, None)] {
+            let published = read_counter(&exported, frame)?;
+            let played = read_counter(&proxy, frame - base)?;
+            eprintln!("Playback start #{}, frame #{}: proxy {played:?}, export {published:?}", base + 1, frame + 1);
+            assert_eq!(published, expected);
+            assert_eq!(played, published, "preview at project frame #{}", frame + 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_seeking_overlay_identifies_the_held_and_requested_frames() -> Result<()> {
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
