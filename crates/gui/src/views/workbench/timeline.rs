@@ -45,6 +45,7 @@ pub(super) struct Timeline {
     gesture: Option<Gesture>,
     caption_rows: caption_lane::CaptionRows,
     item_filter: Option<String>,
+    reveal_item: Option<Selection>,
     waves: audio_wave::Waves,
     focused_waveform: Option<focused_waveform::FocusedWaveform>,
 }
@@ -349,12 +350,13 @@ impl Workbench {
                     }
                 }
             });
-        let hint = "Select an item and go to its start";
+        let hint = "Select an item to show its track and go to its start";
         popup.response.on_hover_text(label.map_or_else(|| hint.to_owned(), |name| format!("{name}\n{hint}")));
         if popup.inner.is_none() {
             self.timeline.item_filter = None;
         }
         if let Some(at) = jump {
+            self.timeline.reveal_item = self.selected;
             self.jump_to_time(at, ui.ctx());
         }
     }
@@ -383,22 +385,29 @@ impl Workbench {
         paint_ruler(ui, ruler, axis, window, cursor, accent);
         focused_waveform::paint_cue_flags(ui, axis, window, &cues);
         if let Some(tick) = response.hover_pos().and_then(|pos| focused_waveform::cue_at(&cues, window, axis, pos.x)) {
-            response.on_hover_text(format!("Cue at {} · Click to seek", precise_clock(tick)));
+            response.on_hover_text(format!("Cue marker at {} · Click to seek", precise_clock(tick)));
         }
         self.caption_lane(ui, axis, window, accent);
 
         let mut drop = None;
         let mut select = None;
         let mut committed = None;
+        let reveal_item = self.timeline.reveal_item.take();
         let step = LANE_HEIGHT + ui.spacing().item_spacing.y;
-        let visible_height = 4.0 * step - ui.spacing().item_spacing.y + 2.0;
+        let four_rows = 4.0 * step - ui.spacing().item_spacing.y + 2.0;
+        // The surrounding workbench can clip the bottom of this scroll area.
+        let available = ui.clip_rect().bottom() - ui.next_widget_position().y - f32::from(CARD_MARGIN);
+        let visible_height = four_rows.min(available.max(LANE_HEIGHT));
         egui::ScrollArea::vertical().id_salt("editor-track-scroll").max_height(visible_height)
-            .auto_shrink([false, true]).show(ui, |ui| {
+            .min_scrolled_height(LANE_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
                 // Use the ruler's horizontal transform for every lane, including when the rows scroll vertically.
                 let board_right = axis.right().min(ui.clip_rect().right());
                 for (lane_index, lane) in lanes.into_iter().enumerate() {
                     for (row_index, row) in lane.rows.into_iter().enumerate() {
                         let (track, _) = ui.allocate_exact_size(egui::vec2(width, LANE_HEIGHT), Sense::hover());
+                        if reveal_item.is_some_and(|selected| row.iter().any(|item| item.selection == selected)) {
+                            ui.scroll_to_rect(track, None);
+                        }
                         let content = Rect::from_min_max(Pos2::new(axis.left(), track.top()), Pos2::new(board_right, track.bottom()));
                         if !content.is_positive() { continue; }
                         let response = ui.interact(content, ui.make_persistent_id(("editor-drop", lane_index, row_index)), Sense::click());
@@ -881,6 +890,38 @@ mod picker_tests {
             "Voice · 00:04.000 · 25% · Soft cue.wav",
             "Effects · 00:07.000 · 100% · Soft cue.wav",
         ]);
+    }
+
+    #[test]
+    fn compact_track_viewport_reveals_the_selected_effect() {
+        let mut editor = Workbench::default();
+        let project = &mut editor.history.project;
+        project.title("Slate".into(), 6 * TICKS_PER_SECOND).unwrap();
+        let asset = project.import("Soft cue.wav".into(), cv_core::editor::AssetInfo {
+            kind: AssetKind::Audio, fps_milli: None, duration: TICKS_PER_SECOND / 2,
+            width: 0, height: 0,
+        }).unwrap();
+        let effect = project.add_sound(asset, SoundRole::Effect, TICKS_PER_SECOND).unwrap();
+        let order: Vec<_> = lanes(project).iter().map(|lane| lane.role).collect();
+        assert_eq!(order, [None, Some(SoundRole::Music), Some(SoundRole::Voice), Some(SoundRole::Effect)]);
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut time = 0.0;
+        let mut draw = |editor: &mut Workbench| {
+            time += 1.0 / 60.0;
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 148.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
+                editor.board(ui, 6 * TICKS_PER_SECOND, Color32::WHITE);
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == "Effects" && shape.clip_rect.contains_rect(text.visual_bounding_rect())))
+        };
+        assert!(!draw(&mut editor), "Effects should start below this track viewport");
+        editor.timeline.reveal_item = Some(Selection::Sound(effect));
+        assert!((0..30).any(|_| draw(&mut editor)), "Effects should be visible within half a second of selection");
+        assert!(editor.timeline.reveal_item.is_none());
     }
 
     #[test]

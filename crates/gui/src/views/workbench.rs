@@ -723,7 +723,11 @@ impl Workbench {
                     let label = format!("Exported {}", filename(&path));
                     ui.add(egui::Label::new(&label).truncate()).on_hover_text(path.display().to_string());
                 }
-                preview::ExportStatus::Cancelled(path) => self.cancelled_export_status(ui, &path),
+                preview::ExportStatus::Cancelled(path) => {
+                    if self.cancelled_export_status(ui, &path) {
+                        self.pick_export_destination(frame, ui.ctx(), Some(&path));
+                    }
+                }
                 preview::ExportStatus::Failed(error) => {
                     choose_export = ui.small_button("Choose new filename…").clicked();
                     if ui.small_button("Details").clicked() { self.error_details = Some(error.clone()); }
@@ -734,13 +738,40 @@ impl Workbench {
         if choose_export { self.export(frame, ui.ctx()); }
     }
 
-    fn cancelled_export_status(&mut self, ui: &mut Ui, path: &Path) {
-        let retry = ui.add_enabled(self.history.project.duration() > 0, egui::Button::new("Retry export").small())
-            .on_hover_text(path.display().to_string());
-        ui.add(egui::Label::new(RichText::new("Export cancelled").color(theme::TEXT_DIM)).truncate());
-        if retry.clicked() && self.prepare_export() {
+    fn cancelled_export_status(&mut self, ui: &mut Ui, path: &Path) -> bool {
+        let name = filename(path);
+        let destination = path.display().to_string();
+        let can_export = self.history.project.duration() > 0;
+        let controls = |ui: &mut Ui| {
+            let retry = ui.add_enabled(can_export, egui::Button::new("Retry same name").small())
+                .on_hover_text(format!("Export to {destination}")).clicked();
+            let choose = ui.add_enabled(can_export, egui::Button::new("Choose new filename…").small())
+                .on_hover_text("Open the export file picker").clicked();
+            (retry, choose)
+        };
+
+        let (retry, choose) = if ui.available_width() < 420.0 {
+            let menu = ui.menu_button("Export cancelled", |ui| {
+                ui.set_max_width((ui.ctx().viewport_rect().width() - 24.0).min(340.0));
+                ui.add(egui::Label::new(&name).wrap()).on_hover_text(&destination);
+                let (retry, choose) = controls(ui);
+                if retry || choose { ui.close(); }
+                (retry, choose)
+            });
+            ui.add(egui::Label::new(RichText::new(name).color(theme::TEXT_DIM)).truncate())
+                .on_hover_text(&destination);
+            menu.inner.unwrap_or_default()
+        } else {
+            let actions = controls(ui);
+            let status = format!("Export cancelled · {name}");
+            ui.add(egui::Label::new(RichText::new(status).color(theme::TEXT_DIM)).truncate())
+                .on_hover_text(destination);
+            actions
+        };
+        if retry && self.prepare_export() {
             self.start_export(path.to_owned(), ui.ctx());
         }
+        choose
     }
 
     fn notice_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -1870,14 +1901,19 @@ impl Workbench {
     }
 
     fn export(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        self.pick_export_destination(frame, ctx, None);
+    }
+
+    fn pick_export_destination(&mut self, frame: &eframe::Frame, ctx: &egui::Context, alternate_for: Option<&Path>) {
         if !self.prepare_export() { return; }
         let projects = cv_core::paths::data_dir();
-        let folder = self.last_export.as_deref().or(self.file.as_deref()).and_then(Path::parent).unwrap_or(&projects);
-        let preferred = self.last_export.clone().unwrap_or_else(|| folder.join(format!("{}.mp4", safe_name(&self.history.project.name))));
+        let previous = alternate_for.or(self.last_export.as_deref());
+        let folder = previous.or(self.file.as_deref()).and_then(Path::parent).unwrap_or(&projects);
+        let preferred = previous.map(Path::to_owned).unwrap_or_else(|| folder.join(format!("{}.mp4", safe_name(&self.history.project.name))));
         let Some(path) = qa_driver::save_file(|| {
             rfd::FileDialog::new().set_parent(frame).set_title("Export MP4")
                 .set_directory(folder).add_filter("MP4 video", &["mp4"])
-                .set_file_name(suggest_output(&preferred, |p| p.exists())).save_file()
+                .set_file_name(suggest_output(&preferred, |p| Some(p) == alternate_for || p.exists())).save_file()
         }) else { return; };
         self.start_export(path, ctx);
     }
@@ -2770,7 +2806,7 @@ mod workbench_tests {
         let mut editor = Workbench::default();
         editor.history.project.color([40; 3], TICKS_PER_SECOND)?;
         let draw = |editor: &mut Workbench, events| {
-            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 110.0));
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 110.0));
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 ui.horizontal(|ui| editor.cancelled_export_status(ui, &path));
             });
@@ -2782,10 +2818,11 @@ mod workbench_tests {
             egui::Shape::Text(text) if shape.clip_rect.contains_rect(text.visual_bounding_rect()) => Some(text),
             _ => None,
         }).collect();
-        let retry = labels.iter().find(|text| text.galley.text() == "Retry export").unwrap();
+        let retry = labels.iter().find(|text| text.galley.text() == "Retry same name").unwrap();
         let at = retry.visual_bounding_rect().center();
-        assert!(labels.iter().any(|text| text.galley.text() == "Export cancelled"));
-        assert!(!labels.iter().any(|text| matches!(text.galley.text(), "Choose new filename…" | "Details")));
+        assert!(labels.iter().any(|text| text.galley.text() == "Export cancelled · original export.mp4"));
+        assert!(labels.iter().any(|text| text.galley.text() == "Choose new filename…"));
+        assert!(!labels.iter().any(|text| text.galley.text() == "Details"));
         let button = |pressed| egui::Event::PointerButton {
             pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
@@ -2803,7 +2840,9 @@ mod workbench_tests {
         let occupied = |p: &Path| ["Game.mp4", "Game (2).mp4"].iter().any(|name| p.ends_with(name));
         assert_eq!(suggest_output(Path::new("Game.mp4"), occupied), "Game (3).mp4");
         assert_eq!(suggest_output(Path::new("Game (2).mp4"), occupied), "Game (3).mp4");
-        assert_eq!(suggest_output(Path::new("Fresh.mp4"), occupied), "Fresh.mp4");
+        let fresh = Path::new("Fresh.mp4");
+        assert_eq!(suggest_output(fresh, occupied), "Fresh.mp4");
+        assert_eq!(suggest_output(fresh, |p| p == fresh || occupied(p)), "Fresh (2).mp4");
     }
 
     #[test]

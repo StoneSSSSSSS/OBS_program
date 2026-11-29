@@ -212,15 +212,16 @@ impl Workbench {
         if duration == 0 && project.cues().is_empty() { return; }
         let at = project.cue_frame_tick(self.displayed_or_playhead());
         let mut action = None;
-        ui.menu_button("Cues", |ui| {
+        ui.menu_button("Cue Markers", |ui| {
             let frames = project.cue_frames().collect::<Vec<_>>();
             let can_add = at.is_some_and(|tick| !frames.iter().any(|(_, frame)| *frame == tick));
-            if ui.add_enabled(can_add, egui::Button::new("Add Cue at Playhead")).clicked() {
+            if ui.add_enabled(can_add, egui::Button::new("Add Cue Marker at Playhead")).clicked() {
                 action = at.map(CueAction::Add);
                 ui.close();
             }
             if project.cues().is_empty() {
-                ui.label("No cues yet");
+                ui.label("No cue markers yet");
+                ui.label("Sound cues are audio clips on the Effects lane.");
             } else {
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
