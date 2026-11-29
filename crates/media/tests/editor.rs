@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use cv_core::editor::{AssetKind, Canvas, Project, SoundRole, Span, TICKS_PER_SECOND};
-use cv_media::editor::{probe, render, thumbnail, RenderControl};
+use cv_media::editor::{probe, render, thumbnail, RenderCancelled, RenderControl};
 use cv_media::mp4::reader::Mp4Reader;
 use std::{fs, path::{Path, PathBuf}};
 
@@ -148,7 +148,7 @@ fn builds_and_publishes_a_native_edit() -> Result<()> {
     let cancelled = work.path().join("cancelled.mp4");
     let control = RenderControl::default();
     control.cancel();
-    assert!(render(&project, &cancelled, &control).is_err());
+    assert!(render(&project, &cancelled, &control).unwrap_err().is::<RenderCancelled>());
     assert!(!cancelled.exists());
     assert_eq!(fs::read_dir(work.path())?.count(), 2);
     Ok(())
@@ -300,9 +300,10 @@ fn imports_mp3_and_renders_a_24_fps_audio_only_edit() -> Result<()> {
 
 #[test]
 #[ignore = "runs and cancels a live native Windows encoder"]
-fn cancels_an_in_flight_encode_without_leaving_a_file() -> Result<()> {
+fn cancels_an_in_flight_encode_and_retries_the_same_destination() -> Result<()> {
     use std::time::{Duration, Instant};
-    let root = fixture_root()?;
+    let root = PathBuf::from(std::env::var_os("CLIPVAULT_DATA_DIR").context("Choose an isolated profile")?);
+    fs::create_dir_all(&root)?;
     let work = tempfile::Builder::new().prefix("native-cancel-").tempdir_in(&root)?;
     let output = work.path().join("cancelled.mp4");
     let untouched = work.path().join("untouched.mp4");
@@ -322,11 +323,26 @@ fn cancels_an_in_flight_encode_without_leaving_a_file() -> Result<()> {
         let error = job.join().expect("encode worker panicked").unwrap_err();
         eprintln!("cancelled an actual native encode at {:.1}%", progress * 100.0);
         assert!(progress > 0.0 && progress < 1.0);
-        assert!(format!("{error:#}").contains("cancelled"));
+        assert!(error.is::<RenderCancelled>(), "{error:#}");
         Ok(())
     })?;
     assert!(!output.exists());
     assert_eq!(fs::read(&untouched)?, b"existing media");
     assert_eq!(fs::read_dir(work.path())?.count(), 1);
+
+    let retry = RenderControl::default();
+    render(&project, &output, &retry)?;
+    retry.cancel();
+    let delivered = fs::read(&output)?;
+    let info = cv_media::probe::probe(&output)?;
+    assert_eq!((info.width, info.height), (1280, 720));
+    assert!((info.duration - 45.0).abs() < 0.05);
+    assert_eq!(retry.progress(), 1.0);
+
+    let collision = render(&project, &output, &RenderControl::default()).unwrap_err();
+    assert!(collision.to_string().contains("This file already exists"));
+    assert_eq!(fs::read(&output)?, delivered);
+    assert_eq!(fs::read(&untouched)?, b"existing media");
+    assert_eq!(fs::read_dir(work.path())?.count(), 2);
     Ok(())
 }

@@ -723,6 +723,7 @@ impl Workbench {
                     let label = format!("Exported {}", filename(&path));
                     ui.add(egui::Label::new(&label).truncate()).on_hover_text(path.display().to_string());
                 }
+                preview::ExportStatus::Cancelled(path) => self.cancelled_export_status(ui, &path),
                 preview::ExportStatus::Failed(error) => {
                     choose_export = ui.small_button("Choose new filename…").clicked();
                     if ui.small_button("Details").clicked() { self.error_details = Some(error.clone()); }
@@ -731,6 +732,15 @@ impl Workbench {
             });
         }
         if choose_export { self.export(frame, ui.ctx()); }
+    }
+
+    fn cancelled_export_status(&mut self, ui: &mut Ui, path: &Path) {
+        let retry = ui.add_enabled(self.history.project.duration() > 0, egui::Button::new("Retry export").small())
+            .on_hover_text(path.display().to_string());
+        ui.add(egui::Label::new(RichText::new("Export cancelled").color(theme::TEXT_DIM)).truncate());
+        if retry.clicked() && self.prepare_export() {
+            self.start_export(path.to_owned(), ui.ctx());
+        }
     }
 
     fn notice_status(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -1837,7 +1847,10 @@ impl Workbench {
         Ok(Some(path))
     }
 
-    fn export(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+    fn prepare_export(&mut self) -> bool {
+        if !self.export.idle() || self.history.project.duration() == 0 {
+            return false;
+        }
         self.pause();
         let project = &self.history.project;
         let pictures = project.shots.iter().filter_map(|shot| match shot.source {
@@ -1851,8 +1864,13 @@ impl Workbench {
             self.dock = Dock::Media;
             self.dock_open = true;
             self.notice = Some(Notice::MissingMedia(id));
-            return;
+            return false;
         }
+        true
+    }
+
+    fn export(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        if !self.prepare_export() { return; }
         let projects = cv_core::paths::data_dir();
         let folder = self.last_export.as_deref().or(self.file.as_deref()).and_then(Path::parent).unwrap_or(&projects);
         let preferred = self.last_export.clone().unwrap_or_else(|| folder.join(format!("{}.mp4", safe_name(&self.history.project.name))));
@@ -1861,6 +1879,10 @@ impl Workbench {
                 .set_directory(folder).add_filter("MP4 video", &["mp4"])
                 .set_file_name(suggest_output(&preferred, |p| p.exists())).save_file()
         }) else { return; };
+        self.start_export(path, ctx);
+    }
+
+    fn start_export(&mut self, path: PathBuf, ctx: &egui::Context) {
         let result = extension(path, "mp4").and_then(|path| {
             self.last_export = Some(path.clone());
             self.export.start(ctx, self.history.project.clone(), path)
@@ -2735,6 +2757,43 @@ mod workbench_tests {
         queue(&mut editor, info);
         assert!(editor.pending_relink.is_none());
         assert_eq!(editor.history.project.asset(id).unwrap().path, received);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_export_shows_retry_and_keeps_a_newly_occupied_destination() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("original export.mp4");
+        std::fs::write(&path, b"another export")?;
+        let ctx = egui::Context::default();
+        let mut editor = Workbench::default();
+        editor.history.project.color([40; 3], TICKS_PER_SECOND)?;
+        let draw = |editor: &mut Workbench, events| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 110.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                ui.horizontal(|ui| editor.cancelled_export_status(ui, &path));
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let output = draw(&mut editor, vec![]);
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if shape.clip_rect.contains_rect(text.visual_bounding_rect()) => Some(text),
+            _ => None,
+        }).collect();
+        let retry = labels.iter().find(|text| text.galley.text() == "Retry export").unwrap();
+        let at = retry.visual_bounding_rect().center();
+        assert!(labels.iter().any(|text| text.galley.text() == "Export cancelled"));
+        assert!(!labels.iter().any(|text| matches!(text.galley.text(), "Choose new filename…" | "Details")));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut editor, vec![egui::Event::PointerMoved(at), button(true)]);
+        draw(&mut editor, vec![button(false)]);
+        assert!(matches!(&editor.notice, Some(Notice::ExportError(error)) if error.contains("This file already exists")));
+        assert_eq!(editor.last_export.as_deref(), Some(path.as_path()));
+        assert!(editor.export.idle());
+        assert_eq!(std::fs::read(&path)?, b"another export");
         Ok(())
     }
 

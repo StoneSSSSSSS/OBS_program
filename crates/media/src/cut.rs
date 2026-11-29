@@ -14,8 +14,20 @@ use crate::probe::{probe_reader, slot_app, AudioTrackInfo, MediaInfo, TrackRole}
 use crate::recorder::{AppIdent, SegmentMeta, TrackMeta};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug)]
+pub(crate) struct CutCancelled;
+
+impl fmt::Display for CutCancelled {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for CutCancelled {}
 
 /// A piece of a source file: `[from_s, to_s)` in the file's presentation time.
 #[derive(Debug, Clone, PartialEq)]
@@ -282,7 +294,7 @@ pub fn cut(sources: &[CutSource], dest: &Path, start_ms: Option<i64>, progress: 
         if i % 256 == 0 {
             if cancel.load(Ordering::SeqCst) {
                 w.abort();
-                bail!("cancelled");
+                return Err(CutCancelled.into());
             }
             progress(i as f32 / total as f32 * 0.97);
         }

@@ -267,3 +267,30 @@ fn final_seek_in_a_short_program_uses_one_bounded_proxy() {
         assert_eq!(opening_span(5 * s, 3 * s, fps), Span { start: 0, end: 5 * s });
     }
 }
+
+#[test]
+fn cancelled_export_keeps_its_destination_and_late_cancel_preserves_results() -> Result<()> {
+    let destination = PathBuf::from("chosen.mp4");
+    for (result, expected) in [
+        (Err(editor::RenderCancelled.into()), "cancelled"),
+        (Ok(()), "saved"),
+        (Err(anyhow::anyhow!("Encoder failed")), "failed"),
+    ] {
+        let (sender, receiver) = mpsc::channel();
+        let worker = Worker { control: Arc::new(RenderControl::default()), result: receiver };
+        let mut export = Export { task: Some((destination.clone(), worker)), completed: None };
+        // The UI can still show Cancel Export after the worker has produced its outcome.
+        assert!(matches!(export.status(), Some(ExportStatus::Running(_, _))));
+        sender.send(result)?;
+        export.cancel();
+        export.poll();
+        assert!(export.idle());
+        match (expected, export.status()) {
+            ("cancelled", Some(ExportStatus::Cancelled(path)))
+            | ("saved", Some(ExportStatus::Saved(path))) => assert_eq!(path, destination),
+            ("failed", Some(ExportStatus::Failed(message))) => assert_eq!(message, "Export: Encoder failed"),
+            _ => panic!("Export did not retain the {expected} result"),
+        }
+    }
+    Ok(())
+}

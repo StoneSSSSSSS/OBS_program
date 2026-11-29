@@ -18,7 +18,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cv_core::editor::{AssetInfo, AssetKind, Canvas, Project, Source, Span, TICKS_PER_SECOND};
 use image::RgbaImage;
 use std::{
-    fs,
+    fmt, fs,
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::{
@@ -167,6 +167,18 @@ pub fn probe(path: &Path) -> Result<AssetInfo> {
     result.with_context(|| format!("Cannot import {}", path.display()))
 }
 
+/// The renderer stopped before publishing in response to a cancellation request.
+#[derive(Debug)]
+pub struct RenderCancelled;
+
+impl fmt::Display for RenderCancelled {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Editor export cancelled")
+    }
+}
+
+impl std::error::Error for RenderCancelled {}
+
 /// Cancellation and normalized progress for one render.
 #[derive(Default)]
 pub struct RenderControl {
@@ -190,7 +202,9 @@ impl RenderControl {
     }
 
     fn check(&self) -> Result<()> {
-        ensure!(!self.cancelled.load(Ordering::Acquire), "Editor export cancelled");
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(RenderCancelled.into());
+        }
         Ok(())
     }
 }
@@ -232,8 +246,13 @@ fn open_video(path: &Path, range: Span, work: &Path, id: u64, control: &RenderCo
                 from_s: range.start as f64 / TICKS_PER_SECOND as f64,
                 to_s: Some(range.end as f64 / TICKS_PER_SECOND as f64),
             };
-            crate::cut::cut(&[source], &flat, None, &mut |_| {}, &control.cancelled)
-                .context("Prepare the recording for Windows media editing")?;
+            crate::cut::cut(&[source], &flat, None, &mut |_| {}, &control.cancelled).map_err(|error| {
+                if error.is::<crate::cut::CutCancelled>() {
+                    RenderCancelled.into()
+                } else {
+                    error.context("Prepare the recording for Windows media editing")
+                }
+            })?;
             let file = storage_file(&flat)?;
             let clip = MediaClip::CreateFromFileAsync(&file)?.get()?;
             select_full_mix(&clip, &flat)?;
@@ -429,8 +448,10 @@ fn render_native(
     };
     let result = operation.GetResults();
     let _ = operation.Close();
-    control.check()?;
-    ensure!(status != AsyncStatus::Canceled, "Editor export cancelled");
+    if status == AsyncStatus::Canceled {
+        control.check()?;
+        bail!("The Windows MP4 encoder stopped unexpectedly");
+    }
     let reason = result.context("Windows MP4 encoding failed")?;
     ensure!(status == AsyncStatus::Completed && reason == TranscodeFailureReason::None,
         "Windows could not encode this composition ({reason:?})");

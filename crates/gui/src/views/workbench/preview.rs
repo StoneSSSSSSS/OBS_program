@@ -583,17 +583,18 @@ fn render_span(span: Span, total: u64, fps: u32) -> Span {
     Span { start, end }
 }
 
+#[derive(Clone)]
 pub(super) enum ExportStatus {
     Running(f32, String),
     Saved(PathBuf),
+    Cancelled(PathBuf),
     Failed(String),
 }
 
 #[derive(Default)]
 pub(super) struct Export {
-    task: Option<Worker<PathBuf>>,
-    completed: Option<Result<PathBuf>>,
-    filename: String,
+    task: Option<(PathBuf, Worker<()>)>,
+    completed: Option<ExportStatus>,
 }
 
 impl Export {
@@ -601,40 +602,43 @@ impl Export {
 
     pub(super) fn idle(&self) -> bool { self.task.is_none() }
 
-    pub(super) fn qa_saved(&mut self, path: PathBuf) { self.completed = Some(Ok(path)); }
+    pub(super) fn qa_saved(&mut self, path: PathBuf) { self.completed = Some(ExportStatus::Saved(path)); }
 
     pub(super) fn clear_result(&mut self) { self.completed = None; }
 
     pub(super) fn start(&mut self, ctx: &egui::Context, project: Project, destination: PathBuf) -> Result<()> {
         self.completed = None;
         ensure_new(&destination)?;
-        self.filename = super::filename(&destination);
-        self.task = Some(Worker::spawn(ctx, "clipvault-editor-export", move |control| {
-            editor::render(&project, &destination, control)?;
-            Ok(destination)
-        })?);
+        let output = destination.clone();
+        let worker = Worker::spawn(ctx, "clipvault-editor-export", move |control| {
+            editor::render(&project, &output, control)
+        })?;
+        self.task = Some((destination, worker));
         Ok(())
     }
 
     pub(super) fn poll(&mut self) {
-        if let Some(result) = self.task.as_ref().and_then(Worker::result) {
-            self.task = None;
-            self.completed = Some(result);
+        if let Some((destination, worker)) = &self.task {
+            if let Some(result) = worker.result() {
+                self.completed = Some(match result {
+                    Ok(()) => ExportStatus::Saved(destination.clone()),
+                    Err(error) if error.is::<editor::RenderCancelled>() => ExportStatus::Cancelled(destination.clone()),
+                    Err(error) => ExportStatus::Failed(format!("Export: {error:#}")),
+                });
+                self.task = None;
+            }
         }
     }
 
     pub(super) fn status(&self) -> Option<ExportStatus> {
-        if let Some(task) = &self.task {
-            return Some(ExportStatus::Running(task.control.progress(), self.filename.clone()));
+        if let Some((destination, worker)) = &self.task {
+            return Some(ExportStatus::Running(worker.control.progress(), super::filename(destination)));
         }
-        self.completed.as_ref().map(|result| match result {
-            Ok(path) => ExportStatus::Saved(path.clone()),
-            Err(error) => ExportStatus::Failed(format!("Export: {error:#}")),
-        })
+        self.completed.clone()
     }
 
     pub(super) fn cancel(&self) {
-        if let Some(task) = &self.task { task.control.cancel(); }
+        if let Some((_, worker)) = &self.task { worker.control.cancel(); }
     }
 }
 
