@@ -1054,9 +1054,11 @@ impl Workbench {
     fn compact_stage_card(&mut self, ui: &mut Ui, accent: Color32) {
         card(ui, |ui| {
             let transport_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            let readout_height = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
             let transcript = self.history.project.captions.iter().any(|cue| cue.overlay.is_none())
-                && ui.available_height() >= 150.0;
-            let height = (ui.available_height() - transport_height * if transcript { 2.0 } else { 1.0 }).max(42.0);
+                && ui.available_height() >= 66.0 + transport_height + readout_height;
+            let caption_height = if transcript { readout_height } else { 0.0 };
+            let height = (ui.available_height() - transport_height - caption_height).max(42.0);
             self.preview_picture(ui, accent, height);
             if transcript { self.caption_readout(ui); }
             ui.horizontal(|ui| {
@@ -1074,6 +1076,10 @@ impl Workbench {
     fn stage_card(&mut self, ui: &mut Ui, accent: Color32) {
         card(ui, |ui| {
             let duration = self.history.project.duration();
+            let has_captions = self.history.project.captions.iter().any(|cue| cue.overlay.is_none());
+            let extended = self.preview_expanded || self.preview_focus;
+            let compact_header = has_captions && !extended && ui.available_height() < 195.0;
+            let mut inline_caption = false;
             ui.horizontal(|ui| {
                 let audio_only = !self.history.project.sounds.is_empty() && self.history.project.visual_duration() == 0;
                 ui.strong(if audio_only { "Preview · Audio only" } else { "Preview" });
@@ -1085,13 +1091,25 @@ impl Workbench {
                         let canvas = self.history.project.canvas;
                         ui.label(theme::small(format!("{}×{}", canvas.width, canvas.height)));
                     }
+                    // Use spare header width in a short monitor to retain the picture and transport.
+                    if compact_header && ui.available_width() >= 124.0 {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.caption_readout(ui));
+                        inline_caption = true;
+                    }
                 });
             });
             let transport = if ui.available_width() < 340.0 { 57.0 } else { 33.0 };
             // Leave the full transport buttons and card margin inside the focused monitor.
             let scrub_height = if self.preview_expanded { 39.0 } else { 0.0 };
-            let transcript = ui.available_height() >= 154.0 && self.history.project.captions.iter().any(|cue| cue.overlay.is_none());
-            let caption_height = if transcript { ui.spacing().interact_size.y + ui.spacing().item_spacing.y } else { 0.0 };
+            let gap = ui.spacing().item_spacing.y;
+            let (readout_height, readout_minimum) = if extended {
+                (ui.spacing().interact_size.y + gap, 154.0)
+            } else {
+                let height = ui.text_style_height(&egui::TextStyle::Body) + gap;
+                (height, 66.0 + transport + height + 5.0)
+            };
+            let transcript = has_captions && !inline_caption && ui.available_height() >= readout_minimum;
+            let caption_height = if transcript { readout_height } else { 0.0 };
             let height = (ui.available_height() - transport - scrub_height - caption_height - 5.0).max(42.0);
             self.preview_picture(ui, accent, height);
             if transcript { self.caption_readout(ui); }
@@ -2645,6 +2663,48 @@ mod workbench_tests {
             } else {
                 assert!(area > 0.0);
                 ordinary = area;
+            }
+        }
+    }
+
+    #[test]
+    fn short_wide_preview_uses_header_space_for_the_caption_without_losing_picture_or_transport() {
+        use cv_core::editor::Span;
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, Color32::LIGHT_BLUE, 1.0);
+        let mut editor = Workbench::default();
+        let end = 8 * TICKS_PER_SECOND;
+        editor.history.project.color([24; 3], end).unwrap();
+        editor.history.project.caption("Entrée libre".into(), Span { start: TICKS_PER_SECOND, end: 3 * TICKS_PER_SECOND }).unwrap();
+        let long = format!("Visita guiada\n{}", "Éléments accesibles · ".repeat(10));
+        editor.history.project.caption(long.clone(), Span { start: 3 * TICKS_PER_SECOND, end }).unwrap();
+        let stage = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(492.0, 187.0));
+        let input = egui::RawInput { screen_rect: Some(stage), ..Default::default() };
+        for (at, expected, elided) in [(2 * TICKS_PER_SECOND, "Entrée libre", false), (3 * TICKS_PER_SECOND, "Visita guiada", true)] {
+            editor.playhead = at;
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                region(ui, "short-preview", stage, |ui| editor.stage_card(ui, Color32::LIGHT_BLUE));
+            });
+            output.textures_delta.clear();
+            let mut caption_y = None;
+            let mut heading_y = None;
+            for shape in &output.shapes {
+                let egui::Shape::Text(text) = &shape.shape else { continue };
+                if text.galley.text().starts_with(expected) {
+                    assert_eq!(text.galley.elided, elided);
+                    assert!(shape.clip_rect.contains_rect(text.visual_bounding_rect()));
+                    caption_y = Some(text.visual_bounding_rect().center().y);
+                }
+                if text.galley.text() == "Preview" {
+                    heading_y = Some(text.visual_bounding_rect().center().y);
+                }
+            }
+            assert!((caption_y.expect("caption readout") - heading_y.expect("preview title")).abs() < 6.0);
+            for control in ["Play", "‹│", "│›", "Expand Preview"] {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == control && shape.clip_rect.contains_rect(text.visual_bounding_rect()))),
+                    "missing or clipped {control}");
             }
         }
     }

@@ -33,8 +33,19 @@ impl Captions {
         if let Some((_, run, line)) = &self.readout {
             ui.horizontal(|ui| {
                 ui.label(crate::theme::small("Caption"));
-                let display = if line.is_empty() { "—" } else { line.as_str() };
-                ui.add(egui::Label::new(display).truncate()).on_hover_text(&run.text);
+                if line.is_empty() {
+                    ui.label("—");
+                } else {
+                    let response = ui.add(egui::Label::new(line).truncate().selectable(false).sense(egui::Sense::click()))
+                        .on_hover_text(&run.text);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &run.text));
+                    egui::Popup::menu(&response).show(|ui| {
+                        ui.set_max_width(ui.ctx().content_rect().width().min(360.0) - 20.0);
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(&run.text).wrap().selectable(true));
+                        });
+                    });
+                }
             });
         }
     }
@@ -163,10 +174,11 @@ impl Workbench {
         let size = ctx.viewport_rect().size();
         let project = &self.history.project;
         let next_span = state.next_caption_span(project);
+        let max_height = (size.y - 42.0).max(170.0);
         egui::Window::new(if project.captions.iter().any(|cue| cue.overlay.is_some()) { "Captions and titles" } else { "Captions" }).id(egui::Id::unique("editor-caption-window"))
             .open(&mut open).collapsible(false).default_width(500.0_f32.min(size.x * 0.88))
-            .default_height(575.0_f32.min((size.y - 60.0).max(170.0)))
-            .max_width((size.x - 24.0).max(150.0)).max_height((size.y - 60.0).max(170.0))
+            .default_height(575.0_f32.min(max_height))
+            .max_width((size.x - 24.0).max(150.0)).max_height(max_height)
             .show(ctx, |ui| {
                 let mut focus_text = false;
                 ui.horizontal_wrapped(|ui| {
@@ -250,25 +262,40 @@ impl Workbench {
                         if !state.message.is_empty() { ui.add(egui::Label::new(&state.message).wrap()); }
                         if !project.captions.is_empty() {
                             ui.separator();
-                            let row_height = ui.spacing().interact_size.y;
-                            let gap = ui.spacing().item_spacing.y;
-                            let max_list_height = 4.0 * (row_height + gap) - gap;
-                            let list_height = ui.available_height().clamp(row_height, max_list_height);
-                            egui::ScrollArea::vertical().id_salt("editor-caption-list")
-                                .min_scrolled_height(0.0).max_height(list_height)
-                                .auto_shrink([false, true]).show(ui, |ui| {
-                                    let mut cues = project.captions.iter().collect::<Vec<_>>();
-                                    cues.sort_by_key(|cue| (cue.range.start, cue.id));
-                                    for cue in cues {
-                                        let kind = if cue.overlay.is_some() { "Title · " } else { "" };
-                                        let name = format!("{}   {kind}{}", precise_clock(cue.range.start), cue.text.lines().next().unwrap_or(""));
-                                        let row = egui::Button::selectable(state.selected == Some(cue.id), &name).truncate();
-                                        if ui.add(row).on_hover_text(&cue.text).clicked() {
-                                            state.select(cue);
-                                            action = Some(Action::Go(cue.range.start));
+                            ui.scope(|ui| {
+                                ui.spacing_mut().scroll.floating = false;
+                                let row_height = ui.spacing().interact_size.y;
+                                let gap = ui.spacing().item_spacing.y;
+                                let available = ui.available_height();
+                                let rows = ((available + gap) / (row_height + gap))
+                                    .floor().clamp(1.0, 4.0) as usize;
+                                if available < row_height {
+                                    // The outer scroll area reveals the list when even one row cannot fit.
+                                    ui.add_space(available.max(0.0));
+                                }
+                                let list_height = rows as f32 * (row_height + gap) - gap;
+                                let bar = if project.captions.len() > rows {
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                                } else {
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                                };
+                                egui::ScrollArea::vertical().id_salt("editor-caption-list")
+                                    .min_scrolled_height(0.0).max_height(list_height)
+                                    .scroll_bar_visibility(bar)
+                                    .auto_shrink([false, true]).show(ui, |ui| {
+                                        let mut cues = project.captions.iter().collect::<Vec<_>>();
+                                        cues.sort_by_key(|cue| (cue.range.start, cue.id));
+                                        for cue in cues {
+                                            let kind = if cue.overlay.is_some() { "Title · " } else { "" };
+                                            let name = format!("{}   {kind}{}", precise_clock(cue.range.start), cue.text.lines().next().unwrap_or(""));
+                                            let row = egui::Button::selectable(state.selected == Some(cue.id), &name).truncate();
+                                            if ui.add_sized([ui.available_width(), row_height], row).on_hover_text(&cue.text).clicked() {
+                                                state.select(cue);
+                                                action = Some(Action::Go(cue.range.start));
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                            });
                         }
                         if let Some(style) = state.overlay {
                             let range = Span { start: ticks(state.start), end: ticks(state.end) };
@@ -389,6 +416,46 @@ mod tests {
                     let rect = row.rect().translate(text.pos.to_vec2());
                     screen.contains_rect(rect) && shape.clip_rect.contains_rect(rect)
                 }), "{name} is missing or clipped at {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resting_cue_list_only_shows_complete_rows_at_museum_and_compact_sizes() {
+        for size in [egui::vec2(880.0, 560.0), egui::vec2(690.0, 500.0), egui::vec2(360.0, 500.0)] {
+            let context = egui::Context::default();
+            crate::theme::install_fonts(&context);
+            crate::theme::apply(&context, egui::Color32::LIGHT_BLUE, 1.0);
+            let mut editor = Workbench::default();
+            let s = TICKS_PER_SECOND;
+            let project = &mut editor.history.project;
+            project.caption("Entrée libre".into(), Span { start: s, end: 3 * s }).unwrap();
+            project.caption("Visita guiada".into(), Span { start: 3 * s, end: 5 * s }).unwrap();
+            project.timed_text("Museum Screening".into(), Span { start: 56 * s / 10, end: 72 * s / 10 }, Some(OverlayStyle::default())).unwrap();
+            editor.captions.open = true;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut shapes = Vec::new();
+            for _ in 0..5 {
+                let mut output = context.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    editor.caption_window_with(ui.ctx(), |_| None);
+                });
+                output.textures_delta.clear();
+                shapes = output.shapes;
+            }
+            let mut visible = 0;
+            for shape in &shapes {
+                let egui::Shape::Text(text) = &shape.shape else { continue };
+                if !text.galley.text().starts_with("00:0") { continue; }
+                let bounds = text.visual_bounding_rect();
+                let clip = shape.clip_rect.intersect(screen);
+                if !clip.intersects(bounds) { continue; }
+                assert!(clip.contains_rect(bounds), "clipped {:?} at {size:?}", text.galley.text());
+                visible += 1;
+            }
+            if size.y >= 560.0 {
+                assert_eq!(visible, 3, "expected the title and both subtitles at {size:?}");
+            } else if size.x >= 690.0 {
+                assert!(visible >= 1, "expected at least one complete cue at {size:?}");
             }
         }
     }
