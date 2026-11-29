@@ -128,3 +128,116 @@ fn muxer_hourly_roll_preserves_video_and_straddling_audio() -> Result<()> {
     }
     Ok(())
 }
+
+const ROLLOVER_CHILD_PROFILE: &str = "CLIPVAULT_TEST_ROLLOVER_CHILD_PROFILE";
+
+#[test]
+fn muxer_status_stays_active_during_rollover_and_clears_on_failure_or_stop() -> Result<()> {
+    // The recorder also writes waveform files. Keep those writes isolated without
+    // changing the process-wide profile used by other parallel tests.
+    let Some(child_profile) = std::env::var_os(ROLLOVER_CHILD_PROFILE) else {
+        let temp = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "recorder::rollover_test::muxer_status_stays_active_during_rollover_and_clears_on_failure_or_stop", "--nocapture"])
+            .env(ROLLOVER_CHILD_PROFILE, temp.path())
+            .env("CLIPVAULT_DATA_DIR", temp.path())
+            .output()?;
+        ensure!(output.status.success(),
+            "Isolated muxer status test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return Ok(());
+    };
+    let root = PathBuf::from(child_profile);
+    ensure!(cv_core::paths::data_dir() == root);
+
+    let (mut muxer, _) = status_muxer(root.join("healthy"));
+    write_status_gop(&mut muxer, 0)?;
+    let first = muxer.sh.status.lock().clone();
+    write_status_gop(&mut muxer, 1)?;
+    let second = muxer.sh.status.lock().clone();
+    ensure!(first.path != second.path && second.path.is_some());
+    ensure!(first.written_until_ms == second.segment_start_ms);
+    ensure!(second.written_until_ms == second.segment_start_ms + 1_000);
+    let shared = muxer.sh.clone();
+    let (send, receive) = bounded(1);
+    send.send(MuxMsg::Stop)?;
+    muxer.run(receive);
+    ensure!(shared.status.lock().path.is_none(), "Stopping left a live recording path");
+    for status in [&first, &second] {
+        let path = status.path.as_deref().context("Missing recorded file")?;
+        let reader = Mp4Reader::open(path)?;
+        let video = reader.video().context("Missing video track")?;
+        let samples = reader.samples(video, 0, VIDEO_SCALE)?;
+        ensure!(samples.len() == 20 && samples[0].dts == 0 && samples[19].end() == VIDEO_SCALE);
+        ensure!(samples.windows(2).all(|pair| pair[0].end() == pair[1].dts));
+    }
+
+    let (mut muxer, _) = status_muxer(root.join("handoff"));
+    write_status_gop(&mut muxer, 0)?;
+    let before = muxer.sh.status.lock().clone();
+    // Observe the exact point after closing the old file and before the
+    // replacement file opens. No thread timing or capture device is involved.
+    let closed = muxer.seg.take().context("Missing segment for rollover")?;
+    muxer.finish_segment(closed);
+    let during = muxer.sh.status.lock().clone();
+    ensure!(during.path == before.path, "Finalizing during rollover cleared the active path");
+    ensure!(during.segment_start_ms == before.segment_start_ms && during.written_until_ms == before.written_until_ms);
+    ensure!(file_span(during.path.as_deref().context("Missing prior segment")?)? == (before.segment_start_ms, 1.0));
+
+    let (mut muxer, events) = status_muxer(root.join("failure"));
+    write_status_gop(&mut muxer, 0)?;
+    let written_before_failure = muxer.sh.status.lock().written_until_ms;
+    let blocked_folder = root.join("existing-file");
+    std::fs::write(&blocked_folder, b"Cannot open a new segment beneath a file")?;
+    muxer.sh.cfg.lock().folder = blocked_folder;
+    muxer.gops.extend([status_gop(muxer.sh.epoch.hns, 1), status_gop(muxer.sh.epoch.hns, 2)]);
+    muxer.watermark = 2 * AUDIO_SCALE as i64;
+    muxer.write_ready(false);
+    let failed = muxer.sh.status.lock().clone();
+    ensure!(failed.path.is_none(), "A genuine segment-open failure left a stale active path");
+    ensure!(failed.written_until_ms == written_before_failure, "Reported durable progress past the failed rollover");
+    ensure!(muxer.seg.is_none() && muxer.retry_at.is_some());
+    ensure!(events.try_iter().any(|event| matches!(event, RecEvent::Warning(message) if message.starts_with("Recording write failed:"))));
+    Ok(())
+}
+
+fn status_muxer(folder: PathBuf) -> (Muxer, Receiver<RecEvent>) {
+    let (events, receive) = unbounded();
+    let muxer = Muxer::new(Arc::new(Shared {
+        cfg: Mutex::new(RecorderConfig {
+            folder,
+            segment_secs: 1,
+            fps: 20,
+            mic: None,
+            record_apps: false,
+            ..Default::default()
+        }),
+        window_test: None,
+        status: Mutex::new(RecorderStatus { running: true, ..Default::default() }),
+        stop: AtomicBool::new(false),
+        force_key: AtomicBool::new(false),
+        epoch: Epoch::now(),
+        events,
+    }));
+    (muxer, receive)
+}
+
+fn status_gop(epoch_hns: i64, elapsed: i64) -> Gop {
+    let start = epoch_hns + elapsed * HNS_PER_S as i64;
+    let packets = (0..20).map(|frame| VideoPacket {
+        time_hns: start + frame * (HNS_PER_S as i64 / 20),
+        data: vec![0, 0, 0, 2, if frame == 0 { 0x65 } else { 0x41 }, frame as u8],
+        key: frame == 0,
+        sps: (frame == 0).then(|| vec![0x67, 0x64, 0, 0x1f]),
+        pps: (frame == 0).then(|| vec![0x68, 0xee, 0x3c, 0x80]),
+        width: 16,
+        height: 16,
+    }).collect();
+    Gop { start, packets }
+}
+
+fn write_status_gop(muxer: &mut Muxer, elapsed: i64) -> Result<()> {
+    let gop = status_gop(muxer.sh.epoch.hns, elapsed);
+    let end = gop.start + HNS_PER_S as i64;
+    muxer.write_gop(gop, end)
+}

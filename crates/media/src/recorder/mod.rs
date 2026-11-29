@@ -464,6 +464,7 @@ impl Muxer {
         if let Some(seg) = self.seg.take() {
             self.finish_segment(seg);
         }
+        self.sh.status.lock().path = None;
     }
 
     fn frame_pos(&self, hns: i64) -> i64 {
@@ -521,6 +522,7 @@ impl Muxer {
                 if let Some(seg) = self.seg.take() {
                     self.finish_segment(seg);
                 }
+                self.sh.status.lock().path = None;
             } else {
                 self.retry_at = None;
             }
@@ -559,6 +561,7 @@ impl Muxer {
                 if seg.end_hns == gop.start {
                     continuous_start = Some(seg.start_ms + (gop.start - seg.start_hns) / 10_000);
                 }
+                // Keep the last readable segment in status until the next file opens.
                 self.finish_segment(seg);
             }
             // Assignments that took effect before this file starts go in its header.
@@ -746,7 +749,6 @@ impl Muxer {
             }
             Err(e) => tracing::error!("closing {}: {e:#}", path.display()),
         }
-        self.sh.status.lock().path = None;
     }
 }
 
