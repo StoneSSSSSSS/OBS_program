@@ -111,6 +111,19 @@ pub(super) struct Inspector {
     owns_wheel_scroll: bool,
 }
 
+impl Inspector {
+    pub(super) fn keep_audition_gain(&mut self, id: cv_core::editor::Id, gain: f64, revision: u64) {
+        if self.selection != Some(Selection::Sound(id)) { return; }
+        if let Some(Properties::Sound { gain: original, .. }) = &mut self.original {
+            *original = gain;
+        }
+        if let Some(Properties::Sound { gain: edited, .. }) = &mut self.properties {
+            *edited = gain;
+        }
+        self.revision = Some(revision);
+    }
+}
+
 impl Workbench {
     pub(super) fn inspector(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -205,10 +218,32 @@ impl Workbench {
         if sound_selected {
             let previous = state.sound_tab;
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 5.0;
                 ui.selectable_value(&mut state.sound_tab, SoundTab::Mix, "Mix")
                     .on_hover_text("Lane, placement, gain and fades");
                 ui.selectable_value(&mut state.sound_tab, SoundTab::Timing, "Timing")
                     .on_hover_text("Source In, Source Out and exact playhead trims");
+                if let (SoundTab::Mix, Some(Selection::Sound(id)),
+                    Some(Properties::Sound { role: SoundRole::Music, .. }),
+                    Some(Properties::Sound { gain, .. })) =
+                    (state.sound_tab, self.selected, &state.original, &state.properties)
+                {
+                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    let available = ui.available_rect_before_wrap().width() - 2.0 * ui.spacing().button_padding.x;
+                    let label = ui.fonts_mut(|fonts| ["Compare Gain…", "Compare…"].into_iter().find(|label| {
+                        fonts.layout_no_wrap((*label).to_owned(), font.clone(), theme::TEXT).size().x + 1.0 <= available
+                    })).unwrap_or("A/B");
+                    let compare = ui.small_button(label);
+                    compare.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Compare Gain…"));
+                    if compare
+                        .on_hover_text("Loop a short passage to compare two music gains").clicked()
+                    {
+                        if let Err(error) = self.begin_music_audition(id, *gain) {
+                            state.validation_error = Some(format!("{error:#}"));
+                        }
+                    }
+                }
                 if state.sound_tab == SoundTab::Timing && ui.available_rect_before_wrap().width() > 86.0 { click_to_type_hint(ui); }
             });
             if state.sound_tab != previous {
@@ -249,7 +284,7 @@ impl Workbench {
             });
         state.scroll_offset = scroll.state.clamped_offset().y;
         let enter = self.selected.is_some() && state.properties != state.original && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if apply || enter {
+        if self.music_audition.is_none() && (apply || enter) {
             self.notice = None;
             if let (Some(selection), Some(values)) = (self.selected, state.properties.as_ref()) {
                 if state.original.as_ref() != Some(values) {

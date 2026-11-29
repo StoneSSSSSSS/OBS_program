@@ -35,7 +35,7 @@ static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 mod tests;
 
-struct Worker<T> {
+pub(super) struct Worker<T> {
     control: Arc<RenderControl>,
     result: Receiver<Result<T>>,
 }
@@ -53,7 +53,7 @@ impl<T: Send + 'static> Worker<T> {
         Ok(Self { control, result })
     }
 
-    fn result(&self) -> Option<Result<T>> {
+    pub(super) fn result(&self) -> Option<Result<T>> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -659,6 +659,22 @@ impl Export {
     pub(super) fn cancel(&self) {
         if let Some((_, worker)) = &self.task { worker.control.cancel(); }
     }
+}
+
+pub(super) fn render_audition(ctx: &egui::Context, project: Project) -> Result<Worker<Arc<EditorSegment>>> {
+    Worker::spawn(ctx, "clipvault-editor-audition", move |control| {
+        let folder = cv_core::paths::data_dir().join("editor-preview").join("gain-audition");
+        fs::create_dir_all(&folder)?;
+        let end = project.duration();
+        let proxy = Arc::new(EditorSegment {
+            span: Span { start: 0, end },
+            render_start: 0,
+            project_end: end,
+            path: unique_output(&folder, "mp4"),
+        });
+        editor::render(&project, &proxy.path, control)?;
+        Ok(proxy)
+    })
 }
 
 fn unique_output(folder: &Path, ext: &str) -> PathBuf {

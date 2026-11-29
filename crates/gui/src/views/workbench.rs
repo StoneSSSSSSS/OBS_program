@@ -3,6 +3,7 @@ mod availability;
 mod bin_lanes;
 mod captions;
 mod inspector;
+mod music_audition;
 mod portable;
 mod preview;
 mod recovery;
@@ -257,6 +258,7 @@ pub struct Workbench {
     bin_lanes: bin_lanes::BinLanes,
     timeline: timeline::Timeline,
     inspector: inspector::Inspector,
+    music_audition: Option<music_audition::Audition>,
     playhead: u64,
     preview: preview::Preview,
     export: preview::Export,
@@ -300,6 +302,7 @@ impl Default for Workbench {
             bin_lanes: bin_lanes::BinLanes::default(),
             timeline: timeline::Timeline::default(),
             inspector: inspector::Inspector::default(),
+            music_audition: None,
             playhead: 0,
             preview: preview::Preview::default(),
             export: preview::Export::default(),
@@ -373,6 +376,7 @@ impl Workbench {
 
     pub fn leave(&mut self) {
         self.preview_text_focused = false;
+        self.music_audition = None;
         self.pause();
         self.timeline.suspend_waveforms();
         self.title_monitor.clear();
@@ -418,6 +422,7 @@ impl Workbench {
             return false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.music_audition = None;
         self.pause();
         self.tab = Tab::Workbench;
         if !matches!(self.replace, Some(Replace::Close)) {
@@ -487,6 +492,7 @@ impl Workbench {
         self.relink_prompt(ui.ctx(), frame);
         self.generator_prompt(ui.ctx());
         self.caption_window(ui.ctx(), frame);
+        self.music_audition_prompt(ui.ctx());
         // egui can surrender text focus before drawing the frame that receives Escape.
         self.preview_text_focused = self.preview_focus && ui.ctx().text_edit_focused();
         if self.generator.is_none() && !self.captions.open { self.title_monitor.clear(); }
@@ -496,7 +502,7 @@ impl Workbench {
         if !self.preview_focus || self.waveform_open() { return; }
         let dialog_open = self.seek_input.is_some() || self.error_details.is_some()
             || self.replace.is_some() || self.pending_relink.is_some()
-            || self.generator.is_some() || self.captions.open;
+            || self.generator.is_some() || self.music_audition.is_some() || self.captions.open;
         if dialog_open || self.preview_text_focused || ctx.text_edit_focused()
             || egui::Popup::is_any_open(ctx) || ctx.memory(|memory| memory.top_modal_layer().is_some())
         {
@@ -1729,6 +1735,7 @@ impl Workbench {
 
     fn changed(&mut self, ctx: &egui::Context) {
         self.notice = None;
+        self.music_audition = None;
         self.track_unsaved(ctx);
         self.revision = self.revision.wrapping_add(1);
         let project = &self.history.project;
@@ -1803,6 +1810,7 @@ impl Workbench {
         self.relink_task = None;
         self.pending_relink = None;
         self.inspector = inspector::Inspector::default();
+        self.music_audition = None;
         self.captions = captions::Captions::default();
         self.seek_input = None;
         self.error_details = None;
@@ -2014,7 +2022,7 @@ impl Workbench {
 
     fn shortcuts(&mut self, ui: &Ui, frame: &eframe::Frame) {
         if self.replace.is_some() || self.pending_relink.is_some()
-            || self.generator.is_some() || self.captions.open || ui.ctx().egui_wants_keyboard_input() {
+            || self.generator.is_some() || self.music_audition.is_some() || self.captions.open || ui.ctx().egui_wants_keyboard_input() {
             return;
         }
         use egui::Modifiers;
