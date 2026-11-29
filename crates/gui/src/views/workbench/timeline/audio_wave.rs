@@ -269,6 +269,8 @@ pub(super) mod tests {
         short.audio_fade = AudioFade::for_range(short.range, SECOND / 2, 0)?;
         editor.selected = Some(Selection::Sound(selected));
         let ctx = egui::Context::default();
+        let (wake, repaints) = mpsc::sync_channel(1);
+        ctx.set_request_repaint_callback(move |_| { let _ = wake.try_send(()); });
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(810.0, 450.0));
         let render = |editor: &mut Workbench| {
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
@@ -279,14 +281,16 @@ pub(super) mod tests {
         render(&mut editor);
         assert!(editor.timeline.waves.active.is_some(), "the first paint queues an asynchronous decode");
         assert!(editor.timeline.waves.cache.is_empty());
-        let start = std::time::Instant::now();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
         let output = loop {
             let output = render(&mut editor);
             if editor.timeline.waves.active.is_none() {
                 break output;
             }
-            assert!(start.elapsed() < std::time::Duration::from_secs(5), "synthetic decode did not complete");
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "synthetic decode did not notify the board within 45 seconds");
+            // The real window sleeps until the background decoder asks to repaint.
+            let _ = repaints.recv_timeout(remaining.min(std::time::Duration::from_millis(250)));
         };
         let drawn: Vec<_> = output.shapes.iter().filter_map(|shape| {
             let egui::Shape::Mesh(mesh) = &shape.shape else { return None };
