@@ -15,6 +15,16 @@ pub(crate) struct Wiki {
     linked_topic: Option<usize>,
 }
 
+const CAPTION_GUIDE: &str = "Add timed captions or import subtitles";
+
+impl Wiki {
+    pub(super) fn open_caption_guide(&mut self) {
+        self.query = CAPTION_GUIDE.into();
+        self.section = None;
+        self.last_search = None;
+    }
+}
+
 const BEAT_CUT: &str = "Cut to a title on a beat or crossfade two sounds";
 const MUSIC_CUE: &str = "Find a music accent and mark a cue";
 const TITLE_OVERLAY: &str = "Overlay a title on footage or a still";
@@ -24,6 +34,9 @@ fn related_guides(title: &str) -> &'static [&'static str] {
         BEAT_CUT => &[MUSIC_CUE, TITLE_OVERLAY],
         MUSIC_CUE => &[BEAT_CUT, TITLE_OVERLAY],
         TITLE_OVERLAY => &[MUSIC_CUE, BEAT_CUT],
+        "Mix narration and music" => &["Export a second version", "Place repeated sound effects"],
+        "Export a second version" => &["Mix narration and music", "Save, reopen and move a project"],
+        "Place repeated sound effects" => &["Set the duration of a still image", "Mix narration and music"],
         "Cut a highlight and its replay" => &[
             "Set a custom canvas size", "Make a portrait or square montage",
             "Keep or mute the original camera audio", "Save, reopen and move a project",
@@ -78,8 +91,8 @@ const GUIDES: &[Guide] = &[
     Guide { section: "Timeline", title: "Reorder shots and revise a cut", terms: "place move chapter card title card shot to beginning end front first last earlier later reorder rearrange duplicate copy bookend both ends undo redo client revision version save as preview selected short truncated name",
         intro: "Each timeline occurrence has its own trims and volume, even when two shots use the same source.",
         steps: &["Use Project → Save Project As… to start a named revision of an existing edit.",
-        "To keep a closing title at both ends, select it on the Video lane and choose Place Shot → Duplicate at Beginning. The opening copy is selected for editing. Duplicate at End puts a copy at the other end, and Duplicate inserts a copy directly after the selection.",
-        "Use Place Shot → Move to Beginning or Move to End to move the selected shot in one step. Move Earlier and Move Later shift it by one position. Undo reverses a placement in one step.",
+        "To keep a closing title at both ends, select it on the Video lane and choose Move or Copy → Duplicate at Beginning. The opening copy is selected for editing. Duplicate at End puts a copy at the other end, and Duplicate inserts a copy directly after the selection.",
+        "Use Move or Copy → Move to Beginning or Move to End to move the selected shot in one step. Move Earlier and Move Later shift it by one position. Undo reverses a placement in one step.",
         "Click once to select a shot and keep your playhead position. Double-click the shot or choose Preview Shot to jump to its first picture. In the compact Timeline, Preview Shot is in View. The Video lane numbers shots in order. Use that number to distinguish copies with identical text. Hover over a shot or the item picker to read its full name.",
         "For an exact trim, enter Duration for a title, color or still, or Source Out for a video. Press Enter to apply the value, or click Apply Changes after leaving the field. Undo restores the previous length.",
         "Save the revision and reopen it to check the order before exporting."] },
@@ -102,10 +115,11 @@ const GUIDES: &[Guide] = &[
         "You can also enter Source Out in Timing and choose Apply Changes. If the picture ends at 12 s, a sound that starts on the timeline at 2 s and uses Source In 1 s needs Source Out 11 s. Check the Preview clock for the new movie length.",
         "Press Space to hear the mix and check the ending. Allow playback to prepare after an edit. Click the Preview clock and choose Last frame to check the final exported picture.",
         "The Editor asks Windows for an unprocessed audio stream so you can monitor the mix directly. When the device supports only ordinary shared playback, its usual sound processing applies.",
+        "To compare alternate music levels, listen to the same music-only section in both versions. A change from 25% to 12.5% halves the music amplitude. Save each edit under its own name before exporting.",
         "For ducking, split the music at the start and end of the narration and lower the middle piece. Sound splits use the exact playhead time. Picture splits use the nearest project frame."] },
     Guide { section: "Sound", title: "Place repeated sound effects", terms: "foley knocks footsteps sound design cue effects sfx beats audio snip repeat delayed delay timing offset silent silence tail ending credits half volume quiet quieter loud level gain percentage",
         intro: "Independent cues let one sound play at several points with a different level each time.",
-        steps: &["Import the cue and select it in the Media Bin. Choose Go to on the timeline and enter the first entrance time. In a compact window use View → Go to time…. Select Effects and choose Add at the displayed time, or drag the source onto the Effects lane. The arrow beside Add offers Start at 00:00.",
+        steps: &["Import the cue and select it in the Media Bin. Choose Go to time… on the timeline and enter the first entrance time. In a compact window use View → Go to time…. Select Effects and choose Add at the displayed time, or drag the source onto the Effects lane. The arrow beside Add offers Start at 00:00.",
         "Duplicate the cue for each additional entrance. In Mix set Start on Timeline, then choose Apply Changes or press Enter.",
         "Set Gain in Mix to 50% for half volume on an individual occurrence. Apply Changes, then preview. Source Out in Timing trims the cue itself before the credits.",
         "For a silent tail, keep the picture running after the last effect. Select the video and choose Camera audio in the Inspector to mute its Gain. Hover over a short effect to see its full filename and timing, or zoom in for a longer label. Preview the final seconds. Audio extending beyond the last picture adds time on a black background."] },
@@ -122,6 +136,11 @@ const GUIDES: &[Guide] = &[
         "Use Zoom In and Pan to examine an accent. Click the waveform to move to the nearest project frame. Use Previous Frame, Next Frame or Play to check the timing. Fit Clip shows the whole occurrence again.",
         "Choose Add Cue to mark the playhead. Remove Cue erases a cue at the current frame. Back to Timeline or Escape restores the picture workspace.",
         "Click an amber marker on the timeline ruler to jump to that cue. The Cues menu also lets you jump to, add or remove a cue. Cues have their own Undo and save with the project."] },
+    Guide { section: "Pictures", title: "Set the duration of a still image", terms: "hold last image photo duration length timing exact seconds frames make longer shorten lengthen landscape still",
+        intro: "Each occurrence of a photo or other still has its own length on the Video lane.",
+        steps: &["Click the still on the Video lane, then choose Timing in the Inspector. Click the Duration value, press Ctrl+A and enter the number of seconds. Press Enter to apply.",
+        "For an exact number of pictures, open the Seconds menu, choose Frames, and enter the count. The still holds for that many project frames before the next shot begins.",
+        "To leave silence after a sound effect, keep the still on screen until the desired end and trim the sound earlier. Click the playback clock and choose Last frame to check the ending."] },
     Guide { section: "Pictures", title: "Make a portrait or square montage", terms: "vertical portrait horizontal landscape aspect 9:16 16:9 square canvas resolution still photo montage social fit fill crop reframe zoom in focus subject keep right-side detail scoreboard left right top bottom edges framing letterbox letterboxing black bars pillarbox border fps frame rate exact duration length seconds hold last timing image long",
         intro: "Choose the output shape first so you can check how landscape footage and portrait stills fit inside it.",
         steps: &["Open Inspector. When no timeline item is selected, it shows Project Settings. With a shot selected, expand Project Settings in the Inspector. Choose a portrait or square Canvas, then Apply Project Settings. The 1080 × 1920 portrait preset is full HD. To set the output frame rate, open the fps button above Preview and choose a rate, such as 24 fps. Add pictures and videos in viewing order.",
@@ -144,7 +163,7 @@ const GUIDES: &[Guide] = &[
         steps: &["Select a sound occurrence or a video shot with audio. In the Inspector, choose Mix for a sound or Camera audio for a video. Set Fade in or Fade out in seconds.",
         "Choose Apply Changes and play across the boundary. Set a fade back to zero to remove it.",
         "Splitting a sound during a fade preserves the level on both sides of the cut."] },
-    Guide { section: "Pictures", title: "Add timed captions or import subtitles", terms: "bilingual multilingual subtitle subtitles caption captions accessibility srt subrip transcript closed open burned burn cue boundaries text position bottom top background frame counter scoreboard legible keep visible size font larger bigger unicode utf-8 utf-16 encoding accents accented characters bom ansi",
+    Guide { section: "Pictures", title: CAPTION_GUIDE, terms: "readable readability legibility legible bilingual multilingual subtitle subtitles caption captions accessibility srt subrip transcript closed open burned burn cue boundaries text position bottom top background frame counter scoreboard legible keep visible size font larger bigger unicode utf-8 utf-16 encoding accents accented characters bom ansi",
         intro: "Time a subtitle to speech, burn it into the shared MP4, or save a separate SubRip file.",
         steps: &["Open Captions… and choose New at Playhead. Enter Caption text. Press Enter within the text box for a second language on a new line. Click a time, use Ctrl+A and type seconds or minutes:seconds, then press Enter. Choose Add Caption.",
         "The Caption readout below Preview shows the current wording at interface text size. Hover over it to read each line. The Captions lane shows each cue below the time ruler. Click a cue to see the first picture at or after its start. Click its right edge for the first picture at or after its exclusive end. At 25 fps a cue ending at 5.500 s disappears at frame time 5.520 s. A cue ending with the movie holds on the last picture when you seek to the end. Double-click a cue to edit its text and times, then choose Save Caption.",
@@ -159,7 +178,7 @@ const GUIDES: &[Guide] = &[
         "Choose Export MP4… for a movie with visible credits. For a separate subtitle file, open Captions… and choose Export SRT…."] },
     Guide { section: "Timeline", title: "Keyboard shortcuts and a larger preview", terms: "keys keyboard hotkeys shortcuts shortcut play pause step nudge enlarge expand restore save undo bigger monitor focus preview preparing playback",
         intro: "Use these shortcuts when editing in the Workbench.",
-        steps: &["Choose Go to on the timeline, View → Go to time… in a small window, or click the playback clock. Type seconds or minutes:seconds and press Enter. Last frame jumps to the start of the final picture. End (exclusive) jumps to the instant after the movie while holding that same picture. Project frame numbers in the playback clock start at 1. Space plays or pauses. Comma steps back one frame and period steps forward. S splits the selected item and Delete removes it.",
+        steps: &["Choose Go to time… on the timeline, View → Go to time… in a small window, or click the playback clock. Type seconds or minutes:seconds and press Enter. Last frame jumps to the start of the final picture. End (exclusive) jumps to the instant after the movie while holding that same picture. Project frame numbers in the playback clock start at 1. Space plays or pauses. Comma steps back one frame and period steps forward. S splits the selected item and Delete removes it.",
         "When Play shows Preparing…, ClipVault is preparing the picture and sound. Click Preparing… or press Space to cancel. Ctrl+Z undoes and Ctrl+Y redoes. Ctrl+I imports media. Ctrl+O opens a project, Ctrl+S saves, and Ctrl+Shift+S saves a new version.",
         "Choose Expand Preview above the picture for a larger monitor. The small thumbnail also expands when clicked. On a short window the expanded monitor keeps frame controls and the scrub bar together. For a portrait edit with room for tools beside the picture, choose Focus Preview to watch at full height. Exit Focus or Esc brings back the timeline and Inspector. Esc first dismisses an open menu or dialog, or leaves the active text field. Restore Preview returns to the editing overview."] },
     Guide { section: "Pictures", title: TITLE_OVERLAY, terms: "title overlay text over photo lower third superimpose typography large small center position headline opening text wrap wrapping live preview headline wraps transparent remove black box background backing",
@@ -440,15 +459,17 @@ mod tests {
             ("check camera change", "Check a cut between camera angles"),
             ("highlight replay", "Cut a highlight and its replay"),
             ("right-side detail", "Make a portrait or square montage"),
-            ("exact still duration 2.25 seconds", "Make a portrait or square montage"),
-            ("how do I set a still to 7.83 seconds", "Make a portrait or square montage"),
-            ("how can I make the last still hold for 3.25 seconds?", "Make a portrait or square montage"),
-            ("make the last image 4.2s long", "Make a portrait or square montage"),
+            ("exact still duration 2.25 seconds", "Set the duration of a still image"),
+            ("how do I set a still to 7.83 seconds", "Set the duration of a still image"),
+            ("how can I make the last still hold for 3.25 seconds?", "Set the duration of a still image"),
+            ("make the last image 4.2s long", "Set the duration of a still image"),
+            ("still duration", "Set the duration of a still image"),
             ("portrait 24fps", "Make a portrait or square montage"),
             ("custom canvas width 640 360", "Set a custom canvas size"),
             ("focus preview", "Keyboard shortcuts and a larger preview"),
             ("preparing playback", "Keyboard shortcuts and a larger preview"),
             ("vertical video keep scoreboard visible", "Make a portrait or square montage"),
+            ("readable captions", CAPTION_GUIDE),
             ("caption size", "Add timed captions or import subtitles"),
             ("larger subtitles", "Add timed captions or import subtitles"),
             ("UTF-8", "Add timed captions or import subtitles"),

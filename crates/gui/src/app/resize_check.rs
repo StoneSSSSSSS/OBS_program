@@ -157,13 +157,13 @@ fn require_visible(
     let mut occluded = false;
     for (index, line) in lines.iter().enumerate() {
         let label = line.label.trim();
-        if if expected.ends_with(' ') {
-            !label.starts_with(expected)
-        } else {
-            label != expected
-        } {
-            continue;
-        }
+        let matches = match expected {
+            "‹│" => matches!(label, "‹│" | "Previous Frame"),
+            "│›" => matches!(label, "│›" | "Next Frame"),
+            prefix if prefix.ends_with(' ') => label.starts_with(prefix),
+            text => label == text,
+        };
+        if !matches { continue; }
         found = true;
         let visible = line.visible();
         if visible.width() >= 3.0
@@ -242,7 +242,7 @@ fn inspect(
             "workbench" | "workbench_preview" => &["Project", "Import Media…", "Export MP4…"],
             "workbench_wiki" => &["All topics", "Clear"],
             "workbench_short_preview" => &["Play", "‹│", "│›"],
-            "workbench_short_timeline" => &["Edit", "Place Shot", "View"],
+            "workbench_short_timeline" => &["Edit", "Move or Copy", "View"],
             "workbench_short_inspector" => &["Inspector", "Apply Changes"],
             "workbench_short_bin" | "workbench_short_bin_saved" | "workbench_short_bin_stack" => &["Add at ", "Relink Media…", "Synthetic cue.wav"],
             "workbench_short_captions" => &["Edit", "View", "Captions", "Video"],
@@ -258,7 +258,7 @@ fn inspect(
             }
             require_preview_geometry(ctx, 85.0, 150.0, true, &mut issues);
             if rect.width() < 1100.0 || rect.height() < 720.0 {
-                let toolbar = ["Edit", "Place Shot", "View"];
+                let toolbar = ["Edit", "Move or Copy", "View"];
                 for expected in toolbar {
                     require_visible(&lines, &opaque, expected, &mut issues);
                 }
@@ -284,7 +284,7 @@ fn inspect(
             require_preview_geometry(ctx, 250.0, 450.0, false, &mut issues);
         }
         if page == "workbench_compact_status" && rect.width() >= 607.0 {
-            for expected in ["Dismiss", "Saved a revised highlight.cvproj", "Play", "‹│", "│›", "Edit", "Place Shot", "View", "Time"] {
+            for expected in ["Dismiss", "Saved a revised highlight.cvproj", "Play", "‹│", "│›", "Edit", "Move or Copy", "View", "Time"] {
                 require_visible(&lines, &opaque, expected, &mut issues);
             }
             require_preview_geometry(ctx, 105.0, 60.0, true, &mut issues);

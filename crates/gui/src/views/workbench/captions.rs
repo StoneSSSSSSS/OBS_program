@@ -99,6 +99,7 @@ enum Action {
     Import(PathBuf),
     Export(PathBuf),
     Go(u64),
+    Help,
     Position(CaptionPosition),
     Size(CaptionSize),
 }
@@ -140,6 +141,9 @@ impl Workbench {
                     let label = if state.overlay.is_some() { "Save Title" } else if state.selected.is_some() { "Save Caption" } else { "Add Caption" };
                     if ui.add_enabled(valid, egui::Button::new(label)).clicked() { action = Some(Action::Apply); }
                     if ui.add_enabled(state.selected.is_some(), egui::Button::new(if state.overlay.is_some() { "Remove Title" } else { "Remove Caption" })).clicked() { action = Some(Action::Remove); }
+                    if ui.small_button("Caption help").on_hover_text("Open the subtitle guide. Return with Workbench to continue editing.").clicked() {
+                        action = Some(Action::Help);
+                    }
                 });
                 if state.overlay.is_none() {
                     ui.horizontal_wrapped(|ui| {
@@ -229,6 +233,7 @@ impl Workbench {
                 Err(error) => state.message = format!("{error:#}"),
             },
             Some(Action::Go(tick)) => self.seek(tick, ctx),
+            Some(Action::Help) => { self.wiki.open_caption_guide(); self.tab = super::Tab::Wiki; }
             Some(Action::Position(position)) => { self.change(ctx, |p| { p.caption_position = position; Ok(()) }); }
             Some(Action::Size(size)) => { self.change(ctx, |p| { p.caption_size = size; Ok(()) }); }
             None => {}

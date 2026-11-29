@@ -185,6 +185,7 @@ impl Workbench {
                     .on_hover_text("Picture fit, crop focus, rotation and mirroring");
                 if video {
                     ui.selectable_value(&mut state.shot_tab, ShotTab::CameraAudio, tab_label("Camera audio"));
+                    if !compact && state.shot_tab == ShotTab::Timing && ui.available_rect_before_wrap().width() > 86.0 { click_to_type_hint(ui); }
                 }
             });
             if state.shot_tab != previous {
@@ -198,6 +199,7 @@ impl Workbench {
                     .on_hover_text("Lane, placement, gain and fades");
                 ui.selectable_value(&mut state.sound_tab, SoundTab::Timing, "Timing")
                     .on_hover_text("Source In, Source Out and exact playhead trims");
+                if state.sound_tab == SoundTab::Timing && ui.available_rect_before_wrap().width() > 86.0 { click_to_type_hint(ui); }
             });
             if state.sound_tab != previous {
                 state.scroll_offset = 0.0;
@@ -367,16 +369,16 @@ impl Workbench {
                             ShotTab::Timing => {
                                 ui.scope(|ui| {
                                     shot_timing_spacing(ui);
-                                    ui.horizontal(|ui| {
-                                        trim_units(ui, &mut state.frame_units, fps);
-                                        asset_name(ui);
-                                    });
                                     let unit = state.frame_units.then_some(fps);
                                     if asset.info.kind == AssetKind::Video {
                                         trim_fields(ui, input, output, seconds(asset.info.duration), unit);
                                     } else {
                                         duration_field(ui, *input, output, still_limit, unit);
                                     }
+                                    ui.horizontal(|ui| {
+                                        trim_units(ui, &mut state.frame_units, fps);
+                                        asset_name(ui);
+                                    });
                                 });
                             }
                             ShotTab::Framing => {
@@ -583,7 +585,9 @@ pub(super) fn time_field(ui: &mut Ui, label: &str, value: &mut f64, limit: f64) 
 fn unit_time_field(ui: &mut Ui, label: &str, value: &mut f64, limit: f64, fps: Option<u32>) -> egui::Response {
     ui.horizontal_wrapped(|ui| {
         let text = ui.label(label);
-        time_value(ui, value, limit, fps).labelled_by(text.id)
+        let field = time_value(ui, value, limit, fps).labelled_by(text.id);
+        if label == "Duration" { click_to_type_hint(ui); }
+        field
     }).inner
 }
 
@@ -629,16 +633,34 @@ fn paired_time_fields(ui: &mut Ui, fields: [(&str, &mut f64, f64); 2], fps: Opti
     });
 }
 
+fn click_to_type_hint(ui: &mut Ui) {
+    let hint = RichText::new("Click to type").small().weak();
+    let width = egui::WidgetText::from(hint.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend),
+        f32::INFINITY, egui::TextStyle::Small).size().x;
+    if ui.available_rect_before_wrap().width() >= width + ui.spacing().item_spacing.x {
+        ui.add(egui::Label::new(hint).extend());
+    }
+}
+
+fn number_field(ui: &mut Ui, control: egui::DragValue<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        let field = &mut ui.visuals_mut().widgets.inactive;
+        field.weak_bg_fill = theme::SIDEBAR;
+        field.bg_stroke = egui::Stroke::new(1.0, theme::BORDER_STRONG);
+        ui.add(control)
+    }).inner.on_hover_cursor(egui::CursorIcon::Text)
+}
+
 fn time_value(ui: &mut Ui, value: &mut f64, limit: f64, fps: Option<u32>) -> egui::Response {
     if let Some(fps) = fps {
         let rate = f64::from(fps.max(1));
         let mut frame = *value * rate;
-        let response = ui.add(egui::DragValue::new(&mut frame).range(0.0..=limit * rate).speed(1.0)
+        let response = number_field(ui, egui::DragValue::new(&mut frame).range(0.0..=limit * rate).speed(1.0)
             .max_decimals(4).suffix(" fr").update_while_editing(false));
         if response.changed() { *value = frame / rate; }
         return response.on_hover_text(format!("Frames from the start at {fps} fps. Click to type an exact frame."));
     }
-    ui.add(egui::DragValue::new(value).range(0.0..=limit).speed(0.02).max_decimals(7)
+    number_field(ui, egui::DragValue::new(value).range(0.0..=limit).speed(0.02).max_decimals(7)
         .suffix(" s").custom_parser(super::parse_time).update_while_editing(false))
         .on_hover_text("Click to type seconds or minutes:seconds. Ctrl+A replaces the value. Drag to adjust.")
 }
@@ -740,14 +762,11 @@ fn gain_field(ui: &mut Ui, value: &mut f64) {
     ui.horizontal_wrapped(|ui| {
         let text = ui.label("Gain");
         let mut percent = *value * 100.0;
-        let field = ui.add(egui::DragValue::new(&mut percent).range(0.0..=200.0).speed(1.0)
+        let field = number_field(ui, egui::DragValue::new(&mut percent).range(0.0..=200.0).speed(1.0)
             .max_decimals(1).suffix("%").update_while_editing(false)).labelled_by(text.id)
             .on_hover_text("Click the number to type a percentage. Ctrl+A selects the value. Drag sideways to adjust.");
         if field.changed() { *value = percent / 100.0; }
-        let hint = RichText::new("Click to type").small().weak();
-        let hint_width = egui::WidgetText::from(hint.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend),
-            f32::INFINITY, egui::TextStyle::Small).size().x;
-        if ui.available_width() >= hint_width { ui.label(hint); }
+        click_to_type_hint(ui);
     });
 }
 

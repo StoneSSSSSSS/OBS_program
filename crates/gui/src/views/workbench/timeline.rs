@@ -206,7 +206,7 @@ impl Workbench {
     }
 
     fn shot_placement_menu(&mut self, ui: &mut Ui) {
-        ui.menu_button("Place Shot", |ui| {
+        ui.menu_button("Move or Copy", |ui| {
             let index = self.selected_shot_index();
             let len = self.history.project.shots.len();
             for (label, edge, copy) in [
@@ -283,7 +283,10 @@ impl Workbench {
                 }
             }),
             Some(Selection::Sound(id)) => project.sounds.iter().find(|sound| sound.id == id)
-                .and_then(|sound| project.asset(sound.asset)).map(|asset| filename(&asset.path)),
+                .map(|sound| {
+                    let name = project.asset(sound.asset).map(|asset| filename(&asset.path)).unwrap_or_default();
+                    format!("{} · {}% · {name}", precise_clock(sound.at), egui::emath::format_with_decimals_in_range(sound.gain * 100.0, 0..=1))
+                }),
             None => None,
         };
         let mut jump = None;
@@ -331,7 +334,8 @@ impl Workbench {
                 }
                 for sound in &project.sounds {
                     let name = project.asset(sound.asset).map(|asset| filename(&asset.path)).unwrap_or_default();
-                    let label = format!("{} · {} · {name}", role_name(sound.role), clock(sound.at));
+                    let gain = egui::emath::format_with_decimals_in_range(sound.gain * 100.0, 0..=1);
+                    let label = format!("{} · {} · {gain}% · {name}", role_name(sound.role), precise_clock(sound.at));
                     draw(ui, Selection::Sound(sound.id), sound.at, None, label);
                 }
                 if matches == 0 {
@@ -484,7 +488,11 @@ impl Workbench {
                                 Selection::Sound(_) if can_open_waveform => "\nDouble-click to expand waveform",
                                 Selection::Sound(_) => "",
                             };
-                            clip.on_hover_text(format!("{}\n{} · {}{instruction}", item.label, clock(item.at), clock(item.range.len())));
+                            let level = match (item.selection, &item.audio) {
+                                (Selection::Sound(_), Some(audio)) => format!(" · Gain {}%", egui::emath::format_with_decimals_in_range(f64::from(audio.gain) * 100.0, 0..=1)),
+                                _ => String::new(),
+                            };
+                            clip.on_hover_text(format!("{}\nStart {} · Duration {}{level}{instruction}", item.label, precise_clock(item.at), clock(item.range.len())));
                         }
                         focused_waveform::paint_cue_lines(ui, content, axis, window, &cues);
                         let x = window.x(axis, self.playhead);
@@ -982,7 +990,7 @@ mod shot_placement_tests {
             editor.playhead = 8 * TICKS_PER_SECOND;
             let labels = render(&ctx, &mut editor, size, vec![]);
             assert_eq!(labels.iter().filter(|(name, _)| name == "Final whistle").count(), 1);
-            click(&ctx, &mut editor, size, button(&labels, "Place Shot"));
+            click(&ctx, &mut editor, size, button(&labels, "Move or Copy"));
             let menu = render(&ctx, &mut editor, size, vec![]);
             click(&ctx, &mut editor, size, button(&menu, "Duplicate at Beginning"));
             let ids_after = shot_ids(&editor);
