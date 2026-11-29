@@ -3,11 +3,28 @@
 use crate::{
     h264,
     mf::h264dec::{nv12_to_rgb, DecodedFrame, VideoDecoder},
-    mp4::{reader::Mp4Reader, Codec},
+    mp4::{reader::{Mp4Reader, Sample}, Codec},
 };
 use anyhow::Result;
 use cv_core::editor::{AssetKind, Project, Source, Span, TICKS_PER_SECOND};
 use image::{imageops, DynamicImage, Rgba, RgbaImage};
+
+/// Whether advancing the movie clock by one second repeats the source phase.
+pub(super) fn has_whole_second_picture_grid(path: &std::path::Path) -> bool {
+    let Ok(reader) = Mp4Reader::open(path) else { return false; };
+    let Some((track, samples)) = reader.editor_scrub_track() else { return false; };
+    let Some(first) = samples.first() else { return false; };
+    let step = u64::from(first.duration);
+    step != 0 && u64::from(track.timescale) % step == 0
+        && has_contiguous_pictures(samples, step)
+}
+
+fn has_contiguous_pictures(samples: &[Sample], step: u64) -> bool {
+    samples.iter().enumerate().all(|(i, sample)| {
+        sample.cts == 0 && u64::from(sample.duration) == step
+            && sample.dts == i as u64 * step && sample.size != 0
+    })
+}
 
 pub(super) fn picture(project: &Project, at: u64, width: u32, height: u32) -> Result<Option<RgbaImage>> {
     let ratio_error = (u64::from(width) * u64::from(project.canvas.height))
@@ -48,9 +65,7 @@ fn direct_frame(reader: &Mp4Reader, time: u64, range: Span, fps: u32) -> Result<
     if step == 0 || step * u64::from(fps) != u64::from(track.timescale) {
         return Ok(None);
     }
-    if samples.iter().enumerate().any(|(i, sample)| {
-        sample.cts != 0 || u64::from(sample.duration) != step || sample.dts != i as u64 * step || sample.size == 0
-    }) {
+    if !has_contiguous_pictures(samples, step) {
         return Ok(None);
     }
     let (_, source_in) = frame_position(range.start, fps);

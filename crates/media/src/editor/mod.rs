@@ -552,13 +552,41 @@ pub fn thumbnail(project: &Project, at: u64, width: u32, height: u32) -> Result<
     thumbnail_winrt(project, at, width, height)
 }
 
+/// Keep a framed preview on the original shot's sampling phase when the
+/// in-point is close enough or the source and project grids repeat each second.
+pub fn framed_preview_start(project: &Project, at: u64, nominal_start: u64) -> u64 {
+    let mut shot_start = 0;
+    for shot in &project.shots {
+        let end = shot_start + shot.range.len();
+        if at < end {
+            if shot_start < nominal_start && !shot.visual_transform.is_identity() {
+                if let Source::Asset(id) = shot.source {
+                    if let Some(asset) = project.asset(id).filter(|asset| asset.info.kind == AssetKind::Video) {
+                        let offset = nominal_start - shot_start;
+                        // Keep preparation bounded even for a late seek into a long shot.
+                        if offset <= 3 * TICKS_PER_SECOND / 2 {
+                            return shot_start;
+                        }
+                        if scrub::has_whole_second_picture_grid(&asset.path) {
+                            return nominal_start - offset % TICKS_PER_SECOND;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        shot_start = end;
+    }
+    nominal_start
+}
+
 fn thumbnail_winrt(project: &Project, at: u64, width: u32, height: u32) -> Result<RgbaImage> {
     let _apartment = Apartment::enter()?;
     let scratch = cv_core::paths::data_dir().join("editor-preview");
     fs::create_dir_all(&scratch)?;
     let work = tempfile::Builder::new().prefix("frame-").tempdir_in(scratch)?;
     let window = Span {
-        start: at.saturating_sub(TICKS_PER_SECOND / 2),
+        start: framed_preview_start(project, at, at.saturating_sub(TICKS_PER_SECOND / 2)),
         end: at.saturating_add(TICKS_PER_SECOND / 2).min(project.duration()),
     };
     let mut nearby = project.slice(window)?;
