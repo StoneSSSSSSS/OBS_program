@@ -4,6 +4,7 @@ mod caption_lane;
 mod focused_waveform;
 
 use super::{clock, filename, frame_number, frame_tick, precise_clock, role_name, Generated, Selection, Workbench};
+use super::availability::Availability;
 use crate::theme;
 use anyhow::Context as _;
 use cv_core::editor::{Asset, AssetKind, AudioFade, Id, Project, Sound, SoundRole, Source, Span, TICKS_PER_SECOND};
@@ -12,6 +13,7 @@ use std::{borrow::Cow, collections::HashMap};
 
 const TICK_HEIGHT: f32 = 28.0;
 const CARD_MARGIN: i8 = 8;
+const OFFLINE_MARK_INSET: f32 = 2.5;
 
 fn compact_toolbar(ui: &Ui, width: f32, portrait: bool) -> bool {
     let height = ui.ctx().viewport_rect().height();
@@ -106,14 +108,15 @@ struct Item {
     limit: u64,
     label: String,
     rgb: Color32,
+    offline: bool,
     audio: Option<AudioItem>,
 }
 
 impl Item {
-    fn sound(sound: &Sound, asset: &Asset, rgb: Color32, repeated: bool) -> Self {
+    fn sound(sound: &Sound, asset: &Asset, rgb: Color32, repeated: bool, availability: &Availability) -> Self {
         Self {
             selection: Selection::Sound(sound.id), at: sound.at, range: sound.range, limit: asset.info.duration,
-            label: filename(&asset.path), rgb,
+            label: filename(&asset.path), rgb, offline: availability.missing(asset.id),
             audio: Some(AudioItem { asset: sound.asset, gain: sound.gain, fade: sound.audio_fade, repeated }),
         }
     }
@@ -373,7 +376,7 @@ impl Workbench {
 
     fn board(&mut self, ui: &mut Ui, domain: u64, accent: Color32) {
         self.timeline.waves.begin_frame();
-        let lanes = lanes(&self.history.project);
+        let lanes = lanes(&self.history.project, &self.availability);
         let total_rows: usize = lanes.iter().map(|lane| lane.rows.len()).sum();
         let window = Window::visible(self.timeline.window, domain);
         let width = ui.available_width();
@@ -450,9 +453,15 @@ impl Workbench {
                             let clip = ui.interact(target.intersect(content), id, Sense::click_and_drag());
                             let selected = self.selected == Some(item.selection);
                             let sound_details = item.audio.map(|audio| sound_summary(item.at, audio.gain, &item.label));
-                            clip.widget_info(|| egui::WidgetInfo::selected(
-                                egui::Role::Button, true, selected, sound_details.as_deref().unwrap_or(&item.label),
-                            ));
+                            clip.widget_info(|| {
+                                let name = sound_details.as_deref().unwrap_or(&item.label);
+                                let label = if item.offline {
+                                    Cow::Owned(format!("{name} · Media offline"))
+                                } else {
+                                    Cow::Borrowed(name)
+                                };
+                                egui::WidgetInfo::selected(egui::Role::Button, true, selected, label.as_ref())
+                            });
                             if clip.clicked() || clip.double_clicked() { select = Some(Some(item.selection)); }
                             let can_open_waveform = self.can_open_waveform(&item);
                             if can_open_waveform {
@@ -500,9 +509,10 @@ impl Workbench {
                                 }
                             }
                             let waveform_room = rect.height() >= 22.0 || rect.width() < 14.0;
-                            let waveform = item.audio.filter(|_| waveform_room && rect.width() >= 4.0 && ui.clip_rect().intersects(rect))
+                            let waveform = item.audio.filter(|_| !item.offline && waveform_room
+                                && rect.width() >= 4.0 && ui.clip_rect().intersects(rect))
                                 .and_then(|sound| self.history.project.asset(sound.asset))
-                                .filter(|asset| asset.info.kind == AssetKind::Audio && !self.availability.missing(asset.id))
+                                .filter(|asset| asset.info.kind == AssetKind::Audio)
                                 .and_then(|asset| self.timeline.waves.visible(&asset.path, asset.info.duration));
                             paint_item(ui, rect, &item, selected, clip.has_focus(), accent,
                                 waveform.map(|wave| (wave, axis, window)));
@@ -511,15 +521,16 @@ impl Workbench {
                                 Selection::Sound(_) if can_open_waveform => "\nDouble-click to expand waveform",
                                 Selection::Sound(_) => "",
                             };
+                            let status = if item.offline { "\nMedia offline · Choose Relink to restore this source." } else { "" };
                             if let Some(details) = sound_details {
-                                let text = format!("{details}\nDuration {}{instruction}", precise_clock(item.range.len()));
+                                let text = format!("{details}\nDuration {}{status}{instruction}", precise_clock(item.range.len()));
                                 if clip.has_focus() && !clip.dragged() && ui.clip_rect().intersects(rect) {
                                     egui::Tooltip::for_widget(&clip).show(|ui| { ui.label(text); });
                                 } else {
                                     clip.on_hover_text(text);
                                 }
                             } else {
-                                clip.on_hover_text(format!("{}\nStart {} · Duration {}{instruction}", item.label, precise_clock(item.at), clock(item.range.len())));
+                                clip.on_hover_text(format!("{}\nStart {} · Duration {}{status}{instruction}", item.label, precise_clock(item.at), clock(item.range.len())));
                             }
                         }
                         focused_waveform::paint_cue_lines(ui, content, axis, window, &cues);
@@ -742,7 +753,7 @@ fn gain_label(gain: f64) -> String {
     format!("{percent}%")
 }
 
-fn lanes(project: &Project) -> Vec<Lane> {
+fn lanes(project: &Project, availability: &Availability) -> Vec<Lane> {
     let mut at = 0;
     let video = project.shots.iter().enumerate().map(|(index, shot)| {
         let limit = match shot.source {
@@ -756,7 +767,8 @@ fn lanes(project: &Project) -> Vec<Lane> {
             Source::Asset(_) => Color32::from_gray(69),
         };
         let label = format!("{}. {}", index + 1, shot_name(project, &shot.source));
-        let item = Item { selection: Selection::Shot(shot.id), at, range: shot.range, limit, label, rgb, audio: None };
+        let offline = matches!(shot.source, Source::Asset(id) if availability.missing(id));
+        let item = Item { selection: Selection::Shot(shot.id), at, range: shot.range, limit, label, rgb, offline, audio: None };
         at += shot.range.len();
         item
     }).collect();
@@ -775,7 +787,7 @@ fn lanes(project: &Project) -> Vec<Lane> {
                 .unwrap_or(rows.len());
             if rows.len() == index { rows.push(Vec::new()); }
             let repeated = occurrences.get(&sound.asset).is_some_and(|count| *count > 1);
-            rows[index].push(Item::sound(sound, asset, rgb, repeated));
+            rows[index].push(Item::sound(sound, asset, rgb, repeated, availability));
         }
         result.push(Lane { role: Some(role), rows });
     }
@@ -860,6 +872,22 @@ fn item_label(item: &Item, fits: impl Fn(&str) -> bool) -> Cow<'_, str> {
     Cow::Borrowed(stem)
 }
 
+fn paint_offline_marker(painter: &egui::Painter, rect: Rect) {
+    // Keep the cue below the filename. A single dash stays visible on sub-label-width items.
+    let y = rect.bottom() - OFFLINE_MARK_INSET;
+    let stroke = Stroke::new(1.3, theme::TEXT_DIM);
+    if rect.width() < 8.0 {
+        painter.hline(rect.x_range(), y, stroke);
+        return;
+    }
+    let mut x = rect.left() + 2.5;
+    let end = rect.right() - 2.5;
+    while x < end {
+        painter.hline(x..=(x + 4.0).min(end), y, stroke);
+        x += 7.0;
+    }
+}
+
 fn paint_item(
     ui: &Ui,
     rect: Rect,
@@ -871,26 +899,132 @@ fn paint_item(
 ) {
     let painter = ui.painter_at(rect);
     let border = if focused { theme::TEXT } else if selected { accent } else { theme::BORDER_STRONG };
-    painter.rect(rect, 4.0, item.rgb, Stroke::new(if selected || focused { 1.8 } else { 1.0 }, border), StrokeKind::Inside);
+    let fill = if item.offline { theme::SURFACE3 } else { item.rgb };
+    painter.rect(rect, 4.0, fill, Stroke::new(if selected || focused { 1.8 } else { 1.0 }, border), StrokeKind::Inside);
+    if item.offline {
+        paint_offline_marker(&painter, rect);
+    }
     if let Some((waveform, axis, window)) = waveform {
         audio_wave::paint(&painter, rect, axis, window, item, waveform, selected);
     }
     if rect.width() >= 14.0 {
-        let color = if theme::on_fill(item.rgb) == Color32::WHITE { Color32::WHITE } else { Color32::BLACK };
+        let color = theme::on_fill(fill);
         let font = FontId::proportional(12.0);
         let handles = selected && rect.width() >= 35.0;
         let padding = if rect.width() >= 70.0 { 6.0 } else if handles { 5.0 } else { 3.0 };
         let available = rect.width() - 2.0 * padding;
-        let label = item_label(item, |text| painter.layout_no_wrap(text.to_owned(), font.clone(), color).size().x <= available);
+        let fits = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), color).size().x <= available;
+        let mut label = item_label(item, fits);
+        if item.offline {
+            let full = format!("{label} · Offline");
+            if fits(&full) { label = Cow::Owned(full); }
+        }
         let mut text = egui::text::LayoutJob::simple(label.into_owned(), font, color, available);
         text.wrap.max_rows = 1;
         text.wrap.break_anywhere = true;
         let galley = painter.layout_job(text);
-        let y = if waveform.is_some() { rect.top() + 1.0 } else { rect.center().y - galley.size().y * 0.5 };
+        let centered = rect.center().y - galley.size().y * 0.5;
+        let y = if waveform.is_some() {
+            rect.top() + 1.0
+        } else if item.offline {
+            centered.min(rect.bottom() - OFFLINE_MARK_INSET - 1.0 - galley.mesh_bounds.bottom())
+        } else {
+            centered
+        };
         painter.galley(Pos2::new(rect.left() + padding, y), galley, color);
         if handles {
             for x in [rect.left() + 3.5, rect.right() - 3.5] {
                 painter.line_segment([Pos2::new(x, rect.center().y - 6.0), Pos2::new(x, rect.center().y + 6.0)], Stroke::new(2.5, accent));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod offline_tests {
+    use super::*;
+    use cv_core::editor::AssetInfo;
+
+    #[test]
+    fn cached_state_marks_every_occurrence_and_relink_restores_appearance() -> anyhow::Result<()> {
+        let mut project = Project::default();
+        let picture = AssetInfo { kind: AssetKind::Video, fps_milli: Some(30_000), duration: TICKS_PER_SECOND, width: 1280, height: 720 };
+        let sound = AssetInfo { kind: AssetKind::Audio, fps_milli: None, duration: TICKS_PER_SECOND, width: 0, height: 0 };
+        let footage = project.import("Footage.mp4".into(), picture)?;
+        let cue = project.import("Cue.wav".into(), sound)?;
+        let voice = project.import("Voice.wav".into(), sound)?;
+        project.append(footage)?;
+        project.title("Slate".into(), TICKS_PER_SECOND)?;
+        project.append(footage)?;
+        project.color([60; 3], TICKS_PER_SECOND)?;
+        project.add_sound(cue, SoundRole::Music, 0)?;
+        project.add_sound(voice, SoundRole::Voice, 0)?;
+        project.add_sound(cue, SoundRole::Effect, TICKS_PER_SECOND)?;
+
+        let mut availability = Availability::default();
+        availability.sync(&project.assets);
+        let items = |project: &Project, availability: &Availability| {
+            lanes(project, availability).into_iter().flat_map(|lane| lane.rows.into_iter().flatten()).collect::<Vec<_>>()
+        };
+        let online = items(&project, &availability);
+        assert_eq!(online.len(), 7);
+        assert!(online.iter().all(|item| !item.offline));
+        availability.mark_offline(footage);
+        availability.mark_offline(cue);
+        let offline = items(&project, &availability);
+        assert_eq!(offline.iter().map(|item| item.offline).collect::<Vec<_>>(),
+            [true, false, true, false, true, false, true]);
+        for (before, after) in online.iter().zip(&offline) {
+            assert_eq!((before.selection.id(), before.at, before.range, &before.label),
+                (after.selection.id(), after.at, after.range, &after.label));
+        }
+
+        project.relink(footage, "recovered/Footage.mp4".into(), picture)?;
+        project.relink(cue, "recovered/Cue.wav".into(), sound)?;
+        availability.sync(&project.assets);
+        assert!(items(&project, &availability).iter().all(|item| !item.offline));
+        Ok(())
+    }
+
+    #[test]
+    fn offline_indicator_remains_visible_on_short_and_selected_items() {
+        let ctx = egui::Context::default();
+        let accent = Color32::from_rgb(59, 130, 246);
+        let mut item = Item {
+            selection: Selection::Shot(1), at: 0, range: Span { start: 0, end: 1 }, limit: 1,
+            label: "1. Clip.mp4".into(), rgb: Color32::from_gray(69), offline: false, audio: None,
+        };
+        for (width, selected, focused) in [(1.0, true, false), (5.0, false, true), (172.0, true, false), (172.0, false, false)] {
+            let rect = Rect::from_min_size(Pos2::new(24.0, 32.0), egui::vec2(width, 16.0));
+            for offline in [false, true] {
+                item.offline = offline;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    paint_item(ui, rect, &item, selected, focused, accent, None);
+                });
+                output.textures_delta.clear();
+                let block = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(block) if block.rect == rect => Some(block),
+                    _ => None,
+                }).unwrap();
+                assert_eq!(block.fill, if offline { theme::SURFACE3 } else { item.rgb });
+                assert_eq!(block.stroke.color, if focused { theme::TEXT } else if selected { accent } else { theme::BORDER_STRONG });
+
+                let mut marks = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::LineSegment { points, stroke } if stroke.color == theme::TEXT_DIM => Some((points, stroke)),
+                    _ => None,
+                }).peekable();
+                assert_eq!(marks.peek().is_some(), offline);
+                for (points, stroke) in marks {
+                    assert!(points.iter().all(|point| rect.contains(*point)));
+                    assert_eq!(points[0].y, rect.bottom() - OFFLINE_MARK_INSET);
+                    if width < 8.0 {
+                        assert_eq!(points[1].x - points[0].x, width);
+                    }
+                    if width >= 14.0 {
+                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                            if text.galley.text() == "1. Clip.mp4 · Offline" && text.visual_bounding_rect().bottom() < points[0].y - stroke.width / 2.0)));
+                    }
+                }
             }
         }
     }
@@ -962,7 +1096,7 @@ mod picker_tests {
             width: 0, height: 0,
         }).unwrap();
         let effect = project.add_sound(asset, SoundRole::Effect, TICKS_PER_SECOND).unwrap();
-        let order: Vec<_> = lanes(project).iter().map(|lane| lane.role).collect();
+        let order: Vec<_> = lanes(project, &editor.availability).iter().map(|lane| lane.role).collect();
         assert_eq!(order, [None, Some(SoundRole::Music), Some(SoundRole::Voice), Some(SoundRole::Effect)]);
 
         let ctx = egui::Context::default();
@@ -1044,7 +1178,7 @@ mod picker_tests {
             project.add_sound(source, SoundRole::Effect, start).unwrap();
         }
         project.sounds[1].gain = 0.5;
-        let lanes = lanes(&project);
+        let lanes = lanes(&project, &Availability::default());
         let effects = &lanes.last().unwrap().rows[0];
         let narrow: Vec<_> = effects.iter().map(|item| item_label(item, |text| text.len() <= 4)).collect();
         assert_eq!(narrow, ["1s", "50%", "8s"]);
@@ -1225,7 +1359,7 @@ mod shot_placement_tests {
 
             let controls = render(&ctx, &mut editor, size, vec![]);
             assert_eq!(controls.iter().filter(|(name, _)| name == "1. Final whistle").count(), 1);
-            let board = lanes(&editor.history.project);
+            let board = lanes(&editor.history.project, &editor.availability);
             assert_eq!(board[0].rows[0][0].label, "1. Final whistle");
             assert_eq!(board[0].rows[0][3].label, "4. Final whistle");
             let preview = if compact {
