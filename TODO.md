@@ -45,6 +45,14 @@
 - [ ] Make mixed-rate Editor previews and exports use the source picture that covers each requested time. Check paused frames, moving previews and final MP4s independently against decoded original footage at the first and last frames, after off-grid trims and across adjacent splits. Confirm audio stays aligned.
 - [ ] Finish independent editing challenges and document the outcome of each retest. [Review briefs and rubric](docs/editor-challenges.md)
 
+## Recording issues from independent review
+
+- [ ] Preserve archive source files from the moment a clip or export enters the queue until the worker finishes or cancels. Exercise retention and Keep on both sides of a cut while the worker waits and while it reads.
+- [ ] Publish new recording filenames atomically. A disposable Windows test reproduced truncation when another writer created the selected name first. A candidate no-overwrite operation preserved the existing file across 16 simultaneous writers. The native muxer regression still needs to run.
+- [ ] During low-space cleanup, count bytes from eligible recordings that were actually removed. Check an older protected import, a locked recording and a saved-clip alias before deleting another file.
+- [ ] Exercise a multi-second encoder stall with no capture restart. Verify the archive represents the missing wall time and a cut spanning it reports the recorded intervals correctly.
+- [ ] Re-index a native archive under a different Windows time zone. Verify absolute capture time and explicitly renamed recordings, including files with a same-second suffix.
+
 ## Next verification
 
 - [x] Verify a clip across a real default one-hour file change. A 20 fps synthetic window produced 72,000 frames in exactly 3,600 seconds. The service saved two seconds on each side into one four-second clip. An independent decoder matched all 80 pictures in order on the 20 fps grid. The full-mix and microphone tracks each crossed the boundary with zero timestamp gap. Each four-second playback window contained 192,000 silent stereo frames. Decoding every complete AAC packet produced 512 additional silent frames per track.

@@ -44,6 +44,8 @@ Replay only continually replaces temporary footage. Both clip hotkeys are limite
 5. Drag across a waveform or choose **Edit audio range** to mute or change volume for part of a track. Use **Undo audio change** to reverse it. **Track names & visibility** customizes the lanes for this clip. **Settings → Player → Smooth audio edits** controls fades.
 6. Preview the result. Choose **Export full quality** or set a limit and choose **Export to size limit**. Export uses the current mix and optional trim selection. The source clip retains its original audio tracks.
 
+For a highlight near the retention limit, mark each completed source recording **Keep** before you queue the clip. Leave those recordings in place until Jobs shows the saved clip. The current service looks up footage when a queued job starts, and an older file can expire while another job is ahead of it.
+
 Change player shortcuts under **Settings → Hotkeys → In the player**. The default previous and next frame keys are comma and period. **End** goes to the latest footage or the final frame of a saved clip.
 
 In a narrow window, use **Timeline** to play or select footage in **24/7 Recordings**, then **Files & jobs** to see recording files or open a finished clip. In a clip, use **Player** for preview, seeking, and audio lanes. Switch to **Trim & export** for the clip details and export controls. Widen the window to see both views at once.
